@@ -9,7 +9,7 @@ from datetime import datetime
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
 from .config import Config
 from .store import Store
-from .transcript import last_assistant_text, recent_sessions, session_detail
+from .transcript import last_assistant_text, recent_sessions, session_detail, session_recovery_info
 
 logger = logging.getLogger("superagent")
 
@@ -85,6 +85,22 @@ def _parse_iso(value: str) -> float:
         return 0.0
 
 
+_ACTIVE_WORKER_STATUSES = ("queued", "starting", "running", "needs_attention")
+_TERMINAL_WORKER_STATUSES = ("completed", "failed", "stopped")
+_TERMINAL_EVENT_TYPES = ("worker_completed", "worker_failed", "worker_stopped")
+_SESSION_COMPLETED_STATUSES = ("completed", "complete", "done", "finished", "success", "succeeded")
+_SESSION_FAILED_STATUSES = ("failed", "error", "errored")
+_SESSION_STOPPED_STATUSES = ("cancelled", "canceled", "stopped", "aborted")
+_SESSION_RUNNING_STATUSES = ("pending", "running", "in_progress", "processing",
+                             "generating", "queued", "starting")
+_STOP_COMPLETED_REASONS = ("end_turn", "stop", "completed", "done",
+                           "max_tokens", "max_turn_requests")
+_STOP_FAILED_REASONS = ("error", "refusal")
+_STOP_STOPPED_REASONS = ("cancelled", "canceled", "interrupted")
+_IN_FLIGHT_RECORD_TYPES = ("function_call", "function_call_result", "reasoning",
+                           "tool_call", "tool_call_update", "tool_result", "tool_use")
+
+
 class SuperagentService:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -98,6 +114,7 @@ class SuperagentService:
         self._wake_threads: dict[str, threading.Thread] = {}
         self._wake_turns: dict[str, AcpTurn] = {}
         self._worker_threads: dict[str, threading.Thread] = {}
+        self._recovery_threads: dict[str, threading.Thread] = {}
         self._last_wake_error: dict[str, str] = {}
         self._stop_event = threading.Event()
         self._coordinator_thread: threading.Thread | None = None
@@ -109,6 +126,12 @@ class SuperagentService:
         if self._coordinator_thread and self._coordinator_thread.is_alive():
             return
         self._stop_event.clear()
+        try:
+            summary = self.recover_orphaned_workers()
+            if summary.get("recovered") or summary.get("watching") or summary.get("repaired_events"):
+                logger.info("startup worker recovery: %s", summary)
+        except Exception:
+            logger.exception("startup worker recovery failed")
         self._coordinator_thread = threading.Thread(
             target=self._coordinator_loop, daemon=True, name="superagent-coordinator")
         self._coordinator_thread.start()
@@ -118,7 +141,9 @@ class SuperagentService:
         with self._lock:
             turns = list(self._turns.values()) + list(self._wake_turns.values())
             keys = list(self._interactions.keys())
-            threads = list(self._wake_threads.values()) + list(self._worker_threads.values())
+            threads = (list(self._wake_threads.values())
+                       + list(self._worker_threads.values())
+                       + list(self._recovery_threads.values()))
         for turn in turns:
             try:
                 turn.cancel()
@@ -418,7 +443,8 @@ class SuperagentService:
             turn = AcpTurn()
             self._turns[worker_id] = turn
             self._live[worker_id] = {"phase": "starting", "current_tool": ""}
-        self.store.update_worker(worker_id, status="starting", error="", completed_at=None)
+        self.store.update_worker(worker_id, status="starting", error="",
+                                 completed_at=None, turn_started_at=_now())
         t = threading.Thread(
             target=self._worker_turn_main, args=(worker_id, prompt, is_new, turn),
             daemon=True, name=f"worker-{worker_id[:8]}")
@@ -504,24 +530,56 @@ class SuperagentService:
                 error_text = str(e)
                 logger.warning("worker %s turn failed: %s", worker_id, error_text)
 
-        self.store.update_worker(
-            worker_id, status=status, result=result_text,
-            error=error_text or "", completed_at=_now())
-        live["phase"] = {"completed": "done", "failed": "failed"}.get(status, "stopped")
-        live["current_tool"] = ""
-        self._release_worker_interactions(worker_id)
-        self._emit_worker_event(worker_id, status, result_text, error_text or "")
+        self._finalize_worker(worker_id, status, result_text, error_text or "",
+                              source="turn")
         with self._lock:
             if self._turns.get(worker_id) is turn:
                 self._turns.pop(worker_id, None)
             if self._worker_threads.get(worker_id) is threading.current_thread():
                 self._worker_threads.pop(worker_id, None)
 
+    def _finalize_worker(self, worker_id: str, status: str, result_text: str,
+                         error_text: str, since: str | None = None,
+                         source: str = "") -> bool:
+        """幂等写回 worker 终态并补发一次终态事件。返回是否新产生了事件。"""
+        with self._lock:
+            worker = self.store.get_worker(worker_id)
+            if not worker:
+                return False
+            if source == "recovery":
+                turn = self._turns.get(worker_id)
+                if turn is not None and not turn.cancelled:
+                    return False
+            ref = since or worker.get("turn_started_at") or worker.get("updated_at")
+            update = dict(status=status, result=result_text,
+                          error=error_text or "", completed_at=_now())
+            if ref and not worker.get("turn_started_at"):
+                update["turn_started_at"] = ref
+            self.store.update_worker(worker_id, **update)
+            live = self._live.setdefault(worker_id, {"phase": "", "current_tool": ""})
+            live["phase"] = {"completed": "done", "failed": "failed"}.get(status, "stopped")
+            live["current_tool"] = ""
+            live.pop("recovery", None)
+            self._release_worker_interactions(worker_id)
+            return self._emit_worker_event(worker_id, status, result_text,
+                                           error_text or "", since=ref, source=source)
+
     def _emit_worker_event(self, worker_id: str, status: str,
-                           result_text: str, error_text: str) -> None:
+                           result_text: str, error_text: str,
+                           since: str | None = None,
+                           source: str = "") -> bool:
         worker = self.store.get_worker(worker_id)
         if not worker:
-            return
+            return False
+        event_type = {
+            "completed": "worker_completed",
+            "failed": "worker_failed",
+            "stopped": "worker_stopped",
+        }.get(status, "worker_event")
+        if since and event_type in _TERMINAL_EVENT_TYPES:
+            if self.store.has_worker_event_since(worker_id, _TERMINAL_EVENT_TYPES, since):
+                logger.info("skip duplicate %s event for worker %s", event_type, worker_id)
+                return False
         title = (worker.get("title") or "")[:80]
         head = f"worker {worker_id} ({title}) {status}"
         if status == "completed":
@@ -531,11 +589,6 @@ class SuperagentService:
             summary = f"{head}: {(error_text or result_text or 'failed')[:1000]}"
         else:
             summary = f"{head}: {error_text or 'stopped'}"
-        event_type = {
-            "completed": "worker_completed",
-            "failed": "worker_failed",
-            "stopped": "worker_stopped",
-        }.get(status, "worker_event")
         payload = {
             "worker_id": worker_id,
             "conversation_id": worker.get("conversation_id"),
@@ -543,7 +596,207 @@ class SuperagentService:
             "result_excerpt": (result_text or "")[:3000],
             "error": (error_text or "")[:1000],
         }
+        if source:
+            payload["source"] = source
         self.store.add_event(worker["super_id"], worker_id, event_type, summary, payload)
+        return True
+
+    # ------------------------------------------------------------------
+    # 启动恢复：daemon 重启后接管 DB 中残留的在途 worker
+    # ------------------------------------------------------------------
+    def recover_orphaned_workers(self) -> dict:
+        summary = {"recovered": [], "watching": [], "repaired_events": []}
+        if not getattr(self.cfg, "recovery_enabled", True):
+            return summary
+        for worker in self.store.list_workers():
+            wid = worker["worker_id"]
+            if worker.get("status") not in _ACTIVE_WORKER_STATUSES:
+                continue
+            result = self._recover_worker_once(wid)
+            action = result.get("action")
+            if action == "finalized":
+                summary["recovered"].append({
+                    "worker_id": wid, "status": result.get("status"),
+                    "emitted": bool(result.get("emitted")),
+                })
+            elif action == "watching":
+                summary["watching"].append(wid)
+                self._start_recovery_watch(wid)
+        summary["repaired_events"] = self._repair_terminal_events()
+        return summary
+
+    def _recover_worker_once(self, worker_id: str) -> dict:
+        worker = self.store.get_worker(worker_id)
+        if not worker:
+            return {"action": "skipped", "reason": "worker not found"}
+        with self._lock:
+            turn = self._turns.get(worker_id)
+            if turn is not None and not turn.cancelled:
+                return {"action": "skipped", "reason": "active turn tracked"}
+        if worker.get("status") not in _ACTIVE_WORKER_STATUSES:
+            return {"action": "skipped", "reason": f"status={worker.get('status')}"}
+        conv = str(worker.get("conversation_id") or "").strip()
+        info: dict = {"found": False}
+        if not conv:
+            decision, result_text, error_text = (
+                "failed", "",
+                "daemon restarted before ACP session id was captured; in-flight turn lost")
+        else:
+            try:
+                info = session_recovery_info(conv, self.cfg.transcript_home)
+            except Exception as e:
+                logger.warning("recovery probe failed for worker %s (%s): %s", worker_id, conv, e)
+                info = {"found": False}
+            if not info.get("found"):
+                decision, result_text, error_text = (
+                    "failed", "",
+                    f"session {conv} not found in transcripts/session db after daemon restart; "
+                    "cannot recover result")
+            else:
+                decision, result_text, error_text = self._classify_session_state(info, worker)
+        if decision in ("completed", "failed", "stopped"):
+            ref = worker.get("turn_started_at") or worker.get("updated_at")
+            emitted = self._finalize_worker(
+                worker_id, decision, result_text, error_text,
+                since=ref, source="recovery")
+            return {"action": "finalized", "status": decision, "emitted": emitted}
+        with self._lock:
+            if worker_id not in self._turns:
+                live = self._live.setdefault(worker_id, {"phase": "recovering", "current_tool": ""})
+                live["phase"] = "recovering"
+                live["current_tool"] = ""
+                live["recovery"] = (info.get("status") or "waiting") if conv else "unknown"
+        return {"action": "watching", "status": worker.get("status")}
+
+    def _classify_session_state(self, info: dict, worker: dict) -> tuple[str, str, str]:
+        """根据会话库状态与 transcript 证据判定残留 worker 的终态/仍在运行。"""
+        conv = str(info.get("conversation_id") or worker.get("conversation_id") or "")
+        status_raw = str(info.get("status") or "").strip()
+        status = status_raw.lower()
+        result_text = str(info.get("last_assistant_text") or "").strip()
+        pending = str(info.get("pending_tool_call") or "")
+        mtime_ms = int(info.get("transcript_mtime_ms") or 0)
+        stale_sec = float(getattr(self.cfg, "recovery_pending_stale_sec", 120.0) or 0.0)
+        pending_stale = bool(pending) and stale_sec > 0 and mtime_ms > 0 \
+            and int(time.time() * 1000) - mtime_ms > stale_sec * 1000
+        if pending and not pending_stale:
+            return "running", "", ""
+        ref_iso = worker.get("turn_started_at") or worker.get("updated_at") or ""
+        turn_ref_ms = int(_parse_iso(ref_iso) * 1000) if ref_iso else 0
+        last_msg_ms = max(int(info.get("last_message_at_ms") or 0),
+                          int(info.get("last_assistant_at_ms") or 0),
+                          int(info.get("terminal_at_ms") or 0))
+        both_older = (
+            turn_ref_ms > 0 and last_msg_ms > 0
+            and last_msg_ms + 5000 < turn_ref_ms
+            and (mtime_ms == 0 or mtime_ms + 5000 < turn_ref_ms)
+        )
+        if status in _SESSION_COMPLETED_STATUSES:
+            if both_older:
+                return "running", "", ""
+            return "completed", result_text, ""
+        if status in _SESSION_FAILED_STATUSES:
+            return "failed", result_text, f"session {conv} ended with status {status_raw}"
+        if status in _SESSION_STOPPED_STATUSES:
+            return "stopped", result_text, f"session {conv} ended with status {status_raw}"
+        if status in _SESSION_RUNNING_STATUSES:
+            return "running", result_text, ""
+        stop_reason = str(info.get("terminal_stop_reason") or "").strip().lower()
+        term_ms = int(info.get("terminal_at_ms") or 0)
+        if stop_reason:
+            stale_terminal = (
+                turn_ref_ms > 0 and term_ms > 0 and term_ms + 5000 < turn_ref_ms
+                and mtime_ms > 0 and mtime_ms + 5000 < turn_ref_ms
+            )
+            if not stale_terminal:
+                if stop_reason in _STOP_COMPLETED_REASONS:
+                    return "completed", result_text, ""
+                if stop_reason in _STOP_FAILED_REASONS:
+                    return "failed", result_text, \
+                        f"session {conv} stopped with reason {stop_reason}"
+                if stop_reason in _STOP_STOPPED_REASONS:
+                    return "stopped", result_text, \
+                        f"session {conv} stopped with reason {stop_reason}"
+        if info.get("has_transcript"):
+            last_role = str(info.get("last_message_role") or "").strip().lower()
+            last_type = str(info.get("last_record_type") or "").strip().lower()
+            if last_role == "assistant" and result_text:
+                if last_type in _IN_FLIGHT_RECORD_TYPES and not pending_stale:
+                    return "running", result_text, ""
+                if both_older:
+                    return "running", "", ""
+                return "completed", result_text, ""
+            if (last_role == "user" or last_type in _IN_FLIGHT_RECORD_TYPES) and not pending_stale:
+                return "running", "", ""
+            if last_role == "assistant" and not result_text:
+                return "failed", "", f"session {conv} transcript assistant message has no text"
+            return "failed", "", f"cannot determine result from transcript of session {conv}"
+        if status:
+            return "failed", "", \
+                f"session {conv} has unrecognized status {status_raw!r} and no transcript"
+        return "failed", "", \
+            f"session {conv} has no usable status or transcript after daemon restart"
+
+    def _start_recovery_watch(self, worker_id: str) -> None:
+        with self._lock:
+            existing = self._recovery_threads.get(worker_id)
+            if existing is not None and existing.is_alive():
+                return
+            t = threading.Thread(target=self._recovery_watch_main, args=(worker_id,),
+                                 daemon=True, name=f"recover-{worker_id[:8]}")
+            self._recovery_threads[worker_id] = t
+            t.start()
+
+    def _recovery_watch_main(self, worker_id: str) -> None:
+        timeout = float(getattr(self.cfg, "recovery_timeout_sec", 0.0) or 0.0)
+        deadline = time.time() + timeout if timeout > 0 else 0.0
+        interval = max(0.02, float(getattr(self.cfg, "recovery_poll_interval_sec", 2.0) or 2.0))
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    res = self._recover_worker_once(worker_id)
+                except Exception:
+                    logger.exception("recovery watch failed for worker %s", worker_id)
+                    res = {"action": "skipped"}
+                action = res.get("action")
+                if action in ("finalized", "skipped"):
+                    return
+                if deadline and time.time() >= deadline:
+                    worker = self.store.get_worker(worker_id) or {}
+                    if worker.get("status") in _ACTIVE_WORKER_STATUSES:
+                        self._finalize_worker(
+                            worker_id, "failed", "",
+                            f"recovery timed out after {timeout:g}s waiting for session "
+                            f"{worker.get('conversation_id') or '-'} to finish",
+                            source="recovery")
+                    return
+                if self._stop_event.wait(interval):
+                    return
+        finally:
+            with self._lock:
+                if self._recovery_threads.get(worker_id) is threading.current_thread():
+                    self._recovery_threads.pop(worker_id, None)
+
+    def _repair_terminal_events(self) -> list[dict]:
+        """启动时补发“状态已写回但事件丢失”的终态事件（已存在则跳过）。"""
+        repaired = []
+        for worker in self.store.list_workers():
+            status = worker.get("status")
+            if status not in _TERMINAL_WORKER_STATUSES:
+                continue
+            wid = worker["worker_id"]
+            turn_ref = worker.get("turn_started_at")
+            ref = turn_ref or worker.get("completed_at") or worker.get("updated_at")
+            # 无 turn 标记的历史终态 worker 只要已有终态事件就跳过，避免重复补发
+            if self.store.has_worker_event_since(
+                    wid, _TERMINAL_EVENT_TYPES, turn_ref if turn_ref else None):
+                continue
+            emitted = self._emit_worker_event(
+                wid, status, worker.get("result") or "", worker.get("error") or "",
+                since=ref, source="startup_repair")
+            if emitted:
+                repaired.append({"worker_id": wid, "status": status})
+        return repaired
 
     # ------------------------------------------------------------------
     # 交互挂起（ask 策略）
@@ -758,6 +1011,7 @@ class SuperagentService:
             live = dict(self._live.get(worker_id, {}))
         out["phase"] = live.get("phase") or out.get("status")
         out["current_tool"] = live.get("current_tool") or ""
+        out["recovery"] = live.get("recovery") or ""
         out["pending_interactions"] = self._pending_interactions_for(worker_id)
         if (not out.get("result") and out.get("status") in ("completed", "idle")
                 and out.get("conversation_id")):
@@ -784,6 +1038,7 @@ class SuperagentService:
             item["external"] = bool(item.get("external"))
             item["phase"] = live.get("phase") or item.get("status")
             item["current_tool"] = live.get("current_tool") or ""
+            item["recovery"] = live.get("recovery") or ""
             item["pending_interactions"] = pending.get(w["worker_id"], 0)
             result = item.get("result") or ""
             if len(result) > 500:

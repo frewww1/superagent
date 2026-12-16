@@ -175,6 +175,8 @@ def _transcript_activity(path: str) -> dict:
         "title": "", "cwd": "", "first_user_message": "",
         "last_user_message": "", "last_assistant_message": "",
         "last_message_role": "", "last_record_type": "", "updated_at_ms": 0,
+        "last_assistant_raw": "", "last_assistant_at_ms": 0,
+        "terminal_stop_reason": "", "terminal_at_ms": 0,
     }
     for obj in _iter_json_objects(_head_lines(path)):
         if not activity["cwd"] and obj.get("cwd"):
@@ -208,10 +210,23 @@ def _transcript_activity(path: str) -> dict:
                 text = _assistant_text_from_obj(obj)
                 if text:
                     last_assistant = _clean_text(text)
+                    activity["last_assistant_raw"] = text.strip()
+                    try:
+                        activity["last_assistant_at_ms"] = int(str(obj.get("timestamp") or 0))
+                    except Exception:
+                        activity["last_assistant_at_ms"] = 0
             if not last_user:
                 text = _user_text_from_obj(obj)
                 if text:
                     last_user = text
+            if obj.get("type") == "acp-terminal-state":
+                stop_reason = str(obj.get("stopReason") or obj.get("stop_reason") or "")
+                if stop_reason and not activity["terminal_stop_reason"]:
+                    activity["terminal_stop_reason"] = stop_reason
+                    try:
+                        activity["terminal_at_ms"] = int(str(obj.get("timestamp") or 0))
+                    except Exception:
+                        activity["terminal_at_ms"] = 0
             if last_user and last_assistant and last_role and activity["updated_at_ms"]:
                 break
         if last_role and last_assistant and activity["updated_at_ms"]:
@@ -444,3 +459,85 @@ def session_detail(conversation_id: str, transcript_home: str = "",
         return None
     item["has_transcript"] = bool(path)
     return item
+
+
+def _pending_tool_call(path: str) -> str:
+    """transcript 尾部是否还有未返回的 function_call（tool 执行中）→ 返回 tool 名，否则空串。"""
+    pending: dict[str, str] = {}
+    for obj in _iter_json_objects(_tail_lines(path, 1024 * 1024)):
+        typ = obj.get("type")
+        if typ not in ("function_call", "function_call_result"):
+            continue
+        call_id = str(obj.get("callId") or obj.get("call_id") or "")
+        if not call_id:
+            continue
+        if typ == "function_call":
+            pending[call_id] = str(obj.get("name") or "tool")
+        else:
+            pending.pop(call_id, None)
+    return next(iter(pending.values()), "")
+
+
+def session_recovery_info(conversation_id: str, transcript_home: str = "") -> dict:
+    """汇总恢复残留 worker 所需的会话状态（会话库状态 + transcript 终态/最后回复/时间）。
+
+    只读探测，不修改任何会话源文件；会话不存在时 found=False。
+    """
+    conv_id = str(conversation_id or "").strip()
+    info = {
+        "conversation_id": conv_id,
+        "found": False,
+        "status": "",
+        "has_transcript": False,
+        "transcript_path": "",
+        "transcript_mtime_ms": 0,
+        "last_message_at_ms": 0,
+        "updated_at_ms": 0,
+        "last_message_role": "",
+        "last_record_type": "",
+        "last_assistant_text": "",
+        "last_assistant_at_ms": 0,
+        "terminal_stop_reason": "",
+        "terminal_at_ms": 0,
+        "pending_tool_call": "",
+    }
+    if not conv_id:
+        return info
+    row = None
+    for db_path in _codebuddy_db_paths(transcript_home):
+        try:
+            row = _db_row_by_id(db_path, conv_id)
+        except Exception:
+            row = None
+        if row:
+            break
+    path = find_transcript(conv_id, transcript_home)
+    if row:
+        info["found"] = True
+        info["status"] = str(row.get("status") or "")
+        try:
+            info["last_message_at_ms"] = int(row.get("last_message_at") or 0)
+        except Exception:
+            info["last_message_at_ms"] = 0
+    if path:
+        info["found"] = True
+        info["has_transcript"] = True
+        info["transcript_path"] = path
+        activity = _transcript_activity(path)
+        info["last_message_role"] = activity.get("last_message_role", "")
+        info["last_record_type"] = activity.get("last_record_type", "")
+        info["last_assistant_text"] = (activity.get("last_assistant_raw")
+                                       or activity.get("last_assistant_message", ""))
+        info["last_assistant_at_ms"] = int(activity.get("last_assistant_at_ms") or 0)
+        info["terminal_stop_reason"] = activity.get("terminal_stop_reason", "")
+        info["terminal_at_ms"] = int(activity.get("terminal_at_ms") or 0)
+        info["pending_tool_call"] = _pending_tool_call(path)
+        try:
+            info["transcript_mtime_ms"] = int(os.path.getmtime(path) * 1000)
+        except OSError:
+            info["transcript_mtime_ms"] = 0
+        info["updated_at_ms"] = max(int(activity.get("updated_at_ms") or 0),
+                                    info["transcript_mtime_ms"])
+    elif row:
+        info["updated_at_ms"] = info["last_message_at_ms"]
+    return info

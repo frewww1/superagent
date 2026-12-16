@@ -30,6 +30,62 @@ def health(url: str, timeout: float = 0.6) -> dict | None:
     return None
 
 
+def _same_path(a: str, b: str) -> bool:
+    try:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    except Exception:
+        return False
+
+
+def configured_data_dir(cwd: str | None = None) -> str:
+    """解析应使用的数据目录：env > ~/.codebuddy/mcp.json 的 superagent.env > <cwd>/superagent_data。
+
+    与 MCP 配置保持同一数据目录，避免 promote_self（无 env）与 mcp_server（有 env）各自起一个 daemon/DB。
+    """
+    raw = (os.environ.get("SUPERAGENT_DATA_DIR") or "").strip()
+    if raw:
+        return os.path.abspath(raw)
+    base_cwd = os.path.abspath(cwd or os.environ.get("SUPERAGENT_CWD") or os.getcwd())
+    candidates = []
+    explicit = (os.environ.get("SUPERAGENT_MCP_CONFIG") or "").strip()
+    if explicit:
+        candidates.append(explicit)
+    candidates.append(os.path.join(os.path.expanduser("~"), ".codebuddy", "mcp.json"))
+    candidates.append(os.path.join(base_cwd, ".mcp.json"))
+    for cfg_path in candidates:
+        try:
+            if not os.path.isfile(cfg_path):
+                continue
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            servers = (cfg.get("mcpServers") if isinstance(cfg, dict) else None) or {}
+            entry = servers.get("superagent") or {}
+            env = entry.get("env") if isinstance(entry, dict) else {}
+            val = str((env or {}).get("SUPERAGENT_DATA_DIR") or "").strip()
+            if val:
+                return os.path.abspath(val)
+        except Exception:
+            continue
+    return os.path.join(base_cwd, "superagent_data")
+
+
+def _check_health_data_dir(h: dict, expected_data_dir: str, url: str) -> dict:
+    running = str((h or {}).get("data_dir") or "").strip()
+    if running and not _same_path(running, expected_data_dir):
+        return {
+            "ok": False,
+            "error": (
+                f"superagent service at {url} uses another data_dir: {running} "
+                f"(expected {expected_data_dir}); restart the service with the configured data dir"
+            ),
+            "url": url,
+            "health": h,
+            "data_dir": expected_data_dir,
+            "running_data_dir": running,
+        }
+    return {"ok": True, "started": False, "url": url, "health": h, "data_dir": expected_data_dir}
+
+
 def auto_start_enabled() -> bool:
     raw = os.environ.get("SUPERAGENT_AUTO_START", "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
@@ -39,8 +95,14 @@ def ensure_service(base_url: str | None = None, timeout: float = 20.0,
                    auto_start: bool | None = None) -> dict:
     """确保服务在 base_url 可用；必要时拉起后台服务。返回 {"ok", "started", ...}。"""
     url = (base_url or default_base_url()).rstrip("/")
+    cwd = os.path.abspath(os.environ.get("SUPERAGENT_CWD") or os.getcwd())
+    data_dir = os.path.abspath(configured_data_dir(cwd))
+    # 显式指定 url（如测试/远程服务）时不强制数据目录一致，只做健康检查
+    explicit_url = bool((os.environ.get("SUPERAGENT_URL") or "").strip() or base_url)
     h = health(url)
     if h:
+        if not explicit_url:
+            return _check_health_data_dir(h, data_dir, url)
         return {"ok": True, "started": False, "url": url, "health": h}
     enabled = auto_start_enabled() if auto_start is None else bool(auto_start)
     if not enabled:
@@ -50,15 +112,13 @@ def ensure_service(base_url: str | None = None, timeout: float = 20.0,
     with _LOCK:
         h = health(url)
         if h:
+            if not explicit_url:
+                return _check_health_data_dir(h, data_dir, url)
             return {"ok": True, "started": False, "url": url, "health": h}
 
         parsed = urlparse(url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 8765
-        cwd = os.environ.get("SUPERAGENT_CWD") or os.getcwd()
-        cwd = os.path.abspath(cwd)
-        data_dir = os.environ.get("SUPERAGENT_DATA_DIR") or os.path.join(cwd, "superagent_data")
-        data_dir = os.path.abspath(data_dir)
         try:
             os.makedirs(data_dir, exist_ok=True)
         except Exception as e:
@@ -104,14 +164,18 @@ def ensure_service(base_url: str | None = None, timeout: float = 20.0,
         while time.time() < deadline:
             h = health(url, timeout=0.5)
             if h:
-                return {"ok": True, "started": True, "url": url, "pid": proc.pid,
-                        "health": h, "log": log_path}
+                checked = _check_health_data_dir(h, data_dir, url)
+                if checked.get("ok"):
+                    checked.update({"started": True, "pid": proc.pid, "log": log_path})
+                return checked
             if proc.poll() is not None:
                 # 可能是并发启动时另一个实例抢到了端口：再探一次健康
                 h = health(url, timeout=0.5)
                 if h:
-                    return {"ok": True, "started": False, "url": url,
-                            "health": h, "log": log_path}
+                    checked = _check_health_data_dir(h, data_dir, url)
+                    if checked.get("ok"):
+                        checked.update({"log": log_path})
+                    return checked
                 break
             time.sleep(0.2)
 

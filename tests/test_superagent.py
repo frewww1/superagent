@@ -1,10 +1,12 @@
 """superagent 测试。运行：python -m pytest tests -q"""
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
 import urllib.request
+from datetime import datetime
 
 import pytest
 
@@ -15,6 +17,7 @@ if ROOT not in sys.path:
 from superagent.config import Config
 from superagent.http_api import create_server
 from superagent.service import SuperagentService
+from superagent.store import Store
 from superagent import transcript as transcript_mod
 
 FAKE_SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_acp_server.py")
@@ -70,6 +73,68 @@ def _create(tmp_path, monkeypatch, **overrides):
     svc, log_path = _make_service(tmp_path, monkeypatch, **overrides)
     sup = svc.create_superagent("main")
     return svc, log_path, sup
+
+
+def _write_transcript(home, conv_id: str, records: list[dict], project: str = "recovery") -> str:
+    proj = os.path.join(str(home), "projects", project)
+    os.makedirs(proj, exist_ok=True)
+    path = os.path.join(proj, f"{conv_id}.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return path
+
+
+def _append_transcript(home, conv_id: str, records: list[dict],
+                       project: str = "recovery") -> str:
+    proj = os.path.join(str(home), "projects", project)
+    path = os.path.join(proj, f"{conv_id}.jsonl")
+    with open(path, "a", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return path
+
+
+def _write_codebuddy_db(home, rows: list[dict]) -> str:
+    os.makedirs(str(home), exist_ok=True)
+    path = os.path.join(str(home), "codebuddy.db")
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT, "
+        "custom_title TEXT, workspace TEXT, created_at INTEGER, last_message_at INTEGER, "
+        "status TEXT, deleted_at TEXT)")
+    for row in rows:
+        con.execute(
+            "INSERT OR REPLACE INTO conversations VALUES (?,?,?,?,?,?,?,?)",
+            (row["id"], row.get("title", ""), row.get("custom_title"),
+             row.get("workspace", ""), int(row.get("created_at", 0)),
+             int(row.get("last_message_at", 0)), row.get("status", ""),
+             row.get("deleted_at")))
+    con.commit()
+    con.close()
+    return path
+
+
+def _seed_state(tmp_path, workers: list[dict], super_id: str = "s-test-1",
+                conversation_id: str = "conv-super-test"):
+    db_path = str(tmp_path / "state" / "superagent.db")
+    st = Store(db_path)
+    st.create_super(super_id=super_id, name="main", conversation_id=conversation_id,
+                    cwd=str(tmp_path), acp_cli="buddycn", auto_wake=False)
+    for spec in workers:
+        data = dict(spec)
+        wid = data.pop("worker_id")
+        status = data.pop("status", "running")
+        st.create_worker(
+            worker_id=wid, super_id=super_id, title=data.pop("title", wid),
+            prompt=data.pop("prompt", "task"), backend=data.pop("backend", "buddycn"),
+            cwd=data.pop("cwd", str(tmp_path)),
+            conversation_id=data.pop("conversation_id", None), status="queued")
+        update = dict(data)
+        update["status"] = status
+        st.update_worker(wid, **update)
+    st.close()
+    return db_path
 
 
 # ----------------------------------------------------------------------
@@ -607,3 +672,359 @@ def test_buddycn_acp_command_passes_workspace_dir(tmp_path, monkeypatch):
     custom = json.dumps([sys.executable, FAKE_SERVER])
     argv3, env3 = acp_runner.resolve_acp_command(custom, cwd=str(work_dir))
     assert str(work_dir) not in argv3 and env3 == {}
+
+
+# ----------------------------------------------------------------------
+# daemon 重启后遗留 worker 恢复
+# ----------------------------------------------------------------------
+
+
+def test_recovery_completed_worker_from_session_and_transcript(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-done"
+    now_ms = int(time.time() * 1000)
+    _write_transcript(home, conv, [
+        {"type": "message", "role": "user", "timestamp": now_ms - 5000,
+         "content": [{"type": "input_text", "text": "do the task"}]},
+        {"type": "message", "role": "assistant", "timestamp": now_ms,
+         "content": [{"type": "output_text", "text": "recovered final answer"}]},
+        {"type": "acp-terminal-state", "timestamp": now_ms + 10, "stopReason": "end_turn"},
+    ])
+    _write_codebuddy_db(home, [{
+        "id": conv, "title": "T", "workspace": str(tmp_path),
+        "created_at": now_ms - 5000, "last_message_at": now_ms + 10, "status": "Completed",
+    }])
+    _seed_state(tmp_path, [{"worker_id": "w-rec1", "conversation_id": conv, "status": "running"}])
+
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home))
+    try:
+        w = svc.get_worker("w-rec1")
+        assert w["status"] == "completed"
+        assert "recovered final answer" in w["result"]
+        assert w["completed_at"]
+        events = [e for e in svc.list_events("s-test-1")
+                  if e["type"] == "worker_completed" and e["worker_id"] == "w-rec1"]
+        assert len(events) == 1
+        assert "recovered final answer" in events[0]["payload"]["result_excerpt"]
+        # 再次 reconcile 不重复写状态/事件
+        summary = svc.recover_orphaned_workers()
+        assert summary["recovered"] == []
+        assert len([e for e in svc.list_events("s-test-1")
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-rec1"]) == 1
+    finally:
+        svc.close()
+
+    # 新服务实例再次启动也不重复补发
+    svc2, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                            transcript_home=str(home))
+    try:
+        assert len([e for e in svc2.list_events("s-test-1")
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-rec1"]) == 1
+    finally:
+        svc2.close()
+
+
+def test_recovery_transcript_only_completed(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-transcript"
+    _write_transcript(home, conv, [
+        {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "hi"}]},
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "transcript only result"}]},
+    ])
+    _seed_state(tmp_path, [{"worker_id": "w-rec2", "conversation_id": conv, "status": "running"}])
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home))
+    try:
+        w = svc.get_worker("w-rec2")
+        assert w["status"] == "completed"
+        assert w["result"] == "transcript only result"
+        events = [e for e in svc.list_events("s-test-1")
+                  if e["type"] == "worker_completed" and e["worker_id"] == "w-rec2"]
+        assert len(events) == 1
+    finally:
+        svc.close()
+
+
+def test_recovery_waits_for_running_session_then_completes_once(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-live"
+    now_ms = int(time.time() * 1000)
+    _write_codebuddy_db(home, [{
+        "id": conv, "workspace": str(tmp_path),
+        "created_at": now_ms - 1000, "last_message_at": now_ms, "status": "Pending",
+    }])
+    _write_transcript(home, conv, [
+        {"type": "message", "role": "user", "timestamp": now_ms - 1000,
+         "content": [{"type": "input_text", "text": "work"}]},
+        {"type": "reasoning", "timestamp": now_ms, "content": "thinking"},
+        {"type": "function_call", "timestamp": now_ms + 10, "name": "Bash"},
+    ])
+    _seed_state(tmp_path, [{"worker_id": "w-live", "conversation_id": conv, "status": "running"}])
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home), recovery_poll_interval_sec=0.05)
+    try:
+        w = svc.get_worker("w-live")
+        assert w["status"] == "running"
+        assert w["phase"] == "recovering"
+        assert not [e for e in svc.list_events("s-test-1")
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-live"]
+
+        later_ms = int(time.time() * 1000) + 2000
+        _append_transcript(home, conv, [
+            {"type": "message", "role": "assistant", "timestamp": later_ms,
+             "content": [{"type": "output_text", "text": "late final result"}]},
+            {"type": "acp-terminal-state", "timestamp": later_ms + 10, "stopReason": "end_turn"},
+        ])
+        _write_codebuddy_db(home, [{
+            "id": conv, "workspace": str(tmp_path),
+            "created_at": now_ms - 1000, "last_message_at": later_ms + 10,
+            "status": "Completed",
+        }])
+        _wait_until(lambda: svc.get_worker("w-live")["status"] == "completed",
+                    desc="recovered running worker complete")
+        w = svc.get_worker("w-live")
+        assert "late final result" in w["result"]
+        assert w["phase"] == "done"
+        time.sleep(0.2)
+        events = [e for e in svc.list_events("s-test-1")
+                  if e["type"] == "worker_completed" and e["worker_id"] == "w-live"]
+        assert len(events) == 1
+    finally:
+        svc.close()
+
+
+def test_recovery_does_not_reuse_old_completion_for_new_turn(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-stale"
+    old_sec = time.time() - 3600
+    old_ms = int(old_sec * 1000)
+    path = _write_transcript(home, conv, [
+        {"type": "message", "role": "user", "timestamp": old_ms - 1000,
+         "content": [{"type": "input_text", "text": "old turn"}]},
+        {"type": "message", "role": "assistant", "timestamp": old_ms,
+         "content": [{"type": "output_text", "text": "old answer"}]},
+        {"type": "acp-terminal-state", "timestamp": old_ms + 10, "stopReason": "end_turn"},
+    ])
+    os.utime(path, (old_sec, old_sec))
+    _write_codebuddy_db(home, [{
+        "id": conv, "workspace": str(tmp_path),
+        "created_at": old_ms - 1000, "last_message_at": old_ms + 10, "status": "Completed",
+    }])
+    _seed_state(tmp_path, [{"worker_id": "w-stale", "conversation_id": conv, "status": "running"}])
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home), recovery_poll_interval_sec=0.05)
+    try:
+        w = svc.get_worker("w-stale")
+        assert w["status"] == "running"
+        assert w["phase"] == "recovering"
+        assert not [e for e in svc.list_events("s-test-1")
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-stale"]
+
+        new_ms = int(time.time() * 1000) + 100
+        _append_transcript(home, conv, [
+            {"type": "message", "role": "assistant", "timestamp": new_ms,
+             "content": [{"type": "output_text", "text": "new answer"}]},
+            {"type": "acp-terminal-state", "timestamp": new_ms + 10, "stopReason": "end_turn"},
+        ])
+        _write_codebuddy_db(home, [{
+            "id": conv, "workspace": str(tmp_path),
+            "created_at": old_ms - 1000, "last_message_at": new_ms + 10, "status": "Completed",
+        }])
+        _wait_until(lambda: svc.get_worker("w-stale")["status"] == "completed",
+                    desc="stale worker complete with new turn")
+        assert "new answer" in svc.get_worker("w-stale")["result"]
+        assert len([e for e in svc.list_events("s-test-1")
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-stale"]) == 1
+    finally:
+        svc.close()
+
+
+def test_recovery_failed_missing_and_no_result_boundaries(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv_fail = "conv-rec-fail"
+    conv_empty = "conv-rec-empty"
+    now_ms = int(time.time() * 1000)
+    _write_codebuddy_db(home, [
+        {"id": conv_fail, "workspace": str(tmp_path), "created_at": now_ms - 1000,
+         "last_message_at": now_ms, "status": "Failed"},
+        {"id": conv_empty, "workspace": str(tmp_path), "created_at": now_ms - 1000,
+         "last_message_at": now_ms, "status": "Completed"},
+    ])
+    _write_transcript(home, conv_fail, [
+        {"type": "message", "role": "user", "timestamp": now_ms - 1000,
+         "content": [{"type": "input_text", "text": "x"}]},
+        {"type": "message", "role": "assistant", "timestamp": now_ms,
+         "content": [{"type": "output_text", "text": "partial"}]},
+    ])
+    _seed_state(tmp_path, [
+        {"worker_id": "w-fail", "conversation_id": conv_fail, "status": "running"},
+        {"worker_id": "w-missing", "conversation_id": "conv-rec-missing", "status": "running"},
+        {"worker_id": "w-noconv", "conversation_id": None, "status": "starting"},
+        {"worker_id": "w-empty", "conversation_id": conv_empty, "status": "running"},
+    ])
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home))
+    try:
+        wf = svc.get_worker("w-fail")
+        assert wf["status"] == "failed" and "Failed" in wf["error"]
+        wm = svc.get_worker("w-missing")
+        assert wm["status"] == "failed" and "not found" in wm["error"]
+        wn = svc.get_worker("w-noconv")
+        assert wn["status"] == "failed" and "session id" in wn["error"]
+        we = svc.get_worker("w-empty")
+        assert we["status"] == "completed" and we["result"] == "" and we["completed_at"]
+
+        events = svc.list_events("s-test-1")
+        for wid in ("w-fail", "w-missing", "w-noconv"):
+            assert len([e for e in events
+                        if e["type"] == "worker_failed" and e["worker_id"] == wid]) == 1
+        assert len([e for e in events
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-empty"]) == 1
+    finally:
+        svc.close()
+
+
+def test_recovery_event_dedupe_and_terminal_event_repair(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-dedup"
+    now_ms = int(time.time() * 1000)
+    _write_transcript(home, conv, [
+        {"type": "message", "role": "user", "timestamp": now_ms - 1000,
+         "content": [{"type": "input_text", "text": "hi"}]},
+        {"type": "message", "role": "assistant", "timestamp": now_ms,
+         "content": [{"type": "output_text", "text": "dedup result"}]},
+        {"type": "acp-terminal-state", "timestamp": now_ms + 10, "stopReason": "end_turn"},
+    ])
+    _write_codebuddy_db(home, [{
+        "id": conv, "workspace": str(tmp_path),
+        "created_at": now_ms - 1000, "last_message_at": now_ms + 10, "status": "Completed",
+    }])
+    db_path = str(tmp_path / "state" / "superagent.db")
+    st = Store(db_path)
+    st.create_super(super_id="s-test-1", name="main",
+                    conversation_id="conv-super-test", cwd=str(tmp_path),
+                    acp_cli="buddycn", auto_wake=False)
+    st.create_worker(worker_id="w-dedup", super_id="s-test-1", title="dedup",
+                     prompt="task", backend="buddycn", cwd=str(tmp_path),
+                     conversation_id=conv, status="queued")
+    st.update_worker("w-dedup", status="running")
+    st.add_event("s-test-1", "w-dedup", "worker_completed", "already emitted",
+                 {"worker_id": "w-dedup", "status": "completed"})
+    st.create_worker(worker_id="w-repair", super_id="s-test-1", title="repair",
+                     prompt="task", backend="buddycn", cwd=str(tmp_path),
+                     status="queued")
+    st.update_worker("w-repair", status="completed", result="already done",
+                     completed_at=datetime.now().isoformat())
+    st.close()
+
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home))
+    try:
+        assert svc.get_worker("w-dedup")["status"] == "completed"
+        assert svc.get_worker("w-dedup")["result"] == "dedup result"
+        dedup_events = [e for e in svc.list_events("s-test-1")
+                        if e["worker_id"] == "w-dedup" and e["type"] == "worker_completed"]
+        assert len(dedup_events) == 1
+        assert dedup_events[0]["summary"] == "already emitted"
+
+        repair_events = [e for e in svc.list_events("s-test-1")
+                         if e["worker_id"] == "w-repair" and e["type"] == "worker_completed"]
+        assert len(repair_events) == 1
+        assert repair_events[0]["payload"]["result_excerpt"] == "already done"
+    finally:
+        svc.close()
+
+
+def test_recovery_stale_pending_tool_call_finalizes_completed(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-stale-call"
+    old_sec = time.time() - 3600
+    old_ms = int(old_sec * 1000)
+    path = _write_transcript(home, conv, [
+        {"type": "message", "role": "user", "timestamp": old_ms - 1000,
+         "content": [{"type": "input_text", "text": "run pipeline"}]},
+        {"type": "message", "role": "assistant", "timestamp": old_ms,
+         "content": [{"type": "output_text", "text": "pipeline finished"}]},
+        {"type": "function_call", "timestamp": old_ms + 10, "name": "Agent",
+         "callId": "call-stale-1", "arguments": "{}"},
+    ])
+    os.utime(path, (old_sec, old_sec))
+    _write_codebuddy_db(home, [{
+        "id": conv, "workspace": str(tmp_path),
+        "created_at": old_ms - 1000, "last_message_at": old_ms + 10, "status": "Completed",
+    }])
+    _seed_state(tmp_path, [{"worker_id": "w-stale-call", "conversation_id": conv,
+                            "status": "running",
+                            "turn_started_at": datetime.fromtimestamp(old_sec).isoformat()}])
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home))
+    try:
+        w = svc.get_worker("w-stale-call")
+        assert w["status"] == "completed"
+        assert w["result"] == "pipeline finished"
+        assert w["completed_at"]
+        events = [e for e in svc.list_events("s-test-1")
+                  if e["type"] == "worker_completed" and e["worker_id"] == "w-stale-call"]
+        assert len(events) == 1
+    finally:
+        svc.close()
+
+
+def test_recovery_fresh_pending_tool_call_waits(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-fresh-call"
+    now_ms = int(time.time() * 1000)
+    _write_transcript(home, conv, [
+        {"type": "message", "role": "user", "timestamp": now_ms - 1000,
+         "content": [{"type": "input_text", "text": "run pipeline"}]},
+        {"type": "message", "role": "assistant", "timestamp": now_ms,
+         "content": [{"type": "output_text", "text": "still working"}]},
+        {"type": "function_call", "timestamp": now_ms + 10, "name": "Agent",
+         "callId": "call-fresh-1", "arguments": "{}"},
+    ])
+    _write_codebuddy_db(home, [{
+        "id": conv, "workspace": str(tmp_path),
+        "created_at": now_ms - 1000, "last_message_at": now_ms + 10, "status": "Completed",
+    }])
+    _seed_state(tmp_path, [{"worker_id": "w-fresh-call", "conversation_id": conv,
+                            "status": "running"}])
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home), recovery_poll_interval_sec=0.05)
+    try:
+        w = svc.get_worker("w-fresh-call")
+        assert w["status"] == "running"
+        assert w["phase"] == "recovering"
+        assert not [e for e in svc.list_events("s-test-1")
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-fresh-call"]
+    finally:
+        svc.close()
+
+
+def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
+    from superagent import autostart
+
+    monkeypatch.delenv("SUPERAGENT_DATA_DIR", raising=False)
+    monkeypatch.setenv("SUPERAGENT_CWD", str(tmp_path / "cwd"))
+    mcp_path = tmp_path / "mcp.json"
+    mcp_path.write_text(json.dumps({
+        "mcpServers": {"superagent": {"env": {"SUPERAGENT_DATA_DIR": str(tmp_path / "mcp-data")}}}
+    }), encoding="utf-8")
+    monkeypatch.setenv("SUPERAGENT_MCP_CONFIG", str(mcp_path))
+    assert os.path.normcase(autostart.configured_data_dir(str(tmp_path / "cwd"))) == \
+        os.path.normcase(os.path.abspath(str(tmp_path / "mcp-data")))
+
+    monkeypatch.setenv("SUPERAGENT_DATA_DIR", str(tmp_path / "env-data"))
+    assert os.path.normcase(autostart.configured_data_dir(str(tmp_path / "cwd"))) == \
+        os.path.normcase(os.path.abspath(str(tmp_path / "env-data")))
+
+    ok = autostart._check_health_data_dir(
+        {"ok": True, "data_dir": str(tmp_path / "mcp-data")},
+        str(tmp_path / "mcp-data"), "http://127.0.0.1:8765")
+    assert ok["ok"] is True
+    bad = autostart._check_health_data_dir(
+        {"ok": True, "data_dir": str(tmp_path / "mcp-data")},
+        str(tmp_path / "env-data"), "http://127.0.0.1:8765")
+    assert bad["ok"] is False and "another data_dir" in bad["error"]

@@ -86,7 +86,7 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         svc = self.service
         if method == "GET" and parts == ["health"]:
             return 200, {"ok": True, "service": "superagent", "version": __version__,
-                         "pid": __import__("os").getpid()}
+                         "pid": __import__("os").getpid(), "data_dir": svc.cfg.data_dir}
         if method == "GET" and parts == ["api", "state"]:
             return 200, {"ok": True, **svc.get_state()}
 

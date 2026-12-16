@@ -11,6 +11,13 @@ def _now() -> str:
     return datetime.now().isoformat()
 
 
+def _to_ts(value: str) -> Optional[float]:
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except Exception:
+        return None
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS superagents (
     super_id TEXT PRIMARY KEY,
@@ -38,7 +45,8 @@ CREATE TABLE IF NOT EXISTS workers (
     external INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    completed_at TEXT
+    completed_at TEXT,
+    turn_started_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_workers_super ON workers(super_id);
 CREATE INDEX IF NOT EXISTS idx_workers_conv ON workers(conversation_id);
@@ -72,6 +80,9 @@ class Store:
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
         if "last_attempt_at" not in cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN last_attempt_at TEXT")
+        worker_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(workers)").fetchall()}
+        if "turn_started_at" not in worker_cols:
+            self._conn.execute("ALTER TABLE workers ADD COLUMN turn_started_at TEXT")
         self._conn.commit()
 
     def close(self) -> None:
@@ -162,7 +173,7 @@ class Store:
 
     def update_worker(self, worker_id: str, **fields) -> None:
         allowed = {"conversation_id", "title", "prompt", "backend", "cwd", "model",
-                   "status", "result", "error", "external", "completed_at"}
+                   "status", "result", "error", "external", "completed_at", "turn_started_at"}
         sets, vals = [], []
         for k, v in fields.items():
             if k in allowed:
@@ -187,6 +198,30 @@ class Store:
                 (super_id, worker_id, event_type, summary or "",
                  json.dumps(payload or {}, ensure_ascii=False), now))
             return int(cur.lastrowid)
+
+    def has_worker_event_since(self, worker_id: str, event_types: tuple[str, ...] | list[str],
+                               since: str | None) -> bool:
+        """是否存在该 worker 在 since 之后（含）产生的指定类型事件；用于幂等补发。"""
+        types = [str(t) for t in (event_types or [])]
+        if not worker_id or not types:
+            return False
+        placeholders = ",".join("?" for _ in types)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT created_at FROM events WHERE worker_id=? AND type IN ({placeholders})",
+                [worker_id] + types).fetchall()
+        if not rows:
+            return False
+        if not since:
+            return True
+        since_ts = _to_ts(str(since))
+        for row in rows:
+            if since_ts is None:
+                return True
+            created_ts = _to_ts(str(row["created_at"] or ""))
+            if created_ts is None or created_ts >= since_ts:
+                return True
+        return False
 
     def list_events(self, super_id: str | None = None, include_delivered: bool = True,
                     limit: int = 200) -> list[dict]:
