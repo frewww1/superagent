@@ -1,0 +1,916 @@
+"""Superagent 协调服务：会话注册、worker 生命周期、事件收件箱、合并唤醒与审批挂起。"""
+import logging
+import os
+import threading
+import time
+import uuid
+from datetime import datetime
+
+from .acp_runner import AcpTurn, auto_permission_response, run_turn
+from .config import Config
+from .store import Store
+from .transcript import last_assistant_text, recent_sessions, session_detail
+
+logger = logging.getLogger("superagent")
+
+
+class ServiceError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+class NotFound(ServiceError):
+    def __init__(self, message: str = "not found"):
+        super().__init__(message, status=404)
+
+
+SUPERAGENT_BOOTSTRAP_PROMPT = """[Superagent bootstrap]
+
+你是 Superagent（常驻协调者）。用户只与你对话，你负责管理其他会话（worker）。
+
+工作方式：
+1. 用户提出需求时，用 MCP 工具 spawn_worker 派发后台会话，不要自己直接执行耗时/编码任务（除非用户明确要求你直接做）。
+2. 系统会在 worker 完成 / 失败 / 停止 / 待审批时，自动把事件摘要作为新消息发到本会话（以 "[Superagent event digest]" 开头）。
+3. 收到事件后，你根据摘要决定下一步并调用工具：
+   - list_workers / get_worker：查看 worker 状态与结果
+   - spawn_worker：派发新的 worker
+   - continue_worker：让某个 worker 继续/追问
+   - stop_worker：停止某个 worker
+   - resolve_interaction：处理 worker 的审批/提问（传入 worker_id / request_id / decision）
+   - list_recent_sessions：查看最近的会话（标题/状态/在做什么），用于挑选要接管的会话
+   - get_session_detail：查看某个会话的详情（首条诉求、最近用户消息与回复）
+   - adopt_session：接管用户已有的会话（conversation_id）
+   - unbind_worker / unbind_superagent：解绑某个 worker 或整个 superagent
+   - list_events / ack_events：查看/确认事件
+   - noop：本次事件无需动作
+4. 每次决策后用一两句话向用户汇报：当前进展 + 你的决定。不要编造未发生的工具调用。
+
+请回复“Superagent 已就绪”，然后等待用户或事件。"""
+
+
+PROMOTE_INSTRUCTIONS = """[Superagent 已激活]
+
+你当前所在的会话刚刚被升级为 Superagent（常驻协调者）。用户只与你对话，你负责管理其他会话（worker）。
+
+工作方式：
+1. 用户提出需求时，用 MCP 工具 spawn_worker 派发后台 worker 会话，不要自己直接执行耗时/编码任务（除非用户明确要求你直接做）。
+2. 系统会在 worker 完成 / 失败 / 停止 / 待审批时，自动把事件摘要作为新消息发到本会话（以 "[Superagent event digest]" 开头）。
+3. 收到事件后，根据摘要用工具决定下一步：
+   - list_workers / get_worker：查看 worker 状态与结果
+   - spawn_worker：派发新 worker
+   - continue_worker：让某个 worker 继续/追问
+   - stop_worker：停止某个 worker
+   - resolve_interaction：处理 worker 的审批/提问（worker_id / request_id / decision）
+   - list_recent_sessions：查看最近的会话（标题/状态/在做什么），用于挑选要接管的会话
+   - get_session_detail：查看某个会话的详情（首条诉求、最近用户消息与回复）
+   - adopt_session：接管已有会话（conversation_id）
+   - unbind_worker / unbind_superagent：解绑某个 worker 或整个 superagent
+   - list_events / ack_events：查看/确认事件
+   - noop：本次事件无需动作
+4. 每次决策后用一两句话向用户汇报：当前进展 + 你的决定。不要编造未发生的工具调用。
+5. 若 MCP 工具暂不可见，请提示用户检查 superagent MCP 配置（见 superagent/mcp.example.json）。
+
+现在请回复用户“已升级为 Superagent，请告诉我需要安排的任务”，然后等待用户指令或 worker 事件。"""
+
+
+def _now() -> str:
+    return datetime.now().isoformat()
+
+
+def _parse_iso(value: str) -> float:
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except Exception:
+        return 0.0
+
+
+class SuperagentService:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.default_cwd = os.path.abspath(cfg.cwd or os.getcwd())
+        self.store = Store(os.path.join(os.path.abspath(cfg.data_dir), "superagent.db"))
+        self._lock = threading.RLock()
+        self._turns: dict[str, AcpTurn] = {}
+        self._live: dict[str, dict] = {}
+        self._interactions: dict[tuple[str, str], dict] = {}
+        self._waking: set[str] = set()
+        self._wake_threads: dict[str, threading.Thread] = {}
+        self._wake_turns: dict[str, AcpTurn] = {}
+        self._worker_threads: dict[str, threading.Thread] = {}
+        self._last_wake_error: dict[str, str] = {}
+        self._stop_event = threading.Event()
+        self._coordinator_thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        if self._coordinator_thread and self._coordinator_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._coordinator_thread = threading.Thread(
+            target=self._coordinator_loop, daemon=True, name="superagent-coordinator")
+        self._coordinator_thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            turns = list(self._turns.values()) + list(self._wake_turns.values())
+            keys = list(self._interactions.keys())
+            threads = list(self._wake_threads.values()) + list(self._worker_threads.values())
+        for turn in turns:
+            try:
+                turn.cancel()
+            except Exception:
+                pass
+        for key in keys:
+            self._release_interaction(key, cancelled=True)
+        if self._coordinator_thread and self._coordinator_thread.is_alive():
+            self._coordinator_thread.join(timeout=2.0)
+        current = threading.current_thread()
+        for t in threads:
+            if t is not current and t.is_alive():
+                t.join(timeout=6.0)
+
+    def close(self) -> None:
+        self.stop()
+        self.store.close()
+
+    # ------------------------------------------------------------------
+    # superagent
+    # ------------------------------------------------------------------
+    def create_superagent(self, name: str = "main", cwd: str | None = None,
+                          acp_cli: str | None = None,
+                          bind_conversation_id: str | None = None,
+                          auto_wake: bool | None = None) -> dict:
+        work_cwd = os.path.abspath(cwd or self.default_cwd)
+        backend = acp_cli or self.cfg.acp_cli
+        super_id = "s-" + uuid.uuid4().hex[:9]
+        bootstrap_reply = ""
+        if bind_conversation_id:
+            conversation_id = str(bind_conversation_id).strip()
+            if self.store.get_super_by_conversation(conversation_id):
+                raise ServiceError("conversation already bound to a superagent")
+        else:
+            res = run_turn(
+                prompt=SUPERAGENT_BOOTSTRAP_PROMPT,
+                conversation_id=None,
+                cwd=work_cwd,
+                acp_cli=backend,
+                timeout=min(self.cfg.turn_timeout_sec, 3600.0),
+            )
+            if res.get("cancelled") or res.get("is_error"):
+                raise ServiceError(f"failed to create superagent conversation: "
+                                   f"{res.get('error') or res.get('stop_reason')}")
+            conversation_id = str(res.get("session_id") or "").strip()
+            if not conversation_id:
+                raise ServiceError("ACP session/new returned no sessionId")
+            bootstrap_reply = (res.get("result") or "").strip()
+        sup = self.store.create_super(
+            super_id=super_id, name=name or conversation_id[:8],
+            conversation_id=conversation_id, cwd=work_cwd, acp_cli=backend,
+            auto_wake=self.cfg.auto_wake if auto_wake is None else bool(auto_wake))
+        out = self._super_view(sup)
+        out["bootstrap_reply"] = bootstrap_reply
+        return out
+
+    def promote_superagent(self, conversation_id: str, name: str = "",
+                           cwd: str | None = None,
+                           auto_wake: bool | None = None) -> dict:
+        """把已有会话（当前对话）升级/绑定为 superagent，不新建对话、不注入回合。"""
+        conv = str(conversation_id or "").strip()
+        if not conv:
+            raise ServiceError("conversation_id is required")
+        existing = self.store.get_super_by_conversation(conv)
+        if existing:
+            out = self._super_view(existing)
+            out["already"] = True
+            out["instructions"] = PROMOTE_INSTRUCTIONS
+            return out
+        worker = self.store.find_worker_by_conversation(conv)
+        if worker:
+            raise ServiceError("conversation is already managed as a worker; cannot promote")
+        super_id = "s-" + uuid.uuid4().hex[:9]
+        work_cwd = os.path.abspath(cwd or self.default_cwd)
+        sup = self.store.create_super(
+            super_id=super_id, name=name or conv[:8],
+            conversation_id=conv, cwd=work_cwd, acp_cli=self.cfg.acp_cli,
+            auto_wake=self.cfg.auto_wake if auto_wake is None else bool(auto_wake))
+        out = self._super_view(sup)
+        out["already"] = False
+        out["instructions"] = PROMOTE_INSTRUCTIONS
+        return out
+
+    def _require_super(self, super_id: str | None) -> dict:
+        if super_id:
+            sup = self.store.get_super(super_id)
+            if not sup:
+                raise NotFound(f"superagent not found: {super_id}")
+            return sup
+        supers = self.store.list_supers()
+        if len(supers) == 1:
+            return supers[0]
+        if not supers:
+            raise NotFound("no superagent exists; create one first")
+        raise ServiceError("super_id is required when multiple superagents exist")
+
+    def list_superagents(self) -> list[dict]:
+        return [self._super_view(s) for s in self.store.list_supers()]
+
+    def get_superagent(self, super_id: str) -> dict:
+        sup = self.store.get_super(super_id)
+        if not sup:
+            raise NotFound(f"superagent not found: {super_id}")
+        return self._super_view(sup)
+
+    def _super_view(self, sup: dict) -> dict:
+        out = dict(sup)
+        out["auto_wake"] = bool(out.get("auto_wake"))
+        out["pending_events"] = self.store.count_pending(sup["super_id"])
+        out["waking"] = sup["super_id"] in self._waking
+        out["last_wake_error"] = self._last_wake_error.get(sup["super_id"], "")
+        return out
+
+    def set_auto_wake(self, super_id: str, enabled: bool) -> dict:
+        if not self.store.get_super(super_id):
+            raise NotFound(f"superagent not found: {super_id}")
+        self.store.update_super(super_id, auto_wake=1 if enabled else 0)
+        return self.get_superagent(super_id)
+
+    # ------------------------------------------------------------------
+    # worker 生命周期
+    # ------------------------------------------------------------------
+    def spawn_worker(self, super_id: str | None, task: str, title: str = "",
+                     cwd: str | None = None, model: str = "",
+                     acp_cli: str | None = None) -> dict:
+        if not task or not task.strip():
+            raise ServiceError("task is required")
+        sup = self._require_super(super_id)
+        worker_id = "w-" + uuid.uuid4().hex[:9]
+        work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
+        backend = acp_cli or sup.get("acp_cli") or self.cfg.acp_cli
+        task_text = task.strip()
+        worker_title = (title or task_text.splitlines()[0])[:100]
+        self.store.create_worker(
+            worker_id=worker_id, super_id=sup["super_id"], title=worker_title,
+            prompt=task_text, backend=backend, cwd=work_cwd, model=model or "",
+            status="queued")
+        self._start_worker_turn(worker_id, task_text, is_new=True)
+        return self.get_worker(worker_id)
+
+    def continue_worker(self, worker_id: str, prompt: str) -> dict:
+        worker = self.store.get_worker(worker_id)
+        if not worker:
+            raise NotFound(f"worker not found: {worker_id}")
+        if not prompt or not prompt.strip():
+            raise ServiceError("prompt is required")
+        with self._lock:
+            turn = self._turns.get(worker_id)
+        if turn is not None and not turn.cancelled:
+            raise ServiceError("worker is busy")
+        if not worker.get("conversation_id"):
+            raise ServiceError("worker has no conversation_id yet")
+        self._start_worker_turn(worker_id, prompt.strip(), is_new=False)
+        return self.get_worker(worker_id)
+
+    def stop_worker(self, worker_id: str) -> dict:
+        worker = self.store.get_worker(worker_id)
+        if not worker:
+            raise NotFound(f"worker not found: {worker_id}")
+        with self._lock:
+            turn = self._turns.get(worker_id)
+        self._release_worker_interactions(worker_id)
+        if turn is not None and not turn.cancelled:
+            turn.cancel()
+            return {"ok": True, "worker_id": worker_id, "status": "stopping"}
+        status = worker.get("status") or ""
+        if status not in ("stopped", "completed", "failed"):
+            self.store.update_worker(worker_id, status="stopped", completed_at=_now())
+            self._live.setdefault(worker_id, {})["phase"] = "stopped"
+            self._emit_worker_event(worker_id, "stopped", "", "stopped by request")
+            self._live.setdefault(worker_id, {})["current_tool"] = ""
+        return self.get_worker(worker_id)
+
+    def adopt_session(self, super_id: str | None, conversation_id: str,
+                      title: str = "", cwd: str | None = None) -> dict:
+        if not conversation_id or not conversation_id.strip():
+            raise ServiceError("conversation_id is required")
+        sup = self._require_super(super_id)
+        conv = conversation_id.strip()
+        existing = self.store.find_worker_by_conversation(conv)
+        if existing:
+            return self.get_worker(existing["worker_id"])
+        worker_id = "w-" + uuid.uuid4().hex[:9]
+        work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
+        self.store.create_worker(
+            worker_id=worker_id, super_id=sup["super_id"], title=title or conv[:12],
+            prompt="", backend=sup.get("acp_cli") or self.cfg.acp_cli,
+            cwd=work_cwd, conversation_id=conv, status="idle", external=True)
+        return self.get_worker(worker_id)
+
+    def unbind_worker(self, worker_id: str) -> dict:
+        """解绑一个 worker：取消进行中的回合并移除受管关系/事件（会话本身保留在 IDE）。"""
+        worker = self.store.get_worker(worker_id)
+        if not worker:
+            raise NotFound(f"worker not found: {worker_id}")
+        with self._lock:
+            turn = self._turns.get(worker_id)
+        self._release_worker_interactions(worker_id)
+        stopped = False
+        if turn is not None and not turn.cancelled:
+            try:
+                turn.cancel()
+                stopped = True
+            except Exception:
+                pass
+        self.store.delete_events_for_worker(worker_id)
+        self.store.delete_worker(worker_id)
+        with self._lock:
+            self._live.pop(worker_id, None)
+        return {
+            "ok": True, "unbound": True, "worker_id": worker_id,
+            "conversation_id": worker.get("conversation_id"),
+            "cancelled_running": stopped,
+        }
+
+    def unbind_superagent(self, super_id: str) -> dict:
+        """解绑 superagent（可传 super_id 或 conversation_id）：解除其绑定并释放受管 workers。"""
+        sup = self.store.get_super(super_id) or self.store.get_super_by_conversation(super_id)
+        if not sup:
+            raise NotFound(f"superagent not found: {super_id}")
+        sid = sup["super_id"]
+        with self._lock:
+            wake_turn = self._wake_turns.get(sid)
+        if wake_turn is not None and not wake_turn.cancelled:
+            try:
+                wake_turn.cancel()
+            except Exception:
+                pass
+        workers = self.store.list_workers(sid)
+        for w in workers:
+            wid = w["worker_id"]
+            self._release_worker_interactions(wid)
+            with self._lock:
+                turn = self._turns.get(wid)
+            if turn is not None and not turn.cancelled:
+                try:
+                    turn.cancel()
+                except Exception:
+                    pass
+            self.store.delete_events_for_worker(wid)
+            self.store.delete_worker(wid)
+            with self._lock:
+                self._live.pop(wid, None)
+        self.store.delete_events_for_super(sid)
+        self.store.delete_super(sid)
+        with self._lock:
+            self._last_wake_error.pop(sid, None)
+        return {
+            "ok": True, "unbound": True, "super_id": sid,
+            "conversation_id": sup.get("conversation_id"),
+            "unbound_workers": len(workers),
+        }
+
+    def list_recent_sessions(self, cwd: str | None = None, limit: int = 20,
+                             include_all_workspaces: bool = False) -> list[dict]:
+        """列出最近的 CodeBuddy 会话并标注是否已被本服务托管（superagent/worker）。"""
+        work_cwd = "" if include_all_workspaces else os.path.abspath(cwd or self.default_cwd)
+        sessions = recent_sessions(
+            cwd=work_cwd, limit=limit, transcript_home=self.cfg.transcript_home,
+            include_all_workspaces=include_all_workspaces)
+        for item in sessions:
+            self._annotate_session(item)
+        return sessions
+
+    def get_session_detail(self, conversation_id: str) -> dict:
+        conv = str(conversation_id or "").strip()
+        if not conv:
+            raise ServiceError("conversation_id is required")
+        detail = session_detail(conv, transcript_home=self.cfg.transcript_home)
+        if not detail:
+            raise NotFound(f"session not found: {conv}")
+        self._annotate_session(detail)
+        return detail
+
+    def _annotate_session(self, item: dict) -> None:
+        conv = str(item.get("conversation_id") or "")
+        sup = self.store.get_super_by_conversation(conv) if conv else None
+        worker = self.store.find_worker_by_conversation(conv) if conv else None
+        if sup:
+            item["managed_as"] = "superagent"
+            item["managed_id"] = sup["super_id"]
+        elif worker:
+            item["managed_as"] = "worker"
+            item["managed_id"] = worker["worker_id"]
+            with self._lock:
+                live_phase = self._live.get(worker["worker_id"], {}).get("phase") or ""
+            item["worker_status"] = live_phase or worker.get("status") or ""
+        else:
+            item["managed_as"] = ""
+            item["managed_id"] = ""
+
+    def _start_worker_turn(self, worker_id: str, prompt: str, is_new: bool) -> None:
+        with self._lock:
+            existing = self._turns.get(worker_id)
+            if existing is not None and not existing.cancelled:
+                raise ServiceError("worker is busy")
+            turn = AcpTurn()
+            self._turns[worker_id] = turn
+            self._live[worker_id] = {"phase": "starting", "current_tool": ""}
+        self.store.update_worker(worker_id, status="starting", error="", completed_at=None)
+        t = threading.Thread(
+            target=self._worker_turn_main, args=(worker_id, prompt, is_new, turn),
+            daemon=True, name=f"worker-{worker_id[:8]}")
+        with self._lock:
+            self._worker_threads[worker_id] = t
+        t.start()
+
+    def _worker_turn_main(self, worker_id: str, prompt: str, is_new: bool,
+                          turn: AcpTurn) -> None:
+        live = self._live.setdefault(worker_id, {"phase": "starting", "current_tool": ""})
+
+        def on_event(ev: dict) -> None:
+            kind = ev.get("kind")
+            if kind == "system" and ev.get("subtype") == "init":
+                sid = ev.get("session_id")
+                if sid:
+                    w = self.store.get_worker(worker_id)
+                    if w and not w.get("conversation_id"):
+                        self.store.update_worker(worker_id, conversation_id=sid)
+                    live["conversation_id"] = sid
+                live["phase"] = "running"
+            elif kind == "thinking_delta":
+                live["phase"] = "thinking"
+            elif kind in ("text_delta", "text"):
+                live["phase"] = "responding"
+                live["current_tool"] = ""
+            elif kind == "tool_use":
+                live["phase"] = "tool"
+                live["current_tool"] = str(ev.get("tool") or "")
+            elif kind == "tool_result":
+                live["phase"] = "running"
+                live["current_tool"] = ""
+            elif kind == "result":
+                live["phase"] = "finishing"
+
+        def on_interaction(kind: str, payload: dict):
+            return self._handle_interaction(worker_id, kind, payload)
+
+        status = "failed"
+        result_text = ""
+        error_text = ""
+        try:
+            worker = self.store.get_worker(worker_id) or {}
+            conv_id = None if is_new else worker.get("conversation_id")
+            self.store.update_worker(worker_id, status="running")
+            live["phase"] = "running"
+            res = run_turn(
+                prompt=prompt,
+                conversation_id=conv_id,
+                cwd=worker.get("cwd") or self.default_cwd,
+                acp_cli=worker.get("backend") or self.cfg.acp_cli,
+                model=worker.get("model") or None,
+                turn=turn,
+                on_event=on_event,
+                on_interaction=on_interaction,
+                timeout=self.cfg.turn_timeout_sec,
+            )
+            final_sid = str(res.get("session_id") or conv_id or "")
+            if is_new and final_sid:
+                self.store.update_worker(worker_id, conversation_id=final_sid)
+            result_text = (res.get("result") or "").strip()
+            if not result_text and final_sid:
+                try:
+                    result_text = last_assistant_text(
+                        final_sid, self.cfg.transcript_home)
+                except Exception:
+                    result_text = ""
+            cancelled = bool(res.get("cancelled"))
+            if cancelled:
+                status = "stopped"
+                error_text = "cancelled"
+            elif res.get("is_error"):
+                status = "failed"
+                error_text = str(res.get("error") or res.get("stop_reason") or "failed")
+            else:
+                status = "completed"
+        except Exception as e:
+            if turn.cancelled:
+                status = "stopped"
+                error_text = "cancelled"
+            else:
+                status = "failed"
+                error_text = str(e)
+                logger.warning("worker %s turn failed: %s", worker_id, error_text)
+
+        self.store.update_worker(
+            worker_id, status=status, result=result_text,
+            error=error_text or "", completed_at=_now())
+        live["phase"] = {"completed": "done", "failed": "failed"}.get(status, "stopped")
+        live["current_tool"] = ""
+        self._release_worker_interactions(worker_id)
+        self._emit_worker_event(worker_id, status, result_text, error_text or "")
+        with self._lock:
+            if self._turns.get(worker_id) is turn:
+                self._turns.pop(worker_id, None)
+            if self._worker_threads.get(worker_id) is threading.current_thread():
+                self._worker_threads.pop(worker_id, None)
+
+    def _emit_worker_event(self, worker_id: str, status: str,
+                           result_text: str, error_text: str) -> None:
+        worker = self.store.get_worker(worker_id)
+        if not worker:
+            return
+        title = (worker.get("title") or "")[:80]
+        head = f"worker {worker_id} ({title}) {status}"
+        if status == "completed":
+            excerpt = (result_text or "(无文本输出)")[:1500]
+            summary = f"{head}: {excerpt}"
+        elif status == "failed":
+            summary = f"{head}: {(error_text or result_text or 'failed')[:1000]}"
+        else:
+            summary = f"{head}: {error_text or 'stopped'}"
+        event_type = {
+            "completed": "worker_completed",
+            "failed": "worker_failed",
+            "stopped": "worker_stopped",
+        }.get(status, "worker_event")
+        payload = {
+            "worker_id": worker_id,
+            "conversation_id": worker.get("conversation_id"),
+            "status": status,
+            "result_excerpt": (result_text or "")[:3000],
+            "error": (error_text or "")[:1000],
+        }
+        self.store.add_event(worker["super_id"], worker_id, event_type, summary, payload)
+
+    # ------------------------------------------------------------------
+    # 交互挂起（ask 策略）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _permission_response(mode: str, options: list[dict]) -> dict:
+        if mode == "allow":
+            return auto_permission_response(options)
+        chosen = None
+        for opt in options:
+            kind = str(opt.get("kind") or "").lower()
+            if kind.startswith("reject") or kind.startswith("deny"):
+                chosen = opt
+                break
+        if chosen is None:
+            return {"outcome": {"outcome": "cancelled"}}
+        return {"outcome": {"outcome": "selected",
+                            "optionId": str(chosen.get("optionId") or "")}}
+
+    def _handle_interaction(self, worker_id: str, kind: str, payload: dict):
+        if kind == "elicitation":
+            return {"action": "cancel"}
+        if kind != "permission":
+            return {}
+        options = list(payload.get("options") or [])
+        title = str(payload.get("title") or "Approval")
+        if self.cfg.approval_policy != "ask":
+            return auto_permission_response(options)
+
+        request_id = uuid.uuid4().hex[:8]
+        key = (worker_id, request_id)
+        waiter = {
+            "event": threading.Event(), "result": None,
+            "record": {"request_id": request_id, "kind": "permission",
+                       "title": title, "options": options,
+                       "created_at": _now()},
+        }
+        with self._lock:
+            self._interactions[key] = waiter
+        self.store.update_worker(worker_id, status="needs_attention")
+        self._live.setdefault(worker_id, {})["phase"] = "needs_attention"
+        worker = self.store.get_worker(worker_id) or {}
+        self.store.add_event(
+            worker.get("super_id", ""), worker_id, "interaction_request",
+            f"worker {worker_id} ({worker.get('title', '')[:60]}) 等待审批: {title}",
+            {"worker_id": worker_id, "request_id": request_id,
+             "title": title, "options": options})
+        timeout = self.cfg.approval_timeout_sec
+        answered = waiter["event"].wait(timeout=timeout if timeout > 0 else None)
+        with self._lock:
+            result = waiter.get("result")
+            self._interactions.pop(key, None)
+        current = self.store.get_worker(worker_id) or {}
+        if current.get("status") == "needs_attention":
+            self.store.update_worker(worker_id, status="running")
+        live = self._live.setdefault(worker_id, {})
+        if live.get("phase") == "needs_attention":
+            live["phase"] = "running"
+        if not answered or not isinstance(result, dict):
+            return self._permission_response("deny", options)
+        return result
+
+    def resolve_interaction(self, worker_id: str, request_id: str,
+                            decision: str = "", option_id: str = "") -> dict:
+        key = (worker_id, request_id)
+        with self._lock:
+            waiter = self._interactions.get(key)
+        if not waiter:
+            raise NotFound("interaction not found")
+        record = waiter["record"]
+        options = list(record.get("options") or [])
+        if option_id:
+            response = {"outcome": {"outcome": "selected", "optionId": option_id}}
+        else:
+            mode = "deny" if str(decision or "").lower() in (
+                "deny", "reject", "cancel", "cancelled") else "allow"
+            response = self._permission_response(mode, options)
+        waiter["result"] = response
+        waiter["event"].set()
+        return {"ok": True, "worker_id": worker_id,
+                "request_id": request_id, "response": response}
+
+    def _release_interaction(self, key: tuple[str, str], cancelled: bool = True) -> None:
+        with self._lock:
+            waiter = self._interactions.get(key)
+        if not waiter:
+            return
+        record = waiter.get("record") or {}
+        if record.get("kind") == "permission":
+            waiter["result"] = {"outcome": {"outcome": "cancelled"}}
+        else:
+            waiter["result"] = {"action": "cancel"}
+        waiter["event"].set()
+
+    def _release_worker_interactions(self, worker_id: str) -> None:
+        with self._lock:
+            keys = [k for k in self._interactions if k[0] == worker_id]
+        for key in keys:
+            self._release_interaction(key, cancelled=True)
+
+    def _pending_interactions_for(self, worker_id: str) -> list[dict]:
+        with self._lock:
+            return [dict(w["record"]) for (wid, _), w in self._interactions.items()
+                    if wid == worker_id]
+
+    # ------------------------------------------------------------------
+    # hook 事件入口（external/adopted 会话完成感知）
+    # ------------------------------------------------------------------
+    def hook_event(self, payload: dict) -> dict:
+        payload = payload if isinstance(payload, dict) else {}
+        conv = str(payload.get("conversation_id") or payload.get("session_id")
+                   or payload.get("sessionId") or payload.get("conversationId") or "")
+        raw_event = str(payload.get("event") or payload.get("hook_event_name")
+                        or payload.get("hookEventName") or "event")
+        ev = raw_event.strip().lower()
+        if not conv:
+            return {"ok": True, "ignored": True, "reason": "missing conversation_id/session_id"}
+        worker = self.store.find_worker_by_conversation(conv)
+        if not worker:
+            return {"ok": True, "ignored": True,
+                    "reason": "no worker bound to conversation", "conversation_id": conv}
+        worker_id = worker["worker_id"]
+        with self._lock:
+            active_turn = self._turns.get(worker_id)
+        if active_turn is not None and not active_turn.cancelled:
+            # 由本服务驱动的 turn 会通过 ACP 响应自行上报完成，忽略 hook 避免重复事件
+            return {"ok": True, "ignored": True,
+                    "reason": "service-driven worker turn is tracked by ACP", "worker_id": worker_id}
+
+        result_text = str(payload.get("result") or payload.get("message")
+                          or payload.get("last_message") or payload.get("text") or "").strip()
+        transcript_path = str(payload.get("transcript_path") or payload.get("transcriptPath") or "")
+        # Stop = Agent 完成响应（每轮）；SessionEnd 会在切换/清空会话时也触发，
+        # 不能当作完成信号（否则切换标签页会误判 worker 完成）。
+        terminal_events = ("stop", "subagentstop", "subagent_stop", "completed", "done")
+        if ev in ("sessionend", "session_end"):
+            if worker.get("status") == "completed" and (
+                    not result_text or result_text == (worker.get("result") or "")):
+                return {"ok": True, "deduped": True, "worker_id": worker_id,
+                        "worker": self.get_worker(worker_id)}
+            return {"ok": True, "ignored": True, "worker_id": worker_id,
+                    "reason": "SessionEnd fires on session switch/clear; use Stop for completion"}
+        if not result_text and ev in terminal_events:
+            try:
+                result_text = last_assistant_text(
+                    conv, self.cfg.transcript_home, transcript_path)
+            except Exception:
+                result_text = ""
+
+        if ev in terminal_events:
+            if worker.get("status") == "completed" and (
+                    not result_text or result_text == (worker.get("result") or "")):
+                return {"ok": True, "deduped": True, "worker_id": worker_id,
+                        "worker": self.get_worker(worker_id)}
+            if worker.get("status") == "stopped" and not result_text:
+                return {"ok": True, "deduped": True, "worker_id": worker_id,
+                        "worker": self.get_worker(worker_id)}
+            self.store.update_worker(worker_id, status="completed",
+                                     result=result_text or worker.get("result") or "",
+                                     error="", completed_at=_now())
+            self._live.setdefault(worker_id, {})["phase"] = "done"
+            self._emit_worker_event(worker_id, "completed", result_text, "")
+            return {"ok": True, "worker_id": worker_id, "worker": self.get_worker(worker_id)}
+
+        if ev in ("failed", "error"):
+            err = str(payload.get("error") or result_text or "hook reported failure")
+            self.store.update_worker(worker_id, status="failed", error=err,
+                                     completed_at=_now())
+            self._live.setdefault(worker_id, {})["phase"] = "failed"
+            self._emit_worker_event(worker_id, "failed", "", err)
+            return {"ok": True, "worker_id": worker_id, "worker": self.get_worker(worker_id)}
+
+        if ev in ("notification", "needs_attention", "approval", "ask", "permission_request"):
+            msg = str(payload.get("message") or result_text or raw_event)
+            self.store.update_worker(worker_id, status="needs_attention")
+            self._live.setdefault(worker_id, {})["phase"] = "needs_attention"
+            self.store.add_event(
+                worker["super_id"], worker_id, "worker_needs_attention",
+                f"worker {worker_id} ({worker.get('title', '')[:60]}) 需要关注: {msg[:1500]}",
+                {"worker_id": worker_id, "message": msg[:3000]})
+            return {"ok": True, "worker_id": worker_id, "worker": self.get_worker(worker_id)}
+
+        msg = str(payload.get("message") or result_text or raw_event)
+        self.store.add_event(
+            worker["super_id"], worker_id, "worker_event",
+            f"worker {worker_id} hook event={raw_event}: {msg[:500]}",
+            {"worker_id": worker_id, "event": raw_event, "message": msg[:3000]})
+        return {"ok": True, "worker_id": worker_id, "worker": self.get_worker(worker_id)}
+
+    # ------------------------------------------------------------------
+    # 事件 / 查询
+    # ------------------------------------------------------------------
+    def list_events(self, super_id: str | None = None, include_delivered: bool = True,
+                    limit: int = 200) -> list[dict]:
+        if super_id:
+            self._require_super(super_id)
+        return self.store.list_events(super_id=super_id,
+                                      include_delivered=include_delivered, limit=limit)
+
+    def ack_events(self, super_id: str, up_to_seq: int) -> dict:
+        sup = self._require_super(super_id)
+        count = self.store.ack_events(sup["super_id"], up_to_seq)
+        return {"ok": True, "super_id": sup["super_id"], "acked": count}
+
+    def get_worker(self, worker_id: str) -> dict:
+        worker = self.store.get_worker(worker_id)
+        if not worker:
+            raise NotFound(f"worker not found: {worker_id}")
+        out = dict(worker)
+        out["external"] = bool(out.get("external"))
+        with self._lock:
+            live = dict(self._live.get(worker_id, {}))
+        out["phase"] = live.get("phase") or out.get("status")
+        out["current_tool"] = live.get("current_tool") or ""
+        out["pending_interactions"] = self._pending_interactions_for(worker_id)
+        if (not out.get("result") and out.get("status") in ("completed", "idle")
+                and out.get("conversation_id")):
+            try:
+                fallback = last_assistant_text(
+                    out["conversation_id"], self.cfg.transcript_home)
+                if fallback:
+                    out["result"] = fallback
+            except Exception:
+                pass
+        return out
+
+    def list_workers(self, super_id: str | None = None) -> list[dict]:
+        workers = self.store.list_workers(super_id)
+        out = []
+        with self._lock:
+            live_map = {k: dict(v) for k, v in self._live.items()}
+            pending = {}
+            for (wid, _), w in self._interactions.items():
+                pending[wid] = pending.get(wid, 0) + 1
+        for w in workers:
+            live = live_map.get(w["worker_id"], {})
+            item = dict(w)
+            item["external"] = bool(item.get("external"))
+            item["phase"] = live.get("phase") or item.get("status")
+            item["current_tool"] = live.get("current_tool") or ""
+            item["pending_interactions"] = pending.get(w["worker_id"], 0)
+            result = item.get("result") or ""
+            if len(result) > 500:
+                item["result"] = result[:500] + "…"
+            out.append(item)
+        return out
+
+    def get_state(self) -> dict:
+        supers = self.list_superagents()
+        workers = self.store.list_workers()
+        counts: dict[str, int] = {}
+        for w in workers:
+            counts[w["status"]] = counts.get(w["status"], 0) + 1
+        return {
+            "superagents": supers,
+            "workers": len(workers),
+            "worker_status": counts,
+            "waking": sorted(self._waking),
+            "pending_events_total": sum(s["pending_events"] for s in supers),
+        }
+
+    # ------------------------------------------------------------------
+    # 协调循环：事件合并 + 唤醒 superagent
+    # ------------------------------------------------------------------
+    def _coordinator_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._coordinator_once()
+            except Exception:
+                logger.exception("coordinator tick failed")
+            self._stop_event.wait(self.cfg.poll_interval_sec)
+
+    def _coordinator_once(self) -> None:
+        now = time.time()
+        for sup in self.store.list_supers():
+            if not bool(sup.get("auto_wake")):
+                continue
+            sid = sup["super_id"]
+            if sid in self._waking:
+                continue
+            if not sup.get("conversation_id"):
+                continue
+            events = self.store.pending_events(sid, self.cfg.max_delivery_attempts)
+            if not events:
+                continue
+            # 失败重试退避：base * 2^attempts（避免 IDE/ACP 瞬时不可用把重试瞬间耗尽）
+            def _due(ev: dict) -> bool:
+                last_at = _parse_iso(ev.get("last_attempt_at") or "")
+                if not last_at:
+                    return True
+                delay = max(1.0, self.cfg.wake_debounce_sec) * (
+                    2 ** min(int(ev.get("attempts") or 0), 4))
+                return now - last_at >= delay
+
+            events = [e for e in events if _due(e)]
+            if not events:
+                continue
+            oldest = _parse_iso(events[0].get("created_at") or "") or now
+            if now - oldest < self.cfg.wake_debounce_sec:
+                continue
+            seqs = [e["seq"] for e in events]
+            self.store.claim_events(seqs)
+            digest = self._build_digest(sup, events)
+            with self._lock:
+                self._waking.add(sid)
+            t = threading.Thread(
+                target=self._wake_super_main,
+                args=(sid, sup["conversation_id"], digest, seqs),
+                daemon=True, name=f"wake-{sid}")
+            with self._lock:
+                self._wake_threads[sid] = t
+            t.start()
+
+    def _build_digest(self, sup: dict, events: list[dict]) -> str:
+        lines = [
+            "[Superagent event digest]",
+            f"时间: {_now()}  待判断事件: {len(events)} 条",
+            "以下事件需要你决定是否继续/停止/忽略对应 worker：",
+        ]
+        for ev in events:
+            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            lines.append(
+                f"- event#{ev['seq']} type={ev['type']} worker={ev.get('worker_id') or '-'} | {ev.get('summary', '')}")
+            details = payload.get("result_excerpt") or payload.get("options") or ""
+            if details:
+                text = str(details)
+                if len(text) > 1200:
+                    text = text[:1200] + "…"
+                lines.append(f"  details: {text}")
+        lines.append(
+            "请用 MCP 工具（list_workers / get_worker / continue_worker / stop_worker / "
+            "spawn_worker / adopt_session / resolve_interaction / list_events / ack_events / noop）"
+            "做决策，并用简短中文向用户汇报你的决定。")
+        return "\n".join(lines)
+
+    def _wake_super_main(self, super_id: str, conversation_id: str,
+                         digest: str, seqs: list[int]) -> None:
+        turn = AcpTurn()
+        with self._lock:
+            self._wake_turns[super_id] = turn
+        try:
+            sup = self.store.get_super(super_id) or {}
+            res = run_turn(
+                prompt=digest,
+                conversation_id=conversation_id,
+                cwd=sup.get("cwd") or self.default_cwd,
+                acp_cli=sup.get("acp_cli") or self.cfg.acp_cli,
+                turn=turn,
+                timeout=self.cfg.turn_timeout_sec,
+            )
+            if res.get("cancelled") or res.get("is_error"):
+                raise RuntimeError(str(res.get("error") or res.get("stop_reason") or "wake turn failed"))
+            self.store.update_super(super_id, last_wake_at=_now())
+            with self._lock:
+                self._last_wake_error.pop(super_id, None)
+            logger.info("woke superagent %s with %d event(s)", super_id, len(seqs))
+        except Exception as e:
+            logger.debug("wake superagent %s failed: %s", super_id, e)
+            with self._lock:
+                self._last_wake_error[super_id] = str(e)
+            try:
+                self.store.release_events(seqs)
+            except Exception:
+                pass
+        finally:
+            with self._lock:
+                self._waking.discard(super_id)
+                self._wake_threads.pop(super_id, None)
+                if self._wake_turns.get(super_id) is turn:
+                    self._wake_turns.pop(super_id, None)

@@ -1,0 +1,609 @@
+"""superagent 测试。运行：python -m pytest tests -q"""
+import json
+import os
+import sys
+import threading
+import time
+import urllib.request
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from superagent.config import Config
+from superagent.http_api import create_server
+from superagent.service import SuperagentService
+from superagent import transcript as transcript_mod
+
+FAKE_SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_acp_server.py")
+
+
+def _read_log(path: str) -> list[dict]:
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+    return out
+
+
+def _wait_until(pred, timeout: float = 12.0, interval: float = 0.05, desc: str = "condition"):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = pred()
+        if last:
+            return last
+        time.sleep(interval)
+    raise AssertionError(f"timeout waiting for {desc}; last={last!r}")
+
+
+def _make_service(tmp_path, monkeypatch, **overrides):
+    log_path = tmp_path / "acp_log.jsonl"
+    monkeypatch.setenv("FAKE_ACP_LOG", str(log_path))
+    acp_cli = json.dumps([sys.executable, FAKE_SERVER])
+    kwargs = dict(
+        data_dir=str(tmp_path / "state"),
+        cwd=str(tmp_path),
+        acp_cli=acp_cli,
+        auto_wake=True,
+        wake_debounce_sec=0.1,
+        poll_interval_sec=0.05,
+        approval_policy="auto",
+    )
+    kwargs.update(overrides)
+    cfg = Config.from_env(**kwargs)
+    svc = SuperagentService(cfg)
+    svc.start()
+    return svc, log_path
+
+
+def _create(tmp_path, monkeypatch, **overrides):
+    svc, log_path = _make_service(tmp_path, monkeypatch, **overrides)
+    sup = svc.create_superagent("main")
+    return svc, log_path, sup
+
+
+# ----------------------------------------------------------------------
+
+
+def test_create_super_spawn_worker_and_wake_superagent(tmp_path, monkeypatch):
+    svc, log_path, sup = _create(tmp_path, monkeypatch)
+    try:
+        assert sup["conversation_id"].startswith("conv-")
+        assert "Superagent 已就绪" in sup.get("bootstrap_reply", "")
+
+        worker = svc.spawn_worker(sup["super_id"], "simple task")
+        wid = worker["worker_id"]
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed", desc="worker complete")
+        w = svc.get_worker(wid)
+        assert "done: simple task" in w["result"]
+        assert w["conversation_id"].startswith("conv-")
+
+        # worker 完成事件应已入队并在唤醒 superagent 时被投递
+        def digest_delivered():
+            logs = _read_log(str(log_path))
+            return [r for r in logs if r.get("type") == "prompt"
+                    and r.get("sessionId") == sup["conversation_id"]
+                    and r.get("text", "").startswith("[Superagent event digest]")
+                    and "done: simple task" in r.get("text", "")]
+
+        digest_prompts = _wait_until(digest_delivered, desc="wake digest prompt to superagent")
+        assert digest_prompts
+        events = svc.list_events(sup["super_id"])
+        assert any(e["type"] == "worker_completed" and e["worker_id"] == wid for e in events)
+        _wait_until(lambda: all(e.get("delivered_at") for e in svc.list_events(sup["super_id"])),
+                    desc="events delivered")
+        assert svc.get_superagent(sup["super_id"])["pending_events"] == 0
+    finally:
+        svc.close()
+
+
+def test_ask_policy_interaction_suspends_and_resolves(tmp_path, monkeypatch):
+    svc, log_path = _make_service(tmp_path, monkeypatch, approval_policy="ask")
+    try:
+        sup = svc.create_superagent("main")
+        worker = svc.spawn_worker(sup["super_id"], "NEED_APPROVAL please")
+        wid = worker["worker_id"]
+
+        def pending():
+            w = svc.get_worker(wid)
+            if w["status"] == "needs_attention" and w.get("pending_interactions"):
+                return w
+            return None
+
+        w = _wait_until(pending, desc="worker pending approval")
+        rid = w["pending_interactions"][0]["request_id"]
+        events = svc.list_events(sup["super_id"])
+        assert any(e["type"] == "interaction_request" and e["payload"].get("request_id") == rid
+                   for e in events)
+
+        svc.resolve_interaction(wid, rid, decision="allow")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed", desc="worker complete")
+        w = svc.get_worker(wid)
+        assert "approved:allow" in w["result"]
+        assert w["pending_interactions"] == []
+        logs = _read_log(str(log_path))
+        perm = [r for r in logs if r.get("type") == "permission_result"]
+        assert perm and perm[-1]["optionId"] == "allow"
+    finally:
+        svc.close()
+
+
+def test_continue_and_stop_worker(tmp_path, monkeypatch):
+    svc, log_path, sup = _create(tmp_path, monkeypatch)
+    try:
+        worker = svc.spawn_worker(sup["super_id"], "first task")
+        wid = worker["worker_id"]
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed", desc="first complete")
+        conv = svc.get_worker(wid)["conversation_id"]
+        assert "done: first task" in svc.get_worker(wid)["result"]
+
+        svc.continue_worker(wid, "second turn")
+        _wait_until(lambda: ("done: second turn" in svc.get_worker(wid)["result"]
+                             and svc.get_worker(wid)["status"] == "completed"),
+                    desc="second turn complete")
+        assert svc.get_worker(wid)["conversation_id"] == conv
+        logs = _read_log(str(log_path))
+        loads = [r for r in logs if r.get("type") == "load_session" and r.get("sessionId") == conv]
+        second_prompts = [r for r in logs if r.get("type") == "prompt"
+                          and r.get("sessionId") == conv and "second turn" in r.get("text", "")]
+        assert loads and second_prompts
+
+        slow = svc.spawn_worker(sup["super_id"], "slow task")
+        sid2 = slow["worker_id"]
+        _wait_until(lambda: svc.get_worker(sid2)["status"] == "running", desc="slow running")
+        svc.stop_worker(sid2)
+        _wait_until(lambda: svc.get_worker(sid2)["status"] == "stopped", desc="slow stopped")
+        _wait_until(lambda: any(e["type"] == "worker_stopped" and e["worker_id"] == sid2
+                                for e in svc.list_events(sup["super_id"])),
+                    desc="stopped event enqueued")
+    finally:
+        svc.close()
+
+
+def test_adopt_external_session_via_hook_and_dedupe(tmp_path, monkeypatch):
+    transcript_home = tmp_path / "codebuddy"
+    projects = transcript_home / "projects" / "demo"
+    projects.mkdir(parents=True)
+    transcript_file = projects / "ext-conv-1.jsonl"
+    lines = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "external result from transcript"}]},
+    ]
+    transcript_file.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n",
+                               encoding="utf-8")
+
+    svc, log_path = _make_service(tmp_path, monkeypatch, transcript_home=str(transcript_home))
+    try:
+        sup = svc.create_superagent("main")
+        w = svc.adopt_session(sup["super_id"], "ext-conv-1", title="external")
+        wid = w["worker_id"]
+        assert w["external"] is True and w["status"] == "idle"
+
+        # 不带 result 的 Stop 事件：服务按需从 transcript 读取最后 assistant 文本
+        res = svc.hook_event({"session_id": "ext-conv-1", "event": "Stop"})
+        assert res.get("ok") and not res.get("ignored")
+        got = svc.get_worker(wid)
+        assert got["status"] == "completed"
+        assert got["result"] == "external result from transcript"
+
+        # 紧随其后的 SessionEnd 同结果应去重，不产生第二个事件
+        res2 = svc.hook_event({"session_id": "ext-conv-1", "event": "SessionEnd",
+                               "result": "external result from transcript"})
+        assert res2.get("deduped") is True
+        completed_events = [e for e in svc.list_events(sup["super_id"])
+                            if e["type"] == "worker_completed" and e["worker_id"] == wid]
+        assert len(completed_events) == 1
+
+        # 未绑定会话的 hook 事件被忽略
+        ignored = svc.hook_event({"session_id": "unknown-conv", "event": "Stop"})
+        assert ignored.get("ignored") is True
+
+        _wait_until(lambda: any(r.get("type") == "prompt"
+                                and r.get("sessionId") == sup["conversation_id"]
+                                and "external result from transcript" in r.get("text", "")
+                                for r in _read_log(str(log_path))),
+                    desc="wake digest with external result")
+    finally:
+        svc.close()
+
+
+def test_transcript_reader(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    proj = home / "projects" / "p1"
+    proj.mkdir(parents=True)
+    path = proj / "abc.jsonl"
+    records = [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "first"}]},
+        {"type": "function_call", "name": "Bash"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "final answer"}]},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    monkeypatch.setenv("SUPERAGENT_TRANSCRIPT_HOME", str(home))
+    assert transcript_mod.last_assistant_text("abc") == "final answer"
+    assert transcript_mod.last_assistant_text("missing") == ""
+
+
+def test_http_api_and_mcp_tools(tmp_path, monkeypatch):
+    svc, log_path = _make_service(tmp_path, monkeypatch)
+    server = create_server(svc, "127.0.0.1", 0)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def http(method, path, payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            base + path, data=data, method=method,
+            headers={"Content-Type": "application/json"} if data else {})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        assert http("GET", "/health")["service"] == "superagent"
+        # 绑定已有会话作为 superagent，避免触发 bootstrap 回合
+        sup_res = http("POST", "/api/superagents",
+                       {"name": "http-main", "bind_conversation_id": "conv-http-super"})
+        assert sup_res["ok"] and sup_res["superagent"]["conversation_id"] == "conv-http-super"
+        super_id = sup_res["superagent"]["super_id"]
+
+        workers_res = http("POST", "/api/workers", {"task": "http task"})
+        wid = workers_res["worker"]["worker_id"]
+        _wait_until(lambda: http("GET", f"/api/workers/{wid}")["worker"]["status"] == "completed",
+                    desc="http worker complete")
+        assert "done: http task" in http("GET", f"/api/workers/{wid}")["worker"]["result"]
+        assert len(http("GET", "/api/workers")["workers"]) == 1
+        state = http("GET", "/api/state")
+        assert state["workers"] == 1 and state["superagents"][0]["super_id"] == super_id
+
+        adopt = http("POST", "/api/sessions/adopt",
+                     {"super_id": super_id, "conversation_id": "conv-hook-1", "title": "ext"})
+        assert adopt["ok"]
+        hook = http("POST", "/api/hooks/event",
+                    {"session_id": "conv-hook-1", "event": "Stop", "result": "hooked done"})
+        assert hook["ok"] and hook["worker"]["status"] == "completed"
+        events = http("GET", f"/api/events?super_id={super_id}")["events"]
+        assert any(e["type"] == "worker_completed" for e in events)
+
+        # MCP 工具（直接调用 FastMCP 注册的 tool 函数）
+        os.environ["SUPERAGENT_URL"] = base
+        from superagent import mcp_server
+        mcp_server.BASE_URL = base
+        mcp_server._READY_URL = ""
+        mcp_server._READY_AT = 0.0
+        # FastMCP 装饰器返回原始函数或可在 _tool_manager 中取到
+        lw = mcp_server.list_workers()
+        parsed = json.loads(lw)
+        assert parsed.get("ok") and len(parsed.get("workers", [])) >= 1
+        gw = json.loads(mcp_server.get_worker(wid))
+        assert gw.get("ok") and gw["worker"]["worker_id"] == wid
+
+        # MCP promote_superagent：显式 conversation_id 绑定并返回职责说明
+        promo = json.loads(mcp_server.promote_superagent("conv-mcp-promoted", "mcp-promo"))
+        assert promo.get("ok") and not promo.get("already")
+        assert promo["superagent"]["conversation_id"] == "conv-mcp-promoted"
+        assert "[Superagent 已激活]" in promo.get("instructions", "")
+        promo2 = json.loads(mcp_server.promote_superagent("conv-mcp-promoted"))
+        assert promo2.get("ok") and promo2.get("already") is True
+        # /api/superagents/promote 路由：重复绑定幂等
+        again = http("POST", "/api/superagents/promote",
+                     {"conversation_id": "conv-mcp-promoted", "name": "x"})
+        assert again.get("ok") and again.get("already") is True
+        # SessionEnd（切换/清空会话也会触发）不应把 idle worker 误判为已完成
+        ext = http("POST", "/api/sessions/adopt",
+                   {"super_id": super_id, "conversation_id": "conv-session-end"})
+        assert ext["ok"]
+        se = http("POST", "/api/hooks/event",
+                  {"session_id": "conv-session-end", "event": "SessionEnd"})
+        assert se.get("ignored") is True
+        assert http("GET", "/api/workers/" + ext["worker"]["worker_id"])["worker"]["status"] == "idle"
+    finally:
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        svc.close()
+
+
+def test_autostart_service_and_promote_self_script(tmp_path):
+    import signal
+    import socket
+    import subprocess
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env.update({
+        "SUPERAGENT_URL": url,
+        "SUPERAGENT_DATA_DIR": str(tmp_path / "state"),
+        "SUPERAGENT_CWD": str(tmp_path),
+        "SUPERAGENT_ACP_CLI": "buddycn",
+        "CODEBUDDY_SESSION_ID": "conv-self-1",
+        "CODEBUDDY_PROJECT_DIR": str(tmp_path),
+        "PYTHONIOENCODING": "utf-8",
+    })
+    paths = [ROOT] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+
+    def post(path, payload=None):
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(url + path, data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def get(path):
+        with urllib.request.urlopen(url + path, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    pid = None
+    try:
+        # 仅靠 promote_self.py（模拟会话 Bash 中执行），自动拉起服务并升级当前会话
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "promote_self.py")],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=90)
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "已升级当前会话" in proc.stdout
+        assert "[Superagent 已激活]" in proc.stdout
+
+        health = get("/health")
+        assert health["ok"] and health["pid"]
+        pid = health["pid"]
+        supers = get("/api/superagents")["superagents"]
+        assert len(supers) == 1
+        assert supers[0]["conversation_id"] == "conv-self-1"
+
+        # 再执行一次（读 env 同一会话）应幂等复用，不新建第二个 superagent
+        proc2 = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "promote_self.py")],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60)
+        assert proc2.returncode == 0, proc2.stderr
+        assert "已绑定过" in proc2.stdout
+        assert len(get("/api/superagents")["superagents"]) == 1
+    finally:
+        if pid:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except Exception:
+                pass
+            time.sleep(0.4)
+
+
+def test_recent_sessions_and_detail(tmp_path, monkeypatch):
+    import sqlite3
+    home = tmp_path / "codebuddy"
+    proj = home / "projects" / "demo"
+    proj.mkdir(parents=True)
+    workspace = str(tmp_path)
+    other_workspace = str(tmp_path / "other")
+
+    def write_transcript(conv_id: str, title: str, user_text: str, reply: str):
+        lines = [
+            {"type": "message", "role": "user", "timestamp": "1797383700000",
+             "cwd": workspace,
+             "content": [{"type": "input_text", "text": "<system-reminder>ctx</system-reminder>"},
+                         {"type": "input_text", "text": user_text}]},
+            {"type": "ai-title", "aiTitle": title},
+            {"type": "message", "role": "assistant", "timestamp": "1797383800000",
+             "content": [{"type": "output_text", "text": reply}]},
+        ]
+        (proj / f"{conv_id}.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n",
+            encoding="utf-8")
+
+    write_transcript("conv-a", "会话 A", "帮我看下 A 需求", "A 已完成")
+    write_transcript("conv-b", "会话 B", "帮我看下 B 需求", "B 做到一半")
+
+    db = home / "codebuddy.db"
+    con = sqlite3.connect(str(db))
+    con.execute(
+        "CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, custom_title TEXT, "
+        "workspace TEXT, created_at INTEGER, last_message_at INTEGER, status TEXT, deleted_at TEXT)")
+    con.executemany(
+        "INSERT INTO conversations VALUES (?,?,?,?,?,?,?,?)",
+        [("conv-a", "会话 A", None, workspace, 1797383700000, 1797383800000, "Completed", None),
+         ("conv-b", "会话 B（最近）", None, workspace, 1797383600000, 1797383900000, "Completed", None),
+         ("conv-other", "别的项目", None, other_workspace, 1797383630000, 1797383910000, "Completed", None),
+         ("conv-deleted", "已删除", None, workspace, 1797383630000, 1797383990000, "Completed", "x")])
+    con.commit()
+    con.close()
+
+    svc, log_path = _make_service(tmp_path, monkeypatch, transcript_home=str(home))
+    server = None
+    try:
+        sup = svc.create_superagent("main")
+        # 默认只看当前工作区，按最近活动倒序，过滤已删除
+        recent = svc.list_recent_sessions()
+        ids = [s["conversation_id"] for s in recent]
+        assert ids == ["conv-b", "conv-a"]
+        first = recent[0]
+        assert first["title"] == "会话 B（最近）"
+        assert first["first_user_message"] == "帮我看下 B 需求"
+        assert first["last_assistant_message"] == "B 做到一半"
+        assert first["last_message_role"] == "assistant"
+        assert first["managed_as"] == ""
+
+        # 跨工作区 + 接管后标注 managed_as/managed_id
+        adopted = svc.adopt_session(sup["super_id"], "conv-other", title="别的")
+        all_recent = svc.list_recent_sessions(include_all_workspaces=True)
+        assert [s["conversation_id"] for s in all_recent] == ["conv-other", "conv-b", "conv-a"]
+        managed = [s for s in all_recent if s["conversation_id"] == "conv-other"][0]
+        assert managed["managed_as"] == "worker" and managed["managed_id"] == adopted["worker_id"]
+
+        detail = svc.get_session_detail("conv-a")
+        assert detail["first_user_message"] == "帮我看下 A 需求"
+        assert detail["last_assistant_message"] == "A 已完成"
+        assert detail["has_transcript"] is True and detail["transcript_path"]
+        assert "managed_as" in detail
+        try:
+            svc.get_session_detail("missing-conv")
+            raise AssertionError("expected NotFound")
+        except Exception as e:
+            assert "session not found" in str(e)
+
+        server = create_server(svc, "127.0.0.1", 0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{port}"
+
+        def get(path):
+            with urllib.request.urlopen(base + path, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        res = get("/api/sessions/recent?limit=5")
+        assert res["ok"] and [s["conversation_id"] for s in res["sessions"]] == ["conv-b", "conv-a"]
+        res_all = get("/api/sessions/recent?all_workspaces=1&limit=10")
+        assert [s["conversation_id"] for s in res_all["sessions"]] == ["conv-other", "conv-b", "conv-a"]
+        detail_http = get("/api/sessions/conv-b")
+        assert detail_http["ok"] and detail_http["session"]["title"] == "会话 B（最近）"
+
+        os.environ["SUPERAGENT_URL"] = base
+        from superagent import mcp_server
+        mcp_server.BASE_URL = base
+        mcp_server._READY_URL = ""
+        mcp_server._READY_AT = 0.0
+        parsed = json.loads(mcp_server.list_recent_sessions(limit=3))
+        assert parsed.get("ok") and parsed["sessions"][0]["conversation_id"] == "conv-b"
+        det = json.loads(mcp_server.get_session_detail("conv-a"))
+        assert det.get("ok") and det["session"]["last_assistant_message"] == "A 已完成"
+    finally:
+        try:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+        except Exception:
+            pass
+        svc.close()
+
+
+def test_unbind_worker_and_superagent(tmp_path, monkeypatch):
+    svc, log_path = _make_service(tmp_path, monkeypatch)
+    try:
+        sup = svc.create_superagent("main")
+        sid = sup["super_id"]
+        w = svc.adopt_session(sid, "ext-1", title="ext1")
+        wid = w["worker_id"]
+        svc.hook_event({"session_id": "ext-1", "event": "Stop", "result": "done1"})
+        assert svc.get_worker(wid)["status"] == "completed"
+        assert svc.list_events(sid)
+
+        out = svc.unbind_worker(wid)
+        assert out.get("ok") and out.get("unbound") is True
+        assert svc.list_workers() == []
+        assert svc.list_events(sid) == []
+        # 解绑后该会话的 hook 事件被忽略，且不再出现在绑定列表
+        ignored = svc.hook_event({"session_id": "ext-1", "event": "Stop", "result": "late"})
+        assert ignored.get("ignored") is True
+
+        w2 = svc.adopt_session(sid, "ext-2", title="ext2")
+        assert w2["worker_id"]
+        # 支持用 conversation_id 解绑 superagent，并连带释放 workers
+        out2 = svc.unbind_superagent(sup["conversation_id"])
+        assert out2.get("ok") and out2.get("unbound_workers") == 1
+        assert svc.list_superagents() == []
+        assert svc.list_workers() == []
+        assert svc.list_events() == []
+    finally:
+        svc.close()
+
+
+def test_cli_help_and_parser():
+    from superagent.cli import build_parser
+    p = build_parser()
+    args = p.parse_args(["serve", "--port", "9999", "--no-auto-wake"])
+    assert args.command == "serve" and args.port == 9999 and args.no_auto_wake is True
+    args2 = p.parse_args(["spawn", "do something", "--model", "m1"])
+    assert args2.command == "spawn" and args2.task == "do something"
+
+
+def test_spawn_worker_uses_requested_cwd(tmp_path, monkeypatch):
+    svc, log_path, sup = _create(tmp_path, monkeypatch, auto_wake=False)
+    try:
+        requested = tmp_path / "requested" / "sub"
+        requested.mkdir(parents=True)
+        worker = svc.spawn_worker(sup["super_id"], "cwd check", cwd=str(requested))
+        wid = worker["worker_id"]
+        assert os.path.normcase(worker["cwd"]) == os.path.normcase(str(requested))
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed", desc="worker complete")
+        conv = svc.get_worker(wid)["conversation_id"]
+        assert conv
+
+        logs = _read_log(str(log_path))
+        starts = [r for r in logs if r.get("type") == "process_start"]
+        assert any(os.path.normcase(r["cwd"]) == os.path.normcase(str(requested))
+                   for r in starts)
+        news = [r for r in logs if r.get("type") == "new_session"]
+        assert news and os.path.normcase(news[-1]["cwd"]) == os.path.normcase(str(requested))
+        assert os.path.normcase(news[-1]["process_cwd"]) == os.path.normcase(str(requested))
+
+        svc.continue_worker(wid, "second turn")
+        _wait_until(lambda: ("done: second turn" in svc.get_worker(wid)["result"]
+                             and svc.get_worker(wid)["status"] == "completed"),
+                    desc="continue complete")
+        logs = _read_log(str(log_path))
+        loads = [r for r in logs if r.get("type") == "load_session"
+                 and r.get("sessionId") == conv]
+        assert loads and os.path.normcase(loads[-1]["cwd"]) == os.path.normcase(str(requested))
+        assert os.path.normcase(loads[-1]["process_cwd"]) == os.path.normcase(str(requested))
+    finally:
+        svc.close()
+
+
+def test_buddycn_acp_command_passes_workspace_dir(tmp_path, monkeypatch):
+    from superagent import acp_runner, bridge
+
+    root = tmp_path / "CodeBuddy CN"
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True)
+    cmd = bin_dir / "buddycn.cmd"
+    cmd.write_text("@echo off\n", encoding="utf-8")
+    exe = root / "CodeBuddy CN.exe"
+    cli_js = root / "resources" / "app" / "out" / "cli.js"
+    cli_js.parent.mkdir(parents=True)
+    exe.write_text("", encoding="utf-8")
+    cli_js.write_text("", encoding="utf-8")
+
+    work_dir = tmp_path / "project"
+    work_dir.mkdir()
+    registered_raw = "g:\\project" if os.name == "nt" else str(work_dir)
+
+    monkeypatch.delenv("SUPERAGENT_ACP_CMD", raising=False)
+    monkeypatch.setattr(acp_runner.shutil, "which",
+                        lambda name: str(cmd) if name == "buddycn"
+                        else ("node" if name == "node" else None))
+    monkeypatch.setattr(bridge, "_registry_endpoints",
+                        lambda cwd=None: [{"cwd": registered_raw}])
+
+    argv, env = acp_runner.resolve_acp_command("buddycn", cwd=str(work_dir))
+    assert argv == [str(exe), str(cli_js), "--acp", registered_raw]
+    assert env == {"ELECTRON_RUN_AS_NODE": "1"}
+
+    # 没有注册端点时回退为传入目录本身（Windows 盘符对齐小写）
+    monkeypatch.setattr(bridge, "_registry_endpoints", lambda cwd=None: [])
+    argv2, _ = acp_runner.resolve_acp_command("buddycn", cwd=str(work_dir))
+    expected = str(work_dir)
+    if os.name == "nt" and len(expected) >= 2 and expected[1] == ":" and expected[0].isupper():
+        expected = expected[0].lower() + expected[1:]
+    assert argv2[-1] == expected
+
+    # 多 token 自定义命令（测试/外部 CLI）不追加目录参数
+    custom = json.dumps([sys.executable, FAKE_SERVER])
+    argv3, env3 = acp_runner.resolve_acp_command(custom, cwd=str(work_dir))
+    assert str(work_dir) not in argv3 and env3 == {}

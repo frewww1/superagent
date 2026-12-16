@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "superagent": {
+      "command": "python",
+      "args": ["-m", "superagent.mcp_server"],
+      "env": {
+        "SUPERAGENT_URL": "http://127.0.0.1:8765",
+        "SUPERAGENT_CWD": "G:/svn/trunk_cn/dragon/game",
+        "SUPERAGENT_ACP_CLI": "buddycn",
+        "PYTHONPATH": "G:/svn/trunk_cn/tools/AI-for-Coding/server/server_act_workspace/superagent"
+      }
+    }
+  }
+}

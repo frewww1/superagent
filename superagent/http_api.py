@@ -1,0 +1,201 @@
+"""HTTP JSON API（纯标准库 ThreadingHTTPServer），供 MCP 工具 / CLI / Hook 调用。"""
+import json
+import logging
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+from . import __version__
+from .service import NotFound, ServiceError
+
+logger = logging.getLogger("superagent")
+
+
+class SuperagentHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, service):
+        self.service = service
+        super().__init__(server_address, SuperagentHandler)
+
+
+class SuperagentHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        logger.debug("%s - " + fmt, self.address_string(), *args)
+
+    # ---------------- helpers ----------------
+    def _send_json(self, status: int, obj: dict) -> None:
+        body = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(min(length, 2 * 1024 * 1024))
+        if not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {"value": data}
+        except Exception as e:
+            raise ServiceError(f"invalid JSON body: {e}") from e
+
+    @property
+    def service(self):
+        return self.server.service  # type: ignore[attr-defined]
+
+    # ---------------- dispatch ----------------
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def _handle(self, method: str) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
+        parts = [unquote(p) for p in path.split("/") if p]
+        try:
+            body = self._read_json() if method == "POST" else {}
+            status, payload = self._route(method, parts, query, body)
+            self._send_json(status, payload)
+        except ServiceError as e:
+            self._send_json(e.status, {"ok": False, "error": str(e)})
+        except NotFound as e:
+            self._send_json(404, {"ok": False, "error": str(e)})
+        except Exception as e:
+            logger.error("HTTP %s %s failed: %s\n%s", method, self.path, e, traceback.format_exc())
+            self._send_json(500, {"ok": False, "error": str(e)})
+
+    def _route(self, method: str, parts: list[str], query: dict, body: dict):
+        svc = self.service
+        if method == "GET" and parts == ["health"]:
+            return 200, {"ok": True, "service": "superagent", "version": __version__,
+                         "pid": __import__("os").getpid()}
+        if method == "GET" and parts == ["api", "state"]:
+            return 200, {"ok": True, **svc.get_state()}
+
+        if len(parts) >= 2 and parts[:2] == ["api", "superagents"]:
+            if method == "GET" and len(parts) == 2:
+                return 200, {"ok": True, "superagents": svc.list_superagents()}
+            if method == "POST" and len(parts) == 3 and parts[2] == "promote":
+                sup = svc.promote_superagent(
+                    conversation_id=str(body.get("conversation_id")
+                                        or body.get("session_id") or ""),
+                    name=str(body.get("name") or ""),
+                    cwd=body.get("cwd"),
+                    auto_wake=body.get("auto_wake"),
+                )
+                return 200, {"ok": True, "superagent": {
+                    k: v for k, v in sup.items() if k not in ("instructions", "already")
+                }, "already": bool(sup.get("already")),
+                    "instructions": sup.get("instructions", "")}
+            if method == "POST" and len(parts) == 2:
+                sup = svc.create_superagent(
+                    name=str(body.get("name") or "main"),
+                    cwd=body.get("cwd"),
+                    acp_cli=body.get("acp_cli"),
+                    bind_conversation_id=(body.get("bind_conversation_id")
+                                          or body.get("conversation_id")),
+                    auto_wake=body.get("auto_wake"),
+                )
+                return 200, {"ok": True, "superagent": sup}
+            if len(parts) == 3 and method == "GET":
+                return 200, {"ok": True, "superagent": svc.get_superagent(parts[2])}
+            if len(parts) == 4 and parts[3] == "auto-wake" and method == "POST":
+                enabled = body.get("enabled")
+                if enabled is None:
+                    enabled = True
+                sup = svc.set_auto_wake(parts[2], bool(enabled))
+                return 200, {"ok": True, "superagent": sup}
+            if len(parts) == 4 and parts[3] == "unbind" and method == "POST":
+                return 200, svc.unbind_superagent(parts[2])
+
+        if len(parts) >= 2 and parts[:2] == ["api", "workers"]:
+            if method == "GET" and len(parts) == 2:
+                super_id = query.get("super_id") or None
+                return 200, {"ok": True, "workers": svc.list_workers(super_id)}
+            if method == "POST" and len(parts) == 2:
+                worker = svc.spawn_worker(
+                    super_id=body.get("super_id"),
+                    task=str(body.get("task") or ""),
+                    title=str(body.get("title") or ""),
+                    cwd=body.get("cwd"),
+                    model=str(body.get("model") or ""),
+                    acp_cli=body.get("acp_cli"),
+                )
+                return 200, {"ok": True, "worker": worker}
+            if len(parts) == 3 and method == "GET":
+                return 200, {"ok": True, "worker": svc.get_worker(parts[2])}
+            if len(parts) == 4 and parts[3] == "continue" and method == "POST":
+                worker = svc.continue_worker(parts[2], str(body.get("prompt") or ""))
+                return 200, {"ok": True, "worker": worker}
+            if len(parts) == 4 and parts[3] == "stop" and method == "POST":
+                result = svc.stop_worker(parts[2])
+                return 200, result
+            if len(parts) == 4 and parts[3] == "unbind" and method == "POST":
+                result = svc.unbind_worker(parts[2])
+                return 200, result
+            if len(parts) == 5 and parts[3] == "interactions" and method == "POST":
+                result = svc.resolve_interaction(
+                    worker_id=parts[2], request_id=parts[4],
+                    decision=str(body.get("decision") or ""),
+                    option_id=str(body.get("option_id") or body.get("optionId") or ""))
+                return 200, result
+
+        if parts[:2] == ["api", "sessions"]:
+            if method == "GET" and parts == ["api", "sessions", "recent"]:
+                all_ws = str(query.get("all_workspaces", "0")).lower() in ("1", "true", "yes")
+                try:
+                    limit = int(query.get("limit", "20") or 20)
+                except ValueError:
+                    limit = 20
+                sessions = svc.list_recent_sessions(
+                    cwd=query.get("cwd") or None, limit=limit, include_all_workspaces=all_ws)
+                return 200, {"ok": True, "sessions": sessions}
+            if method == "GET" and len(parts) == 3:
+                return 200, {"ok": True, "session": svc.get_session_detail(parts[2])}
+        if method == "POST" and parts == ["api", "sessions", "adopt"]:
+            worker = svc.adopt_session(
+                super_id=body.get("super_id"),
+                conversation_id=str(body.get("conversation_id") or body.get("session_id") or ""),
+                title=str(body.get("title") or ""),
+                cwd=body.get("cwd"))
+            return 200, {"ok": True, "worker": worker}
+
+        if method == "POST" and parts == ["api", "hooks", "event"]:
+            result = svc.hook_event(body)
+            return 200, result
+
+        if len(parts) == 2 and parts[:2] == ["api", "events"] and method == "GET":
+            include = str(query.get("include_delivered", "1")).lower() not in ("0", "false", "no")
+            limit = int(query.get("limit", "200") or 200)
+            events = svc.list_events(super_id=query.get("super_id") or None,
+                                     include_delivered=include, limit=limit)
+            return 200, {"ok": True, "events": events}
+
+        if method == "POST" and parts == ["api", "events", "ack"]:
+            result = svc.ack_events(str(body.get("super_id") or ""),
+                                    int(body.get("up_to_seq") or 0))
+            return 200, result
+
+        return 404, {"ok": False, "error": f"not found: {method} /{'/'.join(parts)}"}
+
+
+def create_server(service, host: str = "127.0.0.1", port: int = 8765) -> SuperagentHTTPServer:
+    return SuperagentHTTPServer((host, int(port)), service)

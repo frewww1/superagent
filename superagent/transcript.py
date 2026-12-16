@@ -1,0 +1,446 @@
+"""按需读取 CodeBuddy 会话 transcript 与会话库。
+
+调度层不复制对话记录；需要结果或会话列表时从会话源文件 / codebuddy.db 读取。
+"""
+import json
+import os
+import re
+import sqlite3
+from datetime import datetime
+from typing import Optional
+
+_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder>", re.S)
+_INTERNAL_PROMPT_PREFIXES = ("[Superagent event digest]", "[Superagent bootstrap]")
+_SESSION_COLUMNS = "id, title, custom_title, workspace, created_at, last_message_at, status"
+
+
+def _candidate_roots(transcript_home: str = "") -> list[str]:
+    roots = []
+    if transcript_home:
+        roots.append(transcript_home)
+    env_home = os.environ.get("SUPERAGENT_TRANSCRIPT_HOME", "").strip()
+    if env_home and env_home not in roots:
+        roots.append(env_home)
+    for name in (".codebuddy", ".workbuddy"):
+        p = os.path.join(os.path.expanduser("~"), name)
+        if os.path.isdir(p) and p not in roots:
+            roots.append(p)
+    return roots
+
+
+def find_transcript(session_id: str, transcript_home: str = "") -> Optional[str]:
+    if not session_id:
+        return None
+    filename = f"{session_id}.jsonl"
+    for root in _candidate_roots(transcript_home):
+        projects = os.path.join(root, "projects")
+        if not os.path.isdir(projects):
+            continue
+        try:
+            entries = os.listdir(projects)
+        except OSError:
+            continue
+        for entry in entries:
+            candidate = os.path.join(projects, entry, filename)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _tail_text(path: str, max_bytes: int = 1024 * 1024) -> str:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        start = max(0, size - max_bytes)
+        f.seek(start)
+        data = f.read()
+    return data.decode("utf-8", errors="replace")
+
+
+def _head_lines(path: str, max_bytes: int = 512 * 1024) -> list[str]:
+    try:
+        with open(path, "rb") as f:
+            data = f.read(max_bytes)
+    except Exception:
+        return []
+    return data.decode("utf-8", errors="replace").splitlines()
+
+
+def _assistant_text_from_obj(obj: dict) -> str:
+    if obj.get("type") != "message" or obj.get("role") != "assistant":
+        return ""
+    content = obj.get("content")
+    parts = []
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype in ("output_text", "text"):
+                text = block.get("text") or ""
+                if text:
+                    parts.append(text)
+    return "".join(parts).strip()
+
+
+def _clean_text(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _user_text_from_obj(obj: dict) -> str:
+    """提取用户真实输入：剥掉 system-reminder 注入块与 superagent 内部提示。"""
+    if obj.get("type") != "message" or obj.get("role") != "user":
+        return ""
+    content = obj.get("content")
+    parts = []
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") in ("input_text", "text"):
+                    parts.append(block.get("text") or "")
+            elif isinstance(block, str):
+                parts.append(block)
+    text = _SYSTEM_REMINDER_RE.sub("", "\n".join(parts)).strip()
+    if not text or text.startswith(_INTERNAL_PROMPT_PREFIXES):
+        return ""
+    return _clean_text(text)
+
+
+def last_assistant_text(session_id: str, transcript_home: str = "",
+                        transcript_path: str = "") -> str:
+    """读取指定会话最后一条 assistant 文本；找不到/无内容返回空串。"""
+    path = transcript_path if transcript_path and os.path.isfile(transcript_path) \
+        else find_transcript(session_id, transcript_home)
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        raw = _tail_text(path)
+    except Exception:
+        return ""
+    # 截断可能切到首行中间：丢弃第一行残片
+    lines = raw.splitlines()
+    if lines and not raw.startswith("\n"):
+        lines = lines[1:] if len(lines) > 1 else []
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        text = _assistant_text_from_obj(obj)
+        if text:
+            return text
+    return ""
+
+
+# ----------------------------------------------------------------------
+# 会话活动探测（列表：首条诉求 / 最近用户消息 / 最近回复 / 最后发言角色）
+# ----------------------------------------------------------------------
+
+def _iter_json_objects(lines: list[str]):
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
+def _tail_lines(path: str, max_bytes: int = 256 * 1024) -> list[str]:
+    try:
+        raw = _tail_text(path, max_bytes)
+    except Exception:
+        return []
+    lines = raw.splitlines()
+    if lines and not raw.startswith("\n"):
+        lines = lines[1:] if len(lines) > 1 else []
+    return lines
+
+
+def _transcript_activity(path: str) -> dict:
+    """从 transcript 提取：标题线索、cwd、首条用户诉求、最后用户消息、最后回复、最后发言角色。"""
+    activity = {
+        "title": "", "cwd": "", "first_user_message": "",
+        "last_user_message": "", "last_assistant_message": "",
+        "last_message_role": "", "last_record_type": "", "updated_at_ms": 0,
+    }
+    for obj in _iter_json_objects(_head_lines(path)):
+        if not activity["cwd"] and obj.get("cwd"):
+            activity["cwd"] = str(obj.get("cwd"))
+        if obj.get("type") == "ai-title" and obj.get("aiTitle") and not activity["title"]:
+            activity["title"] = str(obj.get("aiTitle"))
+        if not activity["first_user_message"]:
+            text = _user_text_from_obj(obj)
+            if text:
+                activity["first_user_message"] = text
+        if activity["cwd"] and activity["title"] and activity["first_user_message"]:
+            break
+
+    last_user = ""
+    last_assistant = ""
+    last_role = ""
+    last_record_type = ""
+    # 先读尾部 256KB；工作中会话尾部可能全是工具调用，再扩大窗口重试一次
+    for max_bytes in (256 * 1024, 1024 * 1024):
+        for obj in _iter_json_objects(list(reversed(_tail_lines(path, max_bytes)))):
+            if not last_record_type and obj.get("type"):
+                last_record_type = str(obj.get("type"))
+            if not activity["updated_at_ms"] and obj.get("timestamp"):
+                try:
+                    activity["updated_at_ms"] = int(str(obj.get("timestamp")))
+                except Exception:
+                    activity["updated_at_ms"] = 0
+            if not last_role and obj.get("type") == "message" and obj.get("role") in ("user", "assistant"):
+                last_role = str(obj.get("role"))
+            if not last_assistant:
+                text = _assistant_text_from_obj(obj)
+                if text:
+                    last_assistant = _clean_text(text)
+            if not last_user:
+                text = _user_text_from_obj(obj)
+                if text:
+                    last_user = text
+            if last_user and last_assistant and last_role and activity["updated_at_ms"]:
+                break
+        if last_role and last_assistant and activity["updated_at_ms"]:
+            break
+    if not last_user:
+        last_user = activity["first_user_message"]
+    activity["last_user_message"] = last_user
+    activity["last_assistant_message"] = last_assistant
+    activity["last_message_role"] = last_role
+    activity["last_record_type"] = last_record_type
+    return activity
+
+
+def _iso_from_ms(ms: int) -> str:
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000.0).isoformat(timespec="seconds")
+    except Exception:
+        return ""
+
+
+def _excerpt(text: str, limit: int) -> str:
+    text = text or ""
+    if limit > 0 and len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _norm_cwd(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    try:
+        text = os.path.abspath(text)
+    except Exception:
+        pass
+    text = text.replace("\\", "/").rstrip("/")
+    return text.lower()
+
+
+# ----------------------------------------------------------------------
+# 会话库（~/.codebuddy/codebuddy.db -> conversations 表）
+# ----------------------------------------------------------------------
+
+def _codebuddy_db_paths(transcript_home: str = "") -> list[str]:
+    paths = []
+    for root in _candidate_roots(transcript_home):
+        candidate = os.path.join(root, "codebuddy.db")
+        if os.path.isfile(candidate) and candidate not in paths:
+            paths.append(candidate)
+    return paths
+
+
+def _open_db_ro(db_path: str) -> sqlite3.Connection:
+    uri = "file:" + db_path.replace("\\", "/") + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True, timeout=2.0)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _db_recent_rows(db_path: str, limit: int = 2000) -> list[dict]:
+    con = _open_db_ro(db_path)
+    try:
+        rows = con.execute(
+            f"SELECT {_SESSION_COLUMNS} FROM conversations WHERE deleted_at IS NULL "
+            "ORDER BY last_message_at DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def _db_row_by_id(db_path: str, conversation_id: str) -> Optional[dict]:
+    con = _open_db_ro(db_path)
+    try:
+        row = con.execute(
+            f"SELECT {_SESSION_COLUMNS} FROM conversations WHERE id=? AND deleted_at IS NULL",
+            (conversation_id,)).fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        con.close()
+
+
+# ----------------------------------------------------------------------
+# 最近会话列表 / 单个会话详情
+# ----------------------------------------------------------------------
+
+def _scan_transcript_entries(transcript_home: str = "", max_items: int = 200) -> list[dict]:
+    """无会话库时的回退：按 mtime 倒序扫描 transcript 文件。"""
+    entries = []
+    for root in _candidate_roots(transcript_home):
+        projects = os.path.join(root, "projects")
+        if not os.path.isdir(projects):
+            continue
+        try:
+            project_dirs = os.listdir(projects)
+        except OSError:
+            continue
+        for proj in project_dirs:
+            proj_dir = os.path.join(projects, proj)
+            if not os.path.isdir(proj_dir):
+                continue
+            try:
+                names = os.listdir(proj_dir)
+            except OSError:
+                continue
+            for name in names:
+                if not name.endswith(".jsonl"):
+                    continue
+                path = os.path.join(proj_dir, name)
+                try:
+                    mtime_ms = int(os.path.getmtime(path) * 1000)
+                except OSError:
+                    continue
+                entries.append({
+                    "conversation_id": name[:-len(".jsonl")],
+                    "path": path,
+                    "updated_at_ms": mtime_ms,
+                })
+    entries.sort(key=lambda e: e["updated_at_ms"], reverse=True)
+    return entries[:max_items]
+
+
+def _build_session(conversation_id: str, row: Optional[dict], path: Optional[str],
+                   excerpt_len: int) -> Optional[dict]:
+    activity = _transcript_activity(path) if path else {
+        "title": "", "cwd": "", "first_user_message": "",
+        "last_user_message": "", "last_assistant_message": "",
+        "last_message_role": "", "last_record_type": "", "updated_at_ms": 0,
+    }
+    row = row or {}
+    title = str(row.get("custom_title") or row.get("title") or "") or activity.get("title", "")
+    if not title and not path:
+        return None
+    updated_ms = int(row.get("last_message_at") or 0) or int(activity.get("updated_at_ms") or 0)
+    if not updated_ms and path:
+        try:
+            updated_ms = int(os.path.getmtime(path) * 1000)
+        except OSError:
+            updated_ms = 0
+    created_ms = int(row.get("created_at") or 0)
+    return {
+        "conversation_id": conversation_id,
+        "title": title[:200],
+        "status": str(row.get("status") or ""),
+        "cwd": str(row.get("workspace") or activity.get("cwd") or ""),
+        "created_at": _iso_from_ms(created_ms) if created_ms else "",
+        "updated_at": _iso_from_ms(updated_ms) if updated_ms else "",
+        "updated_at_ms": updated_ms,
+        "last_message_role": activity.get("last_message_role", ""),
+        "last_record_type": activity.get("last_record_type", ""),
+        "first_user_message": _excerpt(activity.get("first_user_message", ""), excerpt_len),
+        "last_user_message": _excerpt(activity.get("last_user_message", ""), excerpt_len),
+        "last_assistant_message": _excerpt(activity.get("last_assistant_message", ""), excerpt_len),
+        "transcript_path": path or "",
+    }
+
+
+def recent_sessions(cwd: str = "", limit: int = 20, transcript_home: str = "",
+                    include_all_workspaces: bool = False,
+                    excerpt_len: int = 300) -> list[dict]:
+    """列出最近会话（标题/状态/时间/在做什么），按最后活动时间倒序。
+
+    cwd 非空且未指定 include_all_workspaces 时只保留该工作区的会话。
+    """
+    limit = max(1, min(int(limit or 20), 100))
+    want_cwd = "" if include_all_workspaces else _norm_cwd(cwd)
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    for db_path in _codebuddy_db_paths(transcript_home):
+        try:
+            rows = _db_recent_rows(db_path)
+        except Exception:
+            rows = []
+        for row in rows:
+            conv_id = str(row.get("id") or "").strip()
+            if not conv_id or conv_id in seen:
+                continue
+            if want_cwd and _norm_cwd(str(row.get("workspace") or "")) != want_cwd:
+                continue
+            path = find_transcript(conv_id, transcript_home)
+            item = _build_session(conv_id, row, path, excerpt_len)
+            if item is None:
+                continue
+            seen.add(conv_id)
+            items.append(item)
+            if len(items) >= limit:
+                return items
+        if items:
+            return items
+
+    for entry in _scan_transcript_entries(transcript_home):
+        conv_id = entry["conversation_id"]
+        if conv_id in seen:
+            continue
+        activity = _transcript_activity(entry["path"])
+        if want_cwd and _norm_cwd(activity.get("cwd", "")) != want_cwd:
+            continue
+        item = _build_session(conv_id, None, entry["path"], excerpt_len)
+        if item is None:
+            continue
+        if not item.get("updated_at_ms"):
+            item["updated_at_ms"] = entry["updated_at_ms"]
+            item["updated_at"] = _iso_from_ms(entry["updated_at_ms"])
+        seen.add(conv_id)
+        items.append(item)
+        if len(items) >= limit:
+            break
+    return items
+
+
+def session_detail(conversation_id: str, transcript_home: str = "",
+                   excerpt_len: int = 4000) -> Optional[dict]:
+    """单个会话详情：元数据 + 首条诉求 / 最近用户消息 / 最近回复。找不到返回 None。"""
+    conv_id = str(conversation_id or "").strip()
+    if not conv_id:
+        return None
+    row = None
+    for db_path in _codebuddy_db_paths(transcript_home):
+        try:
+            row = _db_row_by_id(db_path, conv_id)
+        except Exception:
+            row = None
+        if row:
+            break
+    path = find_transcript(conv_id, transcript_home)
+    if not row and not path:
+        return None
+    item = _build_session(conv_id, row, path, excerpt_len)
+    if item is None:
+        return None
+    item["has_transcript"] = bool(path)
+    return item

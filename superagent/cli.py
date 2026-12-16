@@ -1,0 +1,351 @@
+"""superagent 命令行入口：serve（协调服务）与客户端操作命令。"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+from . import __version__
+from .config import Config
+from .http_api import create_server
+from .service import SuperagentService
+
+
+def _base_url(args) -> str:
+    if getattr(args, "url", ""):
+        return args.url.rstrip("/")
+    return os.environ.get("SUPERAGENT_URL", "http://127.0.0.1:8765").rstrip("/")
+
+
+def _call(args, method: str, path: str, payload: dict | None = None,
+          timeout: float = 60.0) -> dict:
+    url = _base_url(args) + path
+    data = None
+    headers = {}
+    if method != "GET":
+        data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        try:
+            return json.loads(body)
+        except Exception:
+            return {"ok": False, "error": f"HTTP {e.code}: {body[:300]}"}
+    except Exception as e:
+        return {"ok": False, "error": f"cannot reach superagent service at {url}: {e}"}
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+
+
+def _cmd_serve(args) -> int:
+    cfg = Config.from_env(
+        data_dir=args.data_dir,
+        host=args.host,
+        port=args.port,
+        acp_cli=args.acp_cli,
+        cwd=args.cwd,
+        auto_wake=False if args.no_auto_wake else None,
+        wake_debounce_sec=args.wake_debounce,
+        approval_policy=args.approval_policy,
+        approval_timeout_sec=args.approval_timeout,
+        turn_timeout_sec=args.turn_timeout,
+    )
+    service = SuperagentService(cfg)
+    service.start()
+    server = create_server(service, cfg.host, cfg.port)
+    host, port = server.server_address[0], server.server_address[1]
+    _print({
+        "ok": True, "service": "superagent", "version": __version__,
+        "url": f"http://{host}:{port}", "data_dir": cfg.data_dir,
+        "acp_cli": cfg.acp_cli, "cwd": cfg.cwd,
+        "auto_wake": cfg.auto_wake, "approval_policy": cfg.approval_policy,
+    })
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        service.close()
+    return 0
+
+
+def _cmd_create_super(args) -> int:
+    payload = {
+        "name": args.name, "cwd": args.cwd, "acp_cli": args.acp_cli,
+        "bind_conversation_id": args.bind_conversation_id,
+        "auto_wake": False if args.no_auto_wake else None,
+    }
+    res = _call(args, "POST", "/api/superagents", payload, timeout=3600)
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_state(args) -> int:
+    res = _call(args, "GET", "/api/state")
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_spawn(args) -> int:
+    payload = {"super_id": args.super_id, "task": args.task, "title": args.title,
+               "cwd": args.cwd, "model": args.model, "acp_cli": args.acp_cli}
+    res = _call(args, "POST", "/api/workers", payload, timeout=120)
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_continue(args) -> int:
+    res = _call(args, "POST", f"/api/workers/{args.worker_id}/continue",
+                {"prompt": args.prompt}, timeout=120)
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_stop(args) -> int:
+    res = _call(args, "POST", f"/api/workers/{args.worker_id}/stop", {})
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_unbind_worker(args) -> int:
+    res = _call(args, "POST", f"/api/workers/{args.worker_id}/unbind", {})
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_unbind_super(args) -> int:
+    res = _call(args, "POST", f"/api/superagents/{args.super_id}/unbind", {})
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_adopt(args) -> int:
+    res = _call(args, "POST", "/api/sessions/adopt", {
+        "super_id": args.super_id, "conversation_id": args.conversation_id,
+        "title": args.title, "cwd": args.cwd})
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_recent(args) -> int:
+    from urllib.parse import urlencode
+    params = {"limit": int(args.limit), "all_workspaces": "1" if args.all_workspaces else "0"}
+    if args.cwd:
+        params["cwd"] = args.cwd
+    res = _call(args, "GET", "/api/sessions/recent?" + urlencode(params))
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_session(args) -> int:
+    from urllib.parse import quote
+    res = _call(args, "GET", f"/api/sessions/{quote(args.conversation_id, safe='')}")
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_workers(args) -> int:
+    path = "/api/workers" + (f"?super_id={args.super_id}" if args.super_id else "")
+    res = _call(args, "GET", path)
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_worker(args) -> int:
+    res = _call(args, "GET", f"/api/workers/{args.worker_id}")
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_events(args) -> int:
+    path = f"/api/events?include_delivered={'0' if args.undelivered else '1'}&limit={args.limit}"
+    if args.super_id:
+        path += f"&super_id={args.super_id}"
+    res = _call(args, "GET", path)
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_ack(args) -> int:
+    res = _call(args, "POST", "/api/events/ack",
+                {"super_id": args.super_id, "up_to_seq": args.up_to_seq})
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_resolve(args) -> int:
+    res = _call(args, "POST",
+                f"/api/workers/{args.worker_id}/interactions/{args.request_id}",
+                {"decision": args.decision, "option_id": args.option_id})
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_promote(args) -> int:
+    from . import promote
+    argv = []
+    if args.conversation_id:
+        argv += ["--conversation-id", args.conversation_id]
+    if args.name:
+        argv += ["--name", args.name]
+    if args.cwd:
+        argv += ["--cwd", args.cwd]
+    if args.url:
+        argv += ["--url", args.url]
+    if args.json:
+        argv += ["--json"]
+    return promote.main(argv)
+
+
+def _cmd_mcp(args) -> int:
+    from .mcp_server import run
+    run()
+    return 0
+
+
+def _cmd_hook(args) -> int:
+    from . import hook
+    if args.url:
+        os.environ["SUPERAGENT_URL"] = args.url.rstrip("/")
+    hook.main()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="superagent",
+                                description="Superagent coordinator (headless) + MCP tools")
+    p.add_argument("--version", action="version", version=f"superagent {__version__}")
+    sub = p.add_subparsers(dest="command")
+
+    sp = sub.add_parser("serve", help="启动协调服务（HTTP API + 唤醒循环）")
+    sp.add_argument("--host", default=None)
+    sp.add_argument("--port", type=int, default=None)
+    sp.add_argument("--data-dir", default=None)
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--acp-cli", default=None, help="buddycn (IDE) / codebuddy (standalone CLI) / 自定义命令")
+    sp.add_argument("--no-auto-wake", action="store_true")
+    sp.add_argument("--wake-debounce", type=float, default=None)
+    sp.add_argument("--approval-policy", choices=["auto", "ask"], default=None)
+    sp.add_argument("--approval-timeout", type=float, default=None)
+    sp.add_argument("--turn-timeout", type=float, default=None)
+    sp.set_defaults(func=_cmd_serve)
+
+    for name, func in (("state", _cmd_state),):
+        c = sub.add_parser(name, help="查看服务状态")
+        c.add_argument("--url", default="")
+        c.set_defaults(func=func)
+
+    c = sub.add_parser("create-super", help="创建（或绑定已有会话为）superagent 对话")
+    c.add_argument("--url", default="")
+    c.add_argument("--name", default="main")
+    c.add_argument("--cwd", default="")
+    c.add_argument("--acp-cli", default="")
+    c.add_argument("--bind-conversation-id", default="", help="绑定已有 conversationId（不新建对话）")
+    c.add_argument("--no-auto-wake", action="store_true")
+    c.set_defaults(func=_cmd_create_super)
+
+    c = sub.add_parser("promote", help="把当前会话（环境变量里的 session id）升级为 superagent")
+    c.add_argument("--conversation-id", default="")
+    c.add_argument("--name", default="")
+    c.add_argument("--cwd", default="")
+    c.add_argument("--url", default="")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(func=_cmd_promote)
+
+    # 客户端通用 --url
+    for name, help_text, func in (("spawn", "派发 worker 会话", _cmd_spawn),
+                                  ("continue", "让 worker 继续一轮", _cmd_continue),
+                                  ("stop", "停止 worker", _cmd_stop),
+                                  ("unbind-worker", "解绑 worker（会话保留在 IDE）", _cmd_unbind_worker),
+                                  ("unbind-super", "解绑 superagent 及其 workers", _cmd_unbind_super),
+                                  ("adopt", "接管已有会话", _cmd_adopt),
+                                  ("workers", "列出 worker", _cmd_workers),
+                                  ("worker", "查看单个 worker", _cmd_worker),
+                                  ("events", "查看事件收件箱", _cmd_events),
+                                  ("ack", "确认事件已读", _cmd_ack),
+                                  ("resolve", "决策 worker 挂起的审批", _cmd_resolve)):
+        c = sub.add_parser(name, help=help_text)
+        c.add_argument("--url", default="")
+        if name == "spawn":
+            c.add_argument("task")
+            c.add_argument("--super-id", default="")
+            c.add_argument("--title", default="")
+            c.add_argument("--cwd", default="")
+            c.add_argument("--model", default="")
+            c.add_argument("--acp-cli", default="")
+        elif name == "continue":
+            c.add_argument("worker_id")
+            c.add_argument("prompt")
+        elif name == "stop":
+            c.add_argument("worker_id")
+        elif name == "unbind-worker":
+            c.add_argument("worker_id", help="worker_id")
+        elif name == "unbind-super":
+            c.add_argument("super_id", help="super_id 或 conversation_id")
+        elif name == "adopt":
+            c.add_argument("conversation_id")
+            c.add_argument("--super-id", default="")
+            c.add_argument("--title", default="")
+            c.add_argument("--cwd", default="")
+        elif name == "workers":
+            c.add_argument("--super-id", default="")
+        elif name == "worker":
+            c.add_argument("worker_id")
+        elif name == "events":
+            c.add_argument("--super-id", default="")
+            c.add_argument("--undelivered", action="store_true")
+            c.add_argument("--limit", type=int, default=200)
+        elif name == "ack":
+            c.add_argument("super_id")
+            c.add_argument("up_to_seq", type=int)
+        elif name == "resolve":
+            c.add_argument("worker_id")
+            c.add_argument("request_id")
+            c.add_argument("--decision", default="allow", choices=["allow", "deny", "cancel"])
+            c.add_argument("--option-id", default="")
+        c.set_defaults(func=func)
+
+    c = sub.add_parser("recent", help="列出最近会话（标题/状态/在做什么）")
+    c.add_argument("--url", default="")
+    c.add_argument("--cwd", default="")
+    c.add_argument("--limit", type=int, default=20)
+    c.add_argument("--all-workspaces", action="store_true")
+    c.set_defaults(func=_cmd_recent)
+
+    c = sub.add_parser("session", help="查看单个会话详情（在做什么）")
+    c.add_argument("--url", default="")
+    c.add_argument("conversation_id")
+    c.set_defaults(func=_cmd_session)
+
+    c = sub.add_parser("mcp", help="以 MCP stdio server 启动")
+    c.set_defaults(func=_cmd_mcp)
+
+    c = sub.add_parser("hook", help="从 stdin 读取 hook 事件并上报服务")
+    c.add_argument("--url", default="")
+    c.set_defaults(func=_cmd_hook)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 0
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

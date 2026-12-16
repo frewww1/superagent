@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"G:/svn/trunk_cn/tools/AI-for-Coding/server/server_act_workspace/superagent/superagent/hook.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"G:/svn/trunk_cn/tools/AI-for-Coding/server/server_act_workspace/superagent/superagent/hook.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
