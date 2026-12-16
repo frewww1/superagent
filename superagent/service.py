@@ -691,9 +691,28 @@ class SuperagentService:
             and last_msg_ms + 5000 < turn_ref_ms
             and (mtime_ms == 0 or mtime_ms + 5000 < turn_ref_ms)
         )
+        stop_reason = str(info.get("terminal_stop_reason") or "").strip().lower()
+        term_ms = int(info.get("terminal_at_ms") or 0)
+        # 本轮（turn_ref 之后）的 transcript 终态优先于会话库 status（手动续跑时会话库 status 可能一直是 Completed）
+        terminal_fresh = bool(stop_reason) and (
+            turn_ref_ms <= 0 or (term_ms > 0 and term_ms + 1000 >= turn_ref_ms))
+        if terminal_fresh:
+            if stop_reason in _STOP_COMPLETED_REASONS:
+                return "completed", result_text, ""
+            if stop_reason in _STOP_FAILED_REASONS:
+                return "failed", result_text, \
+                    f"session {conv} stopped with reason {stop_reason}"
+            if stop_reason in _STOP_STOPPED_REASONS:
+                return "stopped", result_text, \
+                    f"session {conv} stopped with reason {stop_reason}"
         if status in _SESSION_COMPLETED_STATUSES:
             if both_older:
                 return "running", "", ""
+            last_type = str(info.get("last_record_type") or "").strip().lower()
+            # 本轮已有 transcript 活动且停在工具结果等中间态，说明会话仍在继续（如刚返回子任务结果）
+            if (info.get("has_transcript") and last_type in _IN_FLIGHT_RECORD_TYPES
+                    and not pending_stale):
+                return "running", result_text, ""
             return "completed", result_text, ""
         if status in _SESSION_FAILED_STATUSES:
             return "failed", result_text, f"session {conv} ended with status {status_raw}"
@@ -701,22 +720,6 @@ class SuperagentService:
             return "stopped", result_text, f"session {conv} ended with status {status_raw}"
         if status in _SESSION_RUNNING_STATUSES:
             return "running", result_text, ""
-        stop_reason = str(info.get("terminal_stop_reason") or "").strip().lower()
-        term_ms = int(info.get("terminal_at_ms") or 0)
-        if stop_reason:
-            stale_terminal = (
-                turn_ref_ms > 0 and term_ms > 0 and term_ms + 5000 < turn_ref_ms
-                and mtime_ms > 0 and mtime_ms + 5000 < turn_ref_ms
-            )
-            if not stale_terminal:
-                if stop_reason in _STOP_COMPLETED_REASONS:
-                    return "completed", result_text, ""
-                if stop_reason in _STOP_FAILED_REASONS:
-                    return "failed", result_text, \
-                        f"session {conv} stopped with reason {stop_reason}"
-                if stop_reason in _STOP_STOPPED_REASONS:
-                    return "stopped", result_text, \
-                        f"session {conv} stopped with reason {stop_reason}"
         if info.get("has_transcript"):
             last_role = str(info.get("last_message_role") or "").strip().lower()
             last_type = str(info.get("last_record_type") or "").strip().lower()

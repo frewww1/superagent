@@ -1003,6 +1003,63 @@ def test_recovery_fresh_pending_tool_call_waits(tmp_path, monkeypatch):
         svc.close()
 
 
+def test_recovery_stale_session_status_midturn_tool_result_waits(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-midturn"
+    now_ms = int(time.time() * 1000)
+    turn_ms = now_ms - 60000
+    prev_ms = turn_ms - 30000
+    _write_transcript(home, conv, [
+        {"type": "message", "role": "user", "timestamp": prev_ms - 1000,
+         "content": [{"type": "input_text", "text": "old turn"}]},
+        {"type": "message", "role": "assistant", "timestamp": prev_ms,
+         "content": [{"type": "output_text", "text": "early progress"}]},
+        {"type": "acp-terminal-state", "timestamp": prev_ms + 10, "stopReason": "end_turn"},
+        {"type": "function_call_result", "timestamp": now_ms,
+         "callId": "call-1", "output": {"type": "text", "text": "subagent result"}},
+    ])
+    _write_codebuddy_db(home, [{
+        "id": conv, "workspace": str(tmp_path),
+        "created_at": prev_ms - 1000, "last_message_at": now_ms, "status": "Completed",
+    }])
+    _seed_state(tmp_path, [{
+        "worker_id": "w-midturn", "conversation_id": conv, "status": "running",
+        "turn_started_at": datetime.fromtimestamp(turn_ms / 1000).isoformat(),
+    }])
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home), recovery_poll_interval_sec=0.05)
+    try:
+        w = svc.get_worker("w-midturn")
+        assert w["status"] == "running"
+        assert w["phase"] == "recovering"
+        assert not [e for e in svc.list_events("s-test-1")
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-midturn"]
+
+        final_ms = now_ms + 2000
+        _append_transcript(home, conv, [
+            {"type": "message", "role": "assistant", "timestamp": final_ms,
+             "content": [{"type": "output_text", "text": "final answer after rerun"}]},
+            {"type": "acp-terminal-state", "timestamp": final_ms + 10,
+             "stopReason": "end_turn"},
+        ])
+        _write_codebuddy_db(home, [{
+            "id": conv, "workspace": str(tmp_path),
+            "created_at": prev_ms - 1000, "last_message_at": final_ms + 10,
+            "status": "Completed",
+        }])
+        _wait_until(lambda: svc.get_worker("w-midturn")["status"] == "completed",
+                    desc="mid-turn worker completes after terminal state")
+        w = svc.get_worker("w-midturn")
+        assert w["result"] == "final answer after rerun"
+        time.sleep(0.2)
+        events = [e for e in svc.list_events("s-test-1")
+                  if e["type"] == "worker_completed" and e["worker_id"] == "w-midturn"]
+        assert len(events) == 1
+        assert "final answer after rerun" in events[0]["payload"]["result_excerpt"]
+    finally:
+        svc.close()
+
+
 def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
     from superagent import autostart
 
