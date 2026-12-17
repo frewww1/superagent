@@ -128,11 +128,92 @@ def get_worker(worker_id: str) -> str:
 
 @mcp.tool()
 def spawn_worker(task: str, title: str = "", cwd: str = "", model: str = "",
-                 super_id: str = "") -> str:
-    """派发一个新的后台 worker 会话执行任务。"""
+                 super_id: str = "", ticket_id: str = "", kind: str = "task",
+                 summary: str = "", external_refs: list[dict] | None = None) -> str:
+    """派发一个新的后台 worker 会话执行任务。
+
+    ticket_id 留空时会自动新建一张工单（kind 区分 requirement/bug/acceptance/research/ops/task 等），
+    传入已有 ticket_id 则把本次执行挂到该工单下（同一件事的后续尝试/续跑）。
+    """
     payload = {"super_id": _sid(super_id) or None, "task": task,
-               "title": title, "cwd": cwd, "model": model}
+               "title": title, "cwd": cwd, "model": model,
+               "ticket_id": ticket_id or None, "kind": kind, "summary": summary,
+               "external_refs": external_refs}
     return json.dumps(_request("POST", "/api/workers", payload, timeout=120), ensure_ascii=False)
+
+
+@mcp.tool()
+def create_ticket(title: str, kind: str = "task", summary: str = "", priority: int = 0,
+                  source: str = "superagent", requester: str = "", cwd: str = "",
+                  external_refs: list[dict] | None = None,
+                  deliverables: list[dict] | None = None, super_id: str = "") -> str:
+    """新建一张工单（一件事的持久容器）。external_refs 可挂 0~N 个外部单据（Meego/飞书等）。"""
+    payload = {"super_id": _sid(super_id) or None, "title": title, "kind": kind,
+               "summary": summary, "priority": int(priority), "source": source,
+               "requester": requester, "cwd": cwd,
+               "external_refs": external_refs, "deliverables": deliverables}
+    return json.dumps(_request("POST", "/api/tickets", payload), ensure_ascii=False)
+
+
+@mcp.tool()
+def list_tickets(super_id: str = "", status: str = "", include_closed: bool = True,
+                 limit: int = 100) -> str:
+    """列出工单（可按 status 过滤）。"""
+    params = {"limit": int(limit), "include_closed": "1" if include_closed else "0"}
+    sid = _sid(super_id)
+    if sid:
+        params["super_id"] = sid
+    if status:
+        params["status"] = status
+    return json.dumps(_request("GET", "/api/tickets?" + urlencode(params)), ensure_ascii=False)
+
+
+@mcp.tool()
+def get_ticket(ticket_id: str) -> str:
+    """查看单张工单详情（含关联 worker、历史记录、产出与待回答问题）。"""
+    return json.dumps(_request("GET", f"/api/tickets/{ticket_id}"), ensure_ascii=False)
+
+
+@mcp.tool()
+def update_ticket(ticket_id: str, status: str = "", summary: str = "",
+                  open_question: str = "", waiting_on: str = "", note: str = "",
+                  title: str = "", kind: str = "", priority: int | None = None,
+                  external_refs: list[dict] | None = None,
+                  deliverables: list[dict] | None = None,
+                  add_deliverable: list[dict] | None = None) -> str:
+    """更新工单：状态/摘要/待人回答的问题/等待对象/关联单据/产出/备注（追加历史）。"""
+    payload: dict = {}
+    if status:
+        payload["status"] = status
+    if summary != "":
+        payload["summary"] = summary
+    if open_question != "":
+        payload["open_question"] = open_question
+    if waiting_on != "":
+        payload["waiting_on"] = waiting_on
+    if note:
+        payload["note"] = note
+    if title:
+        payload["title"] = title
+    if kind:
+        payload["kind"] = kind
+    if priority is not None:
+        payload["priority"] = int(priority)
+    if external_refs is not None:
+        payload["external_refs"] = external_refs
+    if deliverables is not None:
+        payload["deliverables"] = deliverables
+    if add_deliverable is not None:
+        payload["add_deliverable"] = add_deliverable
+    return json.dumps(_request("POST", f"/api/tickets/{ticket_id}/update", payload),
+                      ensure_ascii=False)
+
+
+@mcp.tool()
+def close_ticket(ticket_id: str, status: str = "done", note: str = "") -> str:
+    """关闭工单（status: done | cancelled），可附备注。"""
+    return json.dumps(_request("POST", f"/api/tickets/{ticket_id}/close",
+                               {"status": status, "note": note}), ensure_ascii=False)
 
 
 @mcp.tool()

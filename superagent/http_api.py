@@ -126,6 +126,52 @@ class SuperagentHandler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[3] == "unbind" and method == "POST":
                 return 200, svc.unbind_superagent(parts[2])
 
+        if len(parts) >= 2 and parts[:2] == ["api", "tickets"]:
+            if method == "GET" and len(parts) == 2:
+                try:
+                    limit = int(query.get("limit", "100") or 100)
+                except ValueError:
+                    limit = 100
+                include_closed = str(query.get("include_closed", "1")).lower() not in ("0", "false", "no")
+                tickets = svc.list_tickets(
+                    super_id=query.get("super_id") or None,
+                    status=query.get("status") or None,
+                    include_closed=include_closed, limit=limit)
+                return 200, {"ok": True, "tickets": tickets}
+            if method == "POST" and len(parts) == 2:
+                ticket = svc.create_ticket(
+                    super_id=body.get("super_id"),
+                    title=str(body.get("title") or ""),
+                    kind=str(body.get("kind") or "task"),
+                    summary=str(body.get("summary") or ""),
+                    priority=int(body.get("priority") or 0),
+                    source=str(body.get("source") or "superagent"),
+                    requester=str(body.get("requester") or ""),
+                    cwd=body.get("cwd"),
+                    external_refs=body.get("external_refs"),
+                    deliverables=body.get("deliverables"))
+                return 200, {"ok": True, "ticket": ticket}
+            if method == "GET" and len(parts) == 3:
+                return 200, {"ok": True, "ticket": svc.get_ticket(parts[2])}
+            if method == "POST" and len(parts) == 4 and parts[3] == "update":
+                kwargs = {}
+                for key in ("title", "kind", "summary", "priority", "status",
+                            "external_refs", "deliverables", "open_question",
+                            "waiting_on", "note"):
+                    if key in body and body[key] is not None:
+                        kwargs[key] = body[key]
+                if "add_deliverable" in body and body["add_deliverable"] is not None:
+                    kwargs["add_deliverable"] = body["add_deliverable"]
+                if "add_deliverables" in body and body["add_deliverables"] is not None:
+                    kwargs["add_deliverable"] = body["add_deliverables"]
+                ticket = svc.update_ticket(parts[2], **kwargs)
+                return 200, {"ok": True, "ticket": ticket}
+            if method == "POST" and len(parts) == 4 and parts[3] == "close":
+                ticket = svc.close_ticket(
+                    parts[2], status=str(body.get("status") or "done"),
+                    note=str(body.get("note") or ""))
+                return 200, {"ok": True, "ticket": ticket}
+
         if len(parts) >= 2 and parts[:2] == ["api", "workers"]:
             if method == "GET" and len(parts) == 2:
                 super_id = query.get("super_id") or None
@@ -138,6 +184,12 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     cwd=body.get("cwd"),
                     model=str(body.get("model") or ""),
                     acp_cli=body.get("acp_cli"),
+                    ticket_id=body.get("ticket_id"),
+                    kind=str(body.get("kind") or "task"),
+                    summary=str(body.get("summary") or ""),
+                    external_refs=body.get("external_refs"),
+                    deliverables=body.get("deliverables"),
+                    source=str(body.get("source") or "superagent"),
                 )
                 return 200, {"ok": True, "worker": worker}
             if len(parts) == 3 and method == "GET":

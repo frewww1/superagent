@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 
@@ -1211,6 +1212,162 @@ def test_service_shutdown_keeps_inflight_worker_running_for_recovery(tmp_path, m
                   if e["worker_id"] == wid and e["type"] in ("worker_stopped", "worker_failed")]
         assert not events
     finally:
+        svc.close()
+
+
+def test_ticket_lifecycle_with_workers_and_external_refs(tmp_path, monkeypatch):
+    svc, _, sup = _create(tmp_path, monkeypatch)
+    try:
+        ref = {"type": "meegle_story", "id": "7212973023",
+               "url": "https://project.feishu.cn/dragon_heir/story/detail/7212973023",
+               "relation": "source"}
+        ticket = svc.create_ticket(
+            sup["super_id"], title="实现 Story 7212973023 服务端活动", kind="requirement",
+            summary="按需求完成服务端活动实现并通过验收",
+            external_refs=[ref], deliverables=[{"type": "text", "text": "初版说明"}])
+        tid = ticket["ticket_id"]
+        assert ticket["status"] == "open"
+        assert ticket["kind"] == "requirement"
+        assert ticket["external_refs"] == [ref]
+        assert ticket["deliverables"][0]["text"] == "初版说明"
+        assert ticket["history"][0]["kind"] == "created"
+
+        # 绑定已有工单派发 worker
+        w = svc.spawn_worker(sup["super_id"], "DELAYED work", title="实现活动",
+                             ticket_id=tid)
+        wid = w["worker_id"]
+        assert w["ticket_id"] == tid
+        t = svc.get_ticket(tid)
+        assert t["status"] == "working"
+        assert t["active_worker_id"] == wid
+        assert t["waiting_on"] == "worker"
+        assert [x["worker_id"] for x in t["workers"]] == [wid]
+
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="ticket worker complete")
+        t = svc.get_ticket(tid)
+        assert t["status"] == "ready"
+        assert t["active_worker_id"] == ""
+        assert t["waiting_on"] == "human"
+        assert any(d.get("type") == "worker_result" and d.get("worker_id") == wid
+                   for d in t["deliverables"])
+
+        # 同一工单继续一轮：重新进入 working，完成后回到 ready
+        svc.continue_worker(wid, "DELAYED second turn")
+        t = svc.get_ticket(tid)
+        assert t["status"] == "working" and t["active_worker_id"] == wid
+        _wait_until(lambda: ("done" in (svc.get_worker(wid)["result"] or "").lower()
+                             or "delayed working" in (svc.get_worker(wid)["result"] or ""))
+                    and svc.get_worker(wid)["status"] == "completed",
+                    desc="second ticket turn complete")
+        t = svc.get_ticket(tid)
+        assert t["status"] == "ready"
+        assert len([d for d in t["deliverables"] if d.get("type") == "worker_result"]) >= 1
+        assert any(h["kind"] == "worker_started" for h in t["history"])
+        assert any(h["kind"] == "worker_finished" for h in t["history"])
+
+        # 无外部需求单的“任意事”也能自动建工单（0 个 external_refs）
+        w2 = svc.spawn_worker(sup["super_id"], "simple task", title="排查一个问题",
+                              kind="research")
+        assert w2["ticket_id"]
+        _wait_until(lambda: svc.get_worker(w2["worker_id"])["status"] == "completed",
+                    desc="auto ticket worker complete")
+        t2 = svc.get_ticket(w2["ticket_id"])
+        assert t2["kind"] == "research"
+        assert t2["external_refs"] == []
+        assert t2["status"] == "ready"
+        assert t2["title"] == "排查一个问题"
+
+        # 失败 worker -> 工单 failed + 待人处理
+        w3 = svc.spawn_worker(sup["super_id"], "FAIL_PROMPT task", title="会失败的事")
+        _wait_until(lambda: svc.get_worker(w3["worker_id"])["status"] == "failed",
+                    desc="failing worker failed")
+        t3 = svc.get_ticket(w3["ticket_id"])
+        assert t3["status"] == "failed"
+        assert t3["waiting_on"] == "human"
+        assert t3["open_question"]
+
+        # 手工等待人回答、备注、关闭、重开
+        t4 = svc.update_ticket(t3["ticket_id"], status="waiting_human",
+                               open_question="请确认用哪个配置项", waiting_on="human",
+                               note="等待策划回复")
+        assert t4["status"] == "waiting_human"
+        assert t4["open_question"] == "请确认用哪个配置项"
+        assert any(h["kind"] == "note" and "等待策划回复" in h["content"]
+                   for h in t4["history"])
+        t5 = svc.close_ticket(t3["ticket_id"], status="done", note="已解决")
+        assert t5["status"] == "done" and t5["closed_at"]
+        t6 = svc.update_ticket(t3["ticket_id"], status="working", note="重新打开")
+        assert t6["status"] == "working" and t6["closed_at"] is None
+
+        # 校验：非法状态、非法 external_refs 被拒绝
+        try:
+            svc.update_ticket(tid, status="bad_status")
+            raise AssertionError("expected invalid status error")
+        except Exception as e:
+            assert "invalid ticket status" in str(e)
+        try:
+            svc.update_ticket(tid, external_refs=[{}])
+            raise AssertionError("expected invalid ref error")
+        except Exception as e:
+            assert "external_ref" in str(e)
+
+        listed = svc.list_tickets(sup["super_id"])
+        assert {x["ticket_id"] for x in listed} >= {tid, t2["ticket_id"], t3["ticket_id"]}
+        assert svc.list_tickets(sup["super_id"], status="working")
+    finally:
+        svc.close()
+
+
+def test_ticket_http_api_and_spawn_with_ticket(tmp_path, monkeypatch):
+    svc, _, sup = _create(tmp_path, monkeypatch)
+    server = create_server(svc, "127.0.0.1", 0)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+
+    def call(method, path, payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(base + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return json.loads(e.read().decode("utf-8"))
+
+    try:
+        created = call("POST", "/api/tickets", {
+            "super_id": sup["super_id"], "title": "修复登录报错", "kind": "bug",
+            "summary": "登录接口 500", "source": "chat", "requester": "tester",
+            "external_refs": [{"type": "meegle_bug", "id": "9001"}]})
+        assert created["ok"]
+        tid = created["ticket"]["ticket_id"]
+        assert created["ticket"]["external_refs"][0]["id"] == "9001"
+
+        spawned = call("POST", "/api/workers", {
+            "super_id": sup["super_id"], "task": "simple task", "ticket_id": tid})
+        assert spawned["ok"] and spawned["worker"]["ticket_id"] == tid
+        _wait_until(lambda: call("GET", f"/api/workers/{spawned['worker']['worker_id']}")
+                    ["worker"]["status"] == "completed", desc="http ticket worker done")
+        fetched = call("GET", f"/api/tickets/{tid}")
+        assert fetched["ok"] and fetched["ticket"]["status"] == "ready"
+        assert fetched["ticket"]["workers"][0]["worker_id"] == spawned["worker"]["worker_id"]
+
+        updated = call("POST", f"/api/tickets/{tid}/update", {
+            "status": "waiting_human", "open_question": "确认口径？",
+            "waiting_on": "human", "note": "等回复"})
+        assert updated["ok"] and updated["ticket"]["status"] == "waiting_human"
+        closed = call("POST", f"/api/tickets/{tid}/close", {"status": "done", "note": "ok"})
+        assert closed["ok"] and closed["ticket"]["status"] == "done"
+        listed = call("GET", f"/api/tickets?super_id={sup['super_id']}&status=done")
+        assert any(x["ticket_id"] == tid for x in listed["tickets"])
+    finally:
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
         svc.close()
 
 

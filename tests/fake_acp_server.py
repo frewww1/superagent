@@ -110,6 +110,12 @@ def prompt_worker(sid, prompt_text, prompt_id):
         finish_prompt("end_turn")
         return
 
+    if "FAIL_PROMPT" in prompt_text:
+        emit_update({"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": "will fail"}})
+        finish_prompt("error")
+        return
+
     if "DELAYED" in prompt_text:
         emit_update({"sessionUpdate": "agent_message_chunk",
                      "content": {"type": "text", "text": "delayed working"}})

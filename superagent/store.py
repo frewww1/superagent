@@ -46,10 +46,42 @@ CREATE TABLE IF NOT EXISTS workers (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT,
-    turn_started_at TEXT
+    turn_started_at TEXT,
+    ticket_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_workers_super ON workers(super_id);
 CREATE INDEX IF NOT EXISTS idx_workers_conv ON workers(conversation_id);
+CREATE TABLE IF NOT EXISTS tickets (
+    ticket_id TEXT PRIMARY KEY,
+    super_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'task',
+    status TEXT NOT NULL DEFAULT 'open',
+    priority INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'superagent',
+    requester TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    external_refs TEXT NOT NULL DEFAULT '[]',
+    deliverables TEXT NOT NULL DEFAULT '[]',
+    open_question TEXT NOT NULL DEFAULT '',
+    waiting_on TEXT NOT NULL DEFAULT '',
+    active_worker_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_super ON tickets(super_id, status);
+CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
+CREATE INDEX IF NOT EXISTS idx_workers_ticket ON workers(ticket_id);
+CREATE TABLE IF NOT EXISTS ticket_history (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_history_ticket ON ticket_history(ticket_id, seq);
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     super_id TEXT NOT NULL,
@@ -83,6 +115,8 @@ class Store:
         worker_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(workers)").fetchall()}
         if "turn_started_at" not in worker_cols:
             self._conn.execute("ALTER TABLE workers ADD COLUMN turn_started_at TEXT")
+        if "ticket_id" not in worker_cols:
+            self._conn.execute("ALTER TABLE workers ADD COLUMN ticket_id TEXT")
         self._conn.commit()
 
     def close(self) -> None:
@@ -141,14 +175,16 @@ class Store:
     def create_worker(self, worker_id: str, super_id: str, title: str, prompt: str,
                       backend: str, cwd: str, model: str = "",
                       conversation_id: str | None = None,
-                      status: str = "queued", external: bool = False) -> dict:
+                      status: str = "queued", external: bool = False,
+                      ticket_id: str | None = None) -> dict:
         now = _now()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO workers (worker_id,super_id,conversation_id,title,prompt,backend,cwd,model,"
-                "status,result,error,external,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'','',?,?,?)",
+                "status,result,error,external,created_at,updated_at,ticket_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,'','',?,?,?,?)",
                 (worker_id, super_id, conversation_id, title, prompt, backend, cwd, model,
-                 status, 1 if external else 0, now, now))
+                 status, 1 if external else 0, now, now, ticket_id or ""))
         return self.get_worker(worker_id)
 
     def get_worker(self, worker_id: str) -> Optional[dict]:
@@ -173,7 +209,8 @@ class Store:
 
     def update_worker(self, worker_id: str, **fields) -> None:
         allowed = {"conversation_id", "title", "prompt", "backend", "cwd", "model",
-                   "status", "result", "error", "external", "completed_at", "turn_started_at"}
+                   "status", "result", "error", "external", "completed_at", "turn_started_at",
+                   "ticket_id"}
         sets, vals = [], []
         for k, v in fields.items():
             if k in allowed:
@@ -286,6 +323,112 @@ class Store:
                 "UPDATE events SET seen_at=COALESCE(seen_at,?), delivered_at=COALESCE(delivered_at,?) "
                 "WHERE super_id=? AND seq<=?", (now, now, super_id, int(up_to_seq)))
             return cur.rowcount
+
+    # ---------------- tickets ----------------
+    @staticmethod
+    def _decode_ticket(row: dict | None) -> Optional[dict]:
+        if row is None:
+            return None
+        out = dict(row)
+        for key in ("external_refs", "deliverables"):
+            try:
+                parsed = json.loads(out.get(key) or "[]")
+                out[key] = parsed if isinstance(parsed, list) else []
+            except Exception:
+                out[key] = []
+        return out
+
+    def create_ticket(self, ticket_id: str, super_id: str, title: str, kind: str,
+                      summary: str, source: str, requester: str, cwd: str,
+                      priority: int = 0, external_refs: list | None = None,
+                      deliverables: list | None = None, status: str = "open") -> dict:
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO tickets (ticket_id,super_id,title,kind,status,priority,summary,"
+                "source,requester,cwd,external_refs,deliverables,open_question,waiting_on,"
+                "active_worker_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'','','',?,?)",
+                (ticket_id, super_id, title, kind, status, int(priority), summary, source,
+                 requester, cwd, json.dumps(external_refs or [], ensure_ascii=False),
+                 json.dumps(deliverables or [], ensure_ascii=False), now, now))
+        return self.get_ticket(ticket_id)
+
+    def get_ticket(self, ticket_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tickets WHERE ticket_id=?", (ticket_id,)).fetchone()
+        return self._decode_ticket(dict(row) if row is not None else None)
+
+    def list_tickets(self, super_id: str | None = None, status: str | None = None,
+                     include_closed: bool = True, limit: int = 200) -> list[dict]:
+        limit = max(1, min(int(limit or 200), 500))
+        clauses, vals = [], []
+        if super_id:
+            clauses.append("super_id=?")
+            vals.append(super_id)
+        if status:
+            clauses.append("status=?")
+            vals.append(status)
+        if not include_closed:
+            clauses.append("status NOT IN ('done','cancelled')")
+        sql = "SELECT * FROM tickets"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        vals.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, vals).fetchall()
+        return [self._decode_ticket(dict(r)) for r in rows]
+
+    def update_ticket(self, ticket_id: str, **fields) -> None:
+        allowed = {"title", "kind", "status", "priority", "summary", "source", "requester",
+                   "cwd", "external_refs", "deliverables", "open_question", "waiting_on",
+                   "active_worker_id", "closed_at"}
+        sets, vals = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k in ("external_refs", "deliverables") and not isinstance(v, str):
+                v = json.dumps(v or [], ensure_ascii=False)
+            sets.append(f"{k}=?")
+            vals.append(v)
+        if not sets:
+            return
+        sets.append("updated_at=?")
+        vals.append(_now())
+        vals.append(ticket_id)
+        with self._lock, self._conn:
+            self._conn.execute(f"UPDATE tickets SET {', '.join(sets)} WHERE ticket_id=?", vals)
+
+    def add_ticket_history(self, ticket_id: str, kind: str, content: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO ticket_history (ticket_id,kind,content,created_at) VALUES (?,?,?,?)",
+                (ticket_id, kind or "", content or "", _now()))
+
+    def list_ticket_history(self, ticket_id: str, limit: int = 100) -> list[dict]:
+        limit = max(1, min(int(limit or 100), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM ticket_history WHERE ticket_id=? ORDER BY seq DESC LIMIT ?",
+                (ticket_id, limit)).fetchall()
+        out = [dict(r) for r in rows]
+        out.reverse()
+        return out
+
+    def list_ticket_workers(self, ticket_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workers WHERE ticket_id=? ORDER BY created_at", (ticket_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_tickets_for_super(self, super_id: str) -> None:
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT ticket_id FROM tickets WHERE super_id=?", (super_id,)).fetchall()
+            for row in rows:
+                self._conn.execute("DELETE FROM ticket_history WHERE ticket_id=?", (row["ticket_id"],))
+            self._conn.execute("DELETE FROM tickets WHERE super_id=?", (super_id,))
 
     def delete_worker(self, worker_id: str) -> None:
         with self._lock, self._conn:

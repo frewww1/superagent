@@ -100,7 +100,9 @@ def _cmd_state(args) -> int:
 
 def _cmd_spawn(args) -> int:
     payload = {"super_id": args.super_id, "task": args.task, "title": args.title,
-               "cwd": args.cwd, "model": args.model, "acp_cli": args.acp_cli}
+               "cwd": args.cwd, "model": args.model, "acp_cli": args.acp_cli,
+               "ticket_id": args.ticket_id or None, "kind": args.kind,
+               "summary": args.summary}
     res = _call(args, "POST", "/api/workers", payload, timeout=120)
     _print(res)
     return 0 if res.get("ok") else 1
@@ -285,6 +287,9 @@ def build_parser() -> argparse.ArgumentParser:
             c.add_argument("--cwd", default="")
             c.add_argument("--model", default="")
             c.add_argument("--acp-cli", default="")
+            c.add_argument("--ticket-id", default="")
+            c.add_argument("--kind", default="task")
+            c.add_argument("--summary", default="")
         elif name == "continue":
             c.add_argument("worker_id")
             c.add_argument("prompt")

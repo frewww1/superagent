@@ -99,6 +99,9 @@ _STOP_FAILED_REASONS = ("error", "refusal")
 _STOP_STOPPED_REASONS = ("cancelled", "canceled", "interrupted")
 _IN_FLIGHT_RECORD_TYPES = ("function_call", "function_call_result", "reasoning",
                            "tool_call", "tool_call_update", "tool_result", "tool_use")
+_TICKET_STATUSES = ("open", "working", "waiting_human", "ready", "blocked", "failed",
+                    "idle", "done", "cancelled")
+_TICKET_CLOSED_STATUSES = ("done", "cancelled")
 
 
 class SuperagentService:
@@ -270,11 +273,242 @@ class SuperagentService:
         return self.get_superagent(super_id)
 
     # ------------------------------------------------------------------
+    # 工单（Ticket）：一件事的持久容器，外部需求单只是 external_refs
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_external_refs(refs) -> list:
+        if refs is None:
+            return []
+        if not isinstance(refs, list):
+            raise ServiceError("external_refs must be a list")
+        out = []
+        for item in refs:
+            if isinstance(item, str):
+                item = {"type": "ref", "url": item}
+            if not isinstance(item, dict):
+                raise ServiceError("external_ref item must be object or url string")
+            if not any(str(item.get(k) or "").strip() for k in ("id", "url", "title")):
+                raise ServiceError("external_ref item requires id/url/title")
+            out.append(dict(item))
+        return out
+
+    @staticmethod
+    def _normalize_deliverables(items) -> list:
+        if items is None:
+            return []
+        if not isinstance(items, list):
+            raise ServiceError("deliverables must be a list")
+        out = []
+        for item in items:
+            if isinstance(item, str):
+                item = {"type": "text", "text": item}
+            if not isinstance(item, dict):
+                raise ServiceError("deliverable item must be object or text string")
+            out.append(dict(item))
+        return out
+
+    def create_ticket(self, super_id: str | None, title: str, kind: str = "task",
+                      summary: str = "", priority: int = 0, source: str = "superagent",
+                      requester: str = "", cwd: str | None = None,
+                      external_refs=None, deliverables=None) -> dict:
+        sup = self._require_super(super_id)
+        title = str(title or "").strip()
+        if not title:
+            raise ServiceError("title is required")
+        work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
+        refs = self._normalize_external_refs(external_refs)
+        dels = self._normalize_deliverables(deliverables)
+        ticket_id = "t-" + uuid.uuid4().hex[:9]
+        self.store.create_ticket(
+            ticket_id=ticket_id, super_id=sup["super_id"], title=title,
+            kind=str(kind or "task").strip() or "task", summary=str(summary or ""),
+            source=str(source or "superagent"), requester=str(requester or ""),
+            cwd=work_cwd, priority=int(priority or 0), external_refs=refs, deliverables=dels)
+        self.store.add_ticket_history(ticket_id, "created",
+                                      f"created kind={kind or 'task'} source={source or 'superagent'}")
+        return self.get_ticket(ticket_id)
+
+    def _ticket_view(self, ticket: dict, include_workers: bool = True,
+                     history_limit: int = 100) -> dict:
+        out = dict(ticket)
+        out["external_refs"] = list(out.get("external_refs") or [])
+        out["deliverables"] = list(out.get("deliverables") or [])
+        if include_workers:
+            workers = []
+            for w in self.store.list_ticket_workers(out["ticket_id"]):
+                with self._lock:
+                    live = dict(self._live.get(w["worker_id"], {}))
+                workers.append({
+                    "worker_id": w["worker_id"],
+                    "title": w.get("title") or "",
+                    "status": w.get("status") or "",
+                    "phase": live.get("phase") or w.get("status") or "",
+                    "conversation_id": w.get("conversation_id") or "",
+                    "created_at": w.get("created_at"),
+                    "completed_at": w.get("completed_at"),
+                })
+            out["workers"] = workers
+            out["history"] = self.store.list_ticket_history(out["ticket_id"], limit=history_limit)
+        return out
+
+    def get_ticket(self, ticket_id: str) -> dict:
+        ticket = self.store.get_ticket(str(ticket_id or "").strip())
+        if not ticket:
+            raise NotFound(f"ticket not found: {ticket_id}")
+        return self._ticket_view(ticket, include_workers=True)
+
+    def list_tickets(self, super_id: str | None = None, status: str | None = None,
+                     include_closed: bool = True, limit: int = 200) -> list[dict]:
+        if super_id:
+            self._require_super(super_id)
+        if status and status not in _TICKET_STATUSES:
+            raise ServiceError(f"invalid ticket status: {status}")
+        rows = self.store.list_tickets(super_id=super_id or None, status=status or None,
+                                       include_closed=include_closed, limit=limit)
+        return [self._ticket_view(t, include_workers=False) for t in rows]
+
+    def update_ticket(self, ticket_id: str, title=None, kind=None, summary=None,
+                      priority=None, status=None, external_refs=None,
+                      deliverables=None, open_question=None, waiting_on=None,
+                      note: str = "", add_deliverable=None) -> dict:
+        ticket = self.store.get_ticket(str(ticket_id or "").strip())
+        if not ticket:
+            raise NotFound(f"ticket not found: {ticket_id}")
+        update = {}
+        if title is not None:
+            text = str(title).strip()
+            if not text:
+                raise ServiceError("title cannot be empty")
+            update["title"] = text
+        if kind is not None:
+            update["kind"] = str(kind).strip() or "task"
+        if summary is not None:
+            update["summary"] = str(summary)
+        if priority is not None:
+            update["priority"] = int(priority)
+        if external_refs is not None:
+            update["external_refs"] = self._normalize_external_refs(external_refs)
+        if deliverables is not None:
+            update["deliverables"] = self._normalize_deliverables(deliverables)
+        if open_question is not None:
+            update["open_question"] = str(open_question)
+        if waiting_on is not None:
+            update["waiting_on"] = str(waiting_on)
+        old_status = ticket.get("status") or ""
+        if status is not None:
+            new_status = str(status).strip()
+            if new_status not in _TICKET_STATUSES:
+                raise ServiceError(f"invalid ticket status: {status}")
+            update["status"] = new_status
+            update["closed_at"] = _now() if new_status in _TICKET_CLOSED_STATUSES else None
+            if new_status != old_status:
+                self.store.add_ticket_history(
+                    ticket["ticket_id"], "status", f"{old_status} -> {new_status}")
+        if add_deliverable is not None:
+            extra = self._normalize_deliverables(
+                add_deliverable if isinstance(add_deliverable, list) else [add_deliverable])
+            if extra:
+                merged = list(ticket.get("deliverables") or [])
+                existing = {(str(d.get("type")), str(d.get("worker_id")),
+                             str(d.get("text") or d.get("url") or d.get("summary")))
+                            for d in merged if isinstance(d, dict)}
+                for d in extra:
+                    key = (str(d.get("type")), str(d.get("worker_id")),
+                           str(d.get("text") or d.get("url") or d.get("summary")))
+                    if key not in existing:
+                        merged.append(d)
+                        existing.add(key)
+                update["deliverables"] = merged
+        if update:
+            self.store.update_ticket(ticket["ticket_id"], **update)
+        if note:
+            self.store.add_ticket_history(ticket["ticket_id"], "note", str(note))
+        return self.get_ticket(ticket["ticket_id"])
+
+    def close_ticket(self, ticket_id: str, status: str = "done", note: str = "") -> dict:
+        final_status = str(status or "done").strip()
+        if final_status not in _TICKET_CLOSED_STATUSES:
+            raise ServiceError("close status must be done or cancelled")
+        return self.update_ticket(ticket_id, status=final_status, note=note)
+
+    def _ticket_id_for_worker(self, worker_id: str) -> str:
+        worker = self.store.get_worker(worker_id) or {}
+        return str(worker.get("ticket_id") or "").strip()
+
+    def _ticket_on_worker_started(self, worker_id: str) -> None:
+        tid = self._ticket_id_for_worker(worker_id)
+        if not tid:
+            return
+        ticket = self.store.get_ticket(tid)
+        if not ticket:
+            return
+        old_status = ticket.get("status") or ""
+        self.store.update_ticket(
+            tid, status="working", active_worker_id=worker_id, waiting_on="worker",
+            open_question="", closed_at=None)
+        self.store.add_ticket_history(
+            tid, "worker_started", f"worker {worker_id} started (prev={old_status})")
+
+    def _ticket_on_worker_finalized(self, worker_id: str, status: str,
+                                    result_text: str, error_text: str) -> None:
+        tid = self._ticket_id_for_worker(worker_id)
+        if not tid:
+            return
+        ticket = self.store.get_ticket(tid)
+        if not ticket:
+            return
+        cur_status = ticket.get("status") or ""
+        if cur_status in _TICKET_CLOSED_STATUSES:
+            self.store.add_ticket_history(
+                tid, "worker_finished",
+                f"worker {worker_id} {status} (ticket already {cur_status})")
+            return
+        if status == "completed":
+            new_status, waiting = "ready", "human"
+            question = ticket.get("open_question") or ""
+            hist = f"worker {worker_id} completed -> ready"
+        elif status == "failed":
+            new_status, waiting = "failed", "human"
+            question = (error_text or result_text or "worker failed")[:500]
+            hist = f"worker {worker_id} failed: {(error_text or '')[:300]}"
+        else:
+            new_status, waiting = "open", ""
+            question = ""
+            hist = f"worker {worker_id} stopped: {(error_text or '')[:200]}"
+        changed = (cur_status != new_status
+                   or (ticket.get("active_worker_id") or "") != "")
+        if changed:
+            self.store.update_ticket(
+                tid, status=new_status, active_worker_id="",
+                waiting_on=waiting, open_question=question, closed_at=None)
+            self.store.add_ticket_history(tid, "worker_finished", hist)
+        if status == "completed" and result_text and changed:
+            self.update_ticket(
+                tid,
+                add_deliverable={"type": "worker_result", "worker_id": worker_id,
+                                 "summary": result_text[:500]})
+
+    def _ticket_on_worker_attention(self, worker_id: str, message: str) -> None:
+        tid = self._ticket_id_for_worker(worker_id)
+        if not tid:
+            return
+        ticket = self.store.get_ticket(tid)
+        if not ticket or ticket.get("status") in _TICKET_CLOSED_STATUSES:
+            return
+        self.store.update_ticket(
+            tid, status="waiting_human", waiting_on="human",
+            open_question=str(message or "")[:500], active_worker_id=worker_id)
+        self.store.add_ticket_history(
+            tid, "worker_attention", f"worker {worker_id} needs attention: {str(message or '')[:300]}")
+
+    # ------------------------------------------------------------------
     # worker 生命周期
     # ------------------------------------------------------------------
     def spawn_worker(self, super_id: str | None, task: str, title: str = "",
                      cwd: str | None = None, model: str = "",
-                     acp_cli: str | None = None) -> dict:
+                     acp_cli: str | None = None, ticket_id: str | None = None,
+                     kind: str = "task", summary: str = "", external_refs=None,
+                     deliverables=None, source: str = "superagent") -> dict:
         if not task or not task.strip():
             raise ServiceError("task is required")
         sup = self._require_super(super_id)
@@ -283,10 +517,22 @@ class SuperagentService:
         backend = acp_cli or sup.get("acp_cli") or self.cfg.acp_cli
         task_text = task.strip()
         worker_title = (title or task_text.splitlines()[0])[:100]
+        ticket = None
+        if ticket_id:
+            ticket = self.store.get_ticket(str(ticket_id).strip())
+            if not ticket:
+                raise NotFound(f"ticket not found: {ticket_id}")
+            if ticket.get("super_id") != sup["super_id"]:
+                raise ServiceError("ticket belongs to another superagent")
+        else:
+            ticket = self.create_ticket(
+                super_id=sup["super_id"], title=worker_title, kind=kind or "task",
+                summary=summary or task_text[:500], source=source or "superagent",
+                cwd=work_cwd, external_refs=external_refs, deliverables=deliverables)
         self.store.create_worker(
             worker_id=worker_id, super_id=sup["super_id"], title=worker_title,
             prompt=task_text, backend=backend, cwd=work_cwd, model=model or "",
-            status="queued")
+            status="queued", ticket_id=ticket["ticket_id"])
         self._start_worker_turn(worker_id, task_text, is_new=True)
         return self.get_worker(worker_id)
 
@@ -317,11 +563,8 @@ class SuperagentService:
             return {"ok": True, "worker_id": worker_id, "status": "stopping"}
         status = worker.get("status") or ""
         if status not in ("stopped", "completed", "failed"):
-            self.store.update_worker(worker_id, status="stopped", completed_at=_now())
-            self._live.setdefault(worker_id, {})["phase"] = "stopped"
-            self._emit_worker_event(worker_id, "stopped", "", "stopped by request")
-            self._live.setdefault(worker_id, {})["current_tool"] = ""
-            self._live.setdefault(worker_id, {}).pop("recovery", None)
+            self._finalize_worker(worker_id, "stopped", worker.get("result") or "",
+                                  "stopped by request", source="turn")
         return self.get_worker(worker_id)
 
     def adopt_session(self, super_id: str | None, conversation_id: str,
@@ -335,10 +578,19 @@ class SuperagentService:
             return self.get_worker(existing["worker_id"])
         worker_id = "w-" + uuid.uuid4().hex[:9]
         work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
+        worker_title = title or conv[:12]
+        ticket = self.create_ticket(
+            super_id=sup["super_id"], title=worker_title, kind="task",
+            summary="adopted external session", source="adopted", cwd=work_cwd)
+        self.store.update_ticket(ticket["ticket_id"], status="idle",
+                                 active_worker_id=worker_id, waiting_on="")
+        self.store.add_ticket_history(
+            ticket["ticket_id"], "worker_adopted", f"adopted session {conv} as worker {worker_id}")
         self.store.create_worker(
-            worker_id=worker_id, super_id=sup["super_id"], title=title or conv[:12],
+            worker_id=worker_id, super_id=sup["super_id"], title=worker_title,
             prompt="", backend=sup.get("acp_cli") or self.cfg.acp_cli,
-            cwd=work_cwd, conversation_id=conv, status="idle", external=True)
+            cwd=work_cwd, conversation_id=conv, status="idle", external=True,
+            ticket_id=ticket["ticket_id"])
         return self.get_worker(worker_id)
 
     def unbind_worker(self, worker_id: str) -> dict:
@@ -358,6 +610,16 @@ class SuperagentService:
                 pass
         self.store.delete_events_for_worker(worker_id)
         self.store.delete_worker(worker_id)
+        tid = str(worker.get("ticket_id") or "")
+        if tid:
+            ticket = self.store.get_ticket(tid)
+            if ticket and ticket.get("active_worker_id") == worker_id:
+                self.store.update_ticket(
+                    tid, active_worker_id="",
+                    status="open" if ticket.get("status") == "working" else ticket.get("status"),
+                    waiting_on="")
+                self.store.add_ticket_history(
+                    tid, "worker_unbound", f"worker {worker_id} unbound")
         with self._lock:
             self._live.pop(worker_id, None)
         return {
@@ -395,6 +657,7 @@ class SuperagentService:
             with self._lock:
                 self._live.pop(wid, None)
         self.store.delete_events_for_super(sid)
+        self.store.delete_tickets_for_super(sid)
         self.store.delete_super(sid)
         with self._lock:
             self._last_wake_error.pop(sid, None)
@@ -452,6 +715,7 @@ class SuperagentService:
             self._live[worker_id] = {"phase": "starting", "current_tool": ""}
         self.store.update_worker(worker_id, status="starting", error="",
                                  completed_at=None, turn_started_at=_now())
+        self._ticket_on_worker_started(worker_id)
         t = threading.Thread(
             target=self._worker_turn_main, args=(worker_id, prompt, is_new, turn),
             daemon=True, name=f"worker-{worker_id[:8]}")
@@ -573,6 +837,7 @@ class SuperagentService:
             live["current_tool"] = ""
             live.pop("recovery", None)
             self._release_worker_interactions(worker_id)
+            self._ticket_on_worker_finalized(worker_id, status, result_text, error_text or "")
             return self._emit_worker_event(worker_id, status, result_text,
                                            error_text or "", since=ref, source=source)
 
@@ -604,6 +869,7 @@ class SuperagentService:
         payload = {
             "worker_id": worker_id,
             "conversation_id": worker.get("conversation_id"),
+            "ticket_id": worker.get("ticket_id") or "",
             "status": status,
             "result_excerpt": (result_text or "")[:3000],
             "error": (error_text or "")[:1000],
@@ -858,6 +1124,7 @@ class SuperagentService:
         self.store.update_worker(worker_id, status="needs_attention")
         self._live.setdefault(worker_id, {})["phase"] = "needs_attention"
         worker = self.store.get_worker(worker_id) or {}
+        self._ticket_on_worker_attention(worker_id, title)
         self.store.add_event(
             worker.get("super_id", ""), worker_id, "interaction_request",
             f"worker {worker_id} ({worker.get('title', '')[:60]}) 等待审批: {title}",
@@ -874,6 +1141,15 @@ class SuperagentService:
         live = self._live.setdefault(worker_id, {})
         if live.get("phase") == "needs_attention":
             live["phase"] = "running"
+        tid = self._ticket_id_for_worker(worker_id)
+        if tid:
+            ticket = self.store.get_ticket(tid)
+            if (ticket and ticket.get("status") == "waiting_human"
+                    and (ticket.get("active_worker_id") or "") == worker_id):
+                self.store.update_ticket(tid, status="working", waiting_on="worker",
+                                         open_question="")
+                self.store.add_ticket_history(
+                    tid, "note", f"worker {worker_id} permission resolved")
         if not answered or not isinstance(result, dict):
             return self._permission_response("deny", options)
         return result
@@ -977,6 +1253,7 @@ class SuperagentService:
                                      result=result_text or worker.get("result") or "",
                                      error="", completed_at=_now())
             self._live.setdefault(worker_id, {})["phase"] = "done"
+            self._ticket_on_worker_finalized(worker_id, "completed", result_text or "", "")
             self._emit_worker_event(worker_id, "completed", result_text, "")
             return {"ok": True, "worker_id": worker_id, "worker": self.get_worker(worker_id)}
 
@@ -985,6 +1262,7 @@ class SuperagentService:
             self.store.update_worker(worker_id, status="failed", error=err,
                                      completed_at=_now())
             self._live.setdefault(worker_id, {})["phase"] = "failed"
+            self._ticket_on_worker_finalized(worker_id, "failed", "", err)
             self._emit_worker_event(worker_id, "failed", "", err)
             return {"ok": True, "worker_id": worker_id, "worker": self.get_worker(worker_id)}
 
@@ -992,6 +1270,7 @@ class SuperagentService:
             msg = str(payload.get("message") or result_text or raw_event)
             self.store.update_worker(worker_id, status="needs_attention")
             self._live.setdefault(worker_id, {})["phase"] = "needs_attention"
+            self._ticket_on_worker_attention(worker_id, msg)
             self.store.add_event(
                 worker["super_id"], worker_id, "worker_needs_attention",
                 f"worker {worker_id} ({worker.get('title', '')[:60]}) 需要关注: {msg[:1500]}",
