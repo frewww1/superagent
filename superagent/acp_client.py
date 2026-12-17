@@ -62,7 +62,7 @@ class AcpClient:
         self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     def request(self, method: str, params: dict | None = None,
-                timeout: float = 60.0) -> Any:
+                timeout: Optional[float] = 60.0) -> Any:
         with self._pending_lock:
             req_id = self._next_id
             self._next_id += 1
@@ -72,7 +72,11 @@ class AcpClient:
         try:
             self._send({"jsonrpc": "2.0", "id": req_id,
                         "method": method, "params": params or {}})
-            if not ev.wait(timeout):
+            if timeout is None or timeout <= 0:
+                answered = ev.wait()
+            else:
+                answered = ev.wait(timeout)
+            if not answered:
                 raise AcpError(f"ACP request '{method}' timed out after {timeout}s")
             if "error" in box:
                 err = box["error"] or {}

@@ -248,10 +248,11 @@ class Store:
         return rows
 
     def pending_events(self, super_id: str, max_attempts: int = 3) -> list[dict]:
+        """返回未投递事件；不按 attempts 截断，避免失败若干次后事件被静默丢弃。"""
         with self._lock:
             rows = [dict(r) for r in self._conn.execute(
-                "SELECT * FROM events WHERE super_id=? AND delivered_at IS NULL AND attempts<? "
-                "ORDER BY seq ASC", (super_id, int(max_attempts))).fetchall()]
+                "SELECT * FROM events WHERE super_id=? AND delivered_at IS NULL "
+                "ORDER BY seq ASC", (super_id,)).fetchall()]
         for r in rows:
             try:
                 r["payload"] = json.loads(r.get("payload") or "{}")

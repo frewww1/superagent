@@ -110,6 +110,16 @@ def prompt_worker(sid, prompt_text, prompt_id):
         finish_prompt("end_turn")
         return
 
+    if "DELAYED" in prompt_text:
+        emit_update({"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": "delayed working"}})
+        for _ in range(16):
+            if cancel_ev.wait(0.05):
+                finish_prompt("cancelled")
+                return
+        finish_prompt("end_turn")
+        return
+
     if "slow" in prompt_text.lower():
         emit_update({"sessionUpdate": "agent_message_chunk",
                      "content": {"type": "text", "text": "working"}})

@@ -305,7 +305,7 @@ def run_turn(
     turn: AcpTurn | None = None,
     on_event: Callable[[dict], None] | None = None,
     on_interaction: Callable[[str, dict], Any] | None = None,
-    timeout: float = 7200.0,
+    timeout: float | None = None,
     policy_hint: str = "",
 ) -> dict:
     """执行一轮 ACP prompt。返回结果 dict：

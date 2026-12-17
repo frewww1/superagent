@@ -87,7 +87,7 @@ def _cmd_create_super(args) -> int:
         "bind_conversation_id": args.bind_conversation_id,
         "auto_wake": False if args.no_auto_wake else None,
     }
-    res = _call(args, "POST", "/api/superagents", payload, timeout=3600)
+    res = _call(args, "POST", "/api/superagents", payload, timeout=None)
     _print(res)
     return 0 if res.get("ok") else 1
 

@@ -1,6 +1,6 @@
 """配置读取（环境变量 + 显式参数覆盖）。"""
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -40,8 +40,8 @@ class Config:
     auto_wake: bool = True
     wake_debounce_sec: float = 1.0
     approval_policy: str = "auto"
-    approval_timeout_sec: float = 1800.0
-    turn_timeout_sec: float = 7200.0
+    approval_timeout_sec: float = 0.0
+    turn_timeout_sec: float = 0.0
     max_delivery_attempts: int = 5
     poll_interval_sec: float = 0.15
     transcript_home: str = ""
@@ -63,8 +63,8 @@ class Config:
             auto_wake=_env_bool("SUPERAGENT_AUTO_WAKE", True),
             wake_debounce_sec=_env_float("SUPERAGENT_WAKE_DEBOUNCE_SEC", 1.0),
             approval_policy=os.environ.get("SUPERAGENT_APPROVAL_POLICY", "auto").strip().lower() or "auto",
-            approval_timeout_sec=_env_float("SUPERAGENT_APPROVAL_TIMEOUT_SEC", 1800.0),
-            turn_timeout_sec=_env_float("SUPERAGENT_TURN_TIMEOUT_SEC", 7200.0),
+            approval_timeout_sec=_env_float("SUPERAGENT_APPROVAL_TIMEOUT_SEC", 0.0),
+            turn_timeout_sec=_env_float("SUPERAGENT_TURN_TIMEOUT_SEC", 0.0),
             max_delivery_attempts=_env_int("SUPERAGENT_MAX_DELIVERY_ATTEMPTS", 5),
             poll_interval_sec=_env_float("SUPERAGENT_POLL_INTERVAL_SEC", 0.15),
             transcript_home=os.environ.get("SUPERAGENT_TRANSCRIPT_HOME", ""),

@@ -1140,6 +1140,80 @@ def test_recovery_finds_terminal_state_beyond_tail_window(tmp_path, monkeypatch)
         svc.close()
 
 
+def test_turn_and_approval_have_no_default_timeout(tmp_path, monkeypatch):
+    from superagent.acp_runner import run_turn as run_turn_direct
+    from superagent.acp_client import AcpClient
+
+    for name in ("SUPERAGENT_TURN_TIMEOUT_SEC", "SUPERAGENT_APPROVAL_TIMEOUT_SEC",
+                 "SUPERAGENT_RECOVERY_TIMEOUT_SEC"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = Config.from_env()
+    assert cfg.turn_timeout_sec == 0.0
+    assert cfg.approval_timeout_sec == 0.0
+    assert cfg.recovery_timeout_sec == 0.0
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False)
+    try:
+        assert svc._turn_timeout() is None
+        svc.cfg.turn_timeout_sec = 30.0
+        assert svc._turn_timeout() == 30.0
+    finally:
+        svc.close()
+
+    # run_turn 默认没有超时：慢响应会一直等到结果返回
+    argv = [sys.executable, FAKE_SERVER]
+    res = run_turn_direct(prompt="DELAYED task", conversation_id=None, cwd=str(tmp_path),
+                          acp_cli=json.dumps(argv), timeout=None)
+    assert res["stop_reason"] == "end_turn"
+    assert "delayed working" in res["result"]
+
+    # AcpClient.request(timeout=None) 同样无超时
+    client = AcpClient(argv, cwd=str(tmp_path))
+    try:
+        init = client.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}},
+                              timeout=None)
+        assert init and init.get("protocolVersion") == 1
+    finally:
+        client.close()
+
+
+def test_continue_worker_rejects_while_stopping_turn_tracked(tmp_path, monkeypatch):
+    from superagent.acp_runner import AcpTurn
+
+    svc, _, sup = _create(tmp_path, monkeypatch)
+    try:
+        worker = svc.spawn_worker(sup["super_id"], "first task")
+        wid = worker["worker_id"]
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed", desc="first complete")
+        stale = AcpTurn()
+        stale.cancel()
+        with svc._lock:
+            svc._turns[wid] = stale
+        try:
+            svc.continue_worker(wid, "second turn")
+            raise AssertionError("expected busy error")
+        except Exception as e:
+            assert "busy" in str(e)
+    finally:
+        svc.close()
+
+
+def test_service_shutdown_keeps_inflight_worker_running_for_recovery(tmp_path, monkeypatch):
+    svc, _, sup = _create(tmp_path, monkeypatch)
+    try:
+        worker = svc.spawn_worker(sup["super_id"], "slow task")
+        wid = worker["worker_id"]
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "running", desc="slow running")
+        svc.stop()
+        saved = svc.store.get_worker(wid)
+        assert saved["status"] == "running"
+        assert saved["completed_at"] is None
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["worker_id"] == wid and e["type"] in ("worker_stopped", "worker_failed")]
+        assert not events
+    finally:
+        svc.close()
+
+
 def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
     from superagent import autostart
 

@@ -117,7 +117,12 @@ class SuperagentService:
         self._recovery_threads: dict[str, threading.Thread] = {}
         self._last_wake_error: dict[str, str] = {}
         self._stop_event = threading.Event()
+        self._shutting_down = False
         self._coordinator_thread: threading.Thread | None = None
+
+    def _turn_timeout(self) -> float | None:
+        value = float(getattr(self.cfg, "turn_timeout_sec", 0.0) or 0.0)
+        return value if value > 0 else None
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -137,6 +142,7 @@ class SuperagentService:
         self._coordinator_thread.start()
 
     def stop(self) -> None:
+        self._shutting_down = True
         self._stop_event.set()
         with self._lock:
             turns = list(self._turns.values()) + list(self._wake_turns.values())
@@ -183,7 +189,7 @@ class SuperagentService:
                 conversation_id=None,
                 cwd=work_cwd,
                 acp_cli=backend,
-                timeout=min(self.cfg.turn_timeout_sec, 3600.0),
+                timeout=self._turn_timeout(),
             )
             if res.get("cancelled") or res.get("is_error"):
                 raise ServiceError(f"failed to create superagent conversation: "
@@ -292,7 +298,7 @@ class SuperagentService:
             raise ServiceError("prompt is required")
         with self._lock:
             turn = self._turns.get(worker_id)
-        if turn is not None and not turn.cancelled:
+        if turn is not None:
             raise ServiceError("worker is busy")
         if not worker.get("conversation_id"):
             raise ServiceError("worker has no conversation_id yet")
@@ -315,6 +321,7 @@ class SuperagentService:
             self._live.setdefault(worker_id, {})["phase"] = "stopped"
             self._emit_worker_event(worker_id, "stopped", "", "stopped by request")
             self._live.setdefault(worker_id, {})["current_tool"] = ""
+            self._live.setdefault(worker_id, {}).pop("recovery", None)
         return self.get_worker(worker_id)
 
     def adopt_session(self, super_id: str | None, conversation_id: str,
@@ -438,7 +445,7 @@ class SuperagentService:
     def _start_worker_turn(self, worker_id: str, prompt: str, is_new: bool) -> None:
         with self._lock:
             existing = self._turns.get(worker_id)
-            if existing is not None and not existing.cancelled:
+            if existing is not None:
                 raise ServiceError("worker is busy")
             turn = AcpTurn()
             self._turns[worker_id] = turn
@@ -500,7 +507,7 @@ class SuperagentService:
                 turn=turn,
                 on_event=on_event,
                 on_interaction=on_interaction,
-                timeout=self.cfg.turn_timeout_sec,
+                timeout=self._turn_timeout(),
             )
             final_sid = str(res.get("session_id") or conv_id or "")
             if is_new and final_sid:
@@ -530,8 +537,13 @@ class SuperagentService:
                 error_text = str(e)
                 logger.warning("worker %s turn failed: %s", worker_id, error_text)
 
-        self._finalize_worker(worker_id, status, result_text, error_text or "",
-                              source="turn")
+        with self._lock:
+            still_current = self._turns.get(worker_id) is turn
+            shutting_down = self._shutting_down
+        # 服务停止时取消的在途回合不算 worker 终态，保留 running 交给下次启动的恢复器接管
+        if still_current and not (shutting_down and turn.cancelled):
+            self._finalize_worker(worker_id, status, result_text, error_text or "",
+                                  source="turn")
         with self._lock:
             if self._turns.get(worker_id) is turn:
                 self._turns.pop(worker_id, None)
@@ -1154,7 +1166,7 @@ class SuperagentService:
                 cwd=sup.get("cwd") or self.default_cwd,
                 acp_cli=sup.get("acp_cli") or self.cfg.acp_cli,
                 turn=turn,
-                timeout=self.cfg.turn_timeout_sec,
+                timeout=self._turn_timeout(),
             )
             if res.get("cancelled") or res.get("is_error"):
                 raise RuntimeError(str(res.get("error") or res.get("stop_reason") or "wake turn failed"))
@@ -1163,7 +1175,7 @@ class SuperagentService:
                 self._last_wake_error.pop(super_id, None)
             logger.info("woke superagent %s with %d event(s)", super_id, len(seqs))
         except Exception as e:
-            logger.debug("wake superagent %s failed: %s", super_id, e)
+            logger.warning("wake superagent %s failed: %s", super_id, e)
             with self._lock:
                 self._last_wake_error[super_id] = str(e)
             try:
