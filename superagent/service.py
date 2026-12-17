@@ -705,6 +705,10 @@ class SuperagentService:
             if stop_reason in _STOP_STOPPED_REASONS:
                 return "stopped", result_text, \
                     f"session {conv} stopped with reason {stop_reason}"
+        if stop_reason:
+            # 会话用 acp-terminal-state 标记回合结束：现有终态属于本轮之前，说明新回合仍在进行
+            # （即使工具/子任务调用很久未返回、transcript 暂时无写入，也不能当作完成）
+            return "running", "", ""
         if status in _SESSION_COMPLETED_STATUSES:
             if both_older:
                 return "running", "", ""

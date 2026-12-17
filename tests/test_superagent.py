@@ -1060,6 +1060,46 @@ def test_recovery_stale_session_status_midturn_tool_result_waits(tmp_path, monke
         svc.close()
 
 
+def test_recovery_old_terminal_with_long_pending_task_waits(tmp_path, monkeypatch):
+    home = tmp_path / "cb"
+    conv = "conv-rec-long-pending"
+    now_ms = int(time.time() * 1000)
+    turn_ms = now_ms - 600000
+    prev_ms = turn_ms - 3600000
+    path = _write_transcript(home, conv, [
+        {"type": "message", "role": "user", "timestamp": prev_ms - 1000,
+         "content": [{"type": "input_text", "text": "old"}]},
+        {"type": "message", "role": "assistant", "timestamp": prev_ms,
+         "content": [{"type": "output_text", "text": "old answer"}]},
+        {"type": "acp-terminal-state", "timestamp": prev_ms + 10, "stopReason": "end_turn"},
+        {"type": "message", "role": "assistant", "timestamp": turn_ms,
+         "content": [{"type": "output_text", "text": "progress before long task"}]},
+        {"type": "function_call", "timestamp": turn_ms + 1000, "name": "Agent",
+         "callId": "call-long-1", "arguments": "{}"},
+    ])
+    os.utime(path, ((turn_ms + 1000) / 1000, (turn_ms + 1000) / 1000))
+    _write_codebuddy_db(home, [{
+        "id": conv, "workspace": str(tmp_path),
+        "created_at": prev_ms - 1000, "last_message_at": turn_ms + 1000,
+        "status": "Completed",
+    }])
+    _seed_state(tmp_path, [{
+        "worker_id": "w-long-pending", "conversation_id": conv, "status": "running",
+        "turn_started_at": datetime.fromtimestamp(turn_ms / 1000).isoformat(),
+    }])
+    svc, _ = _make_service(tmp_path, monkeypatch, auto_wake=False,
+                           transcript_home=str(home), recovery_poll_interval_sec=0.05)
+    try:
+        time.sleep(0.3)
+        w = svc.get_worker("w-long-pending")
+        assert w["status"] == "running"
+        assert w["phase"] == "recovering"
+        assert not [e for e in svc.list_events("s-test-1")
+                    if e["type"] == "worker_completed" and e["worker_id"] == "w-long-pending"]
+    finally:
+        svc.close()
+
+
 def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
     from superagent import autostart
 
