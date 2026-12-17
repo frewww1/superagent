@@ -461,10 +461,70 @@ def session_detail(conversation_id: str, transcript_home: str = "",
     return item
 
 
+def _last_terminal_state(path: str, max_bytes: int = 16 * 1024 * 1024) -> tuple[str, int]:
+    """从文件尾部向前分块查找最近一条 acp-terminal-state（不受 tail 窗口大小限制）。"""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return "", 0
+    chunk_size = 256 * 1024
+    pos = size
+    read_total = 0
+    buf = b""
+
+    def parse_line(raw: bytes) -> Optional[dict]:
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text or "acp-terminal-state" not in text:
+            return None
+        try:
+            obj = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(obj, dict) or obj.get("type") != "acp-terminal-state":
+            return None
+        return obj
+
+    while pos > 0 and read_total < max_bytes:
+        start = max(0, pos - chunk_size)
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                data = f.read(pos - start)
+        except Exception:
+            return "", 0
+        buf = data + buf
+        read_total += len(data)
+        pos = start
+        lines = buf.split(b"\n")
+        partial = lines[0]
+        for raw_line in reversed(lines[1:]):
+            obj = parse_line(raw_line)
+            if obj:
+                reason = str(obj.get("stopReason") or obj.get("stop_reason") or "")
+                if reason:
+                    try:
+                        ts = int(str(obj.get("timestamp") or 0))
+                    except Exception:
+                        ts = 0
+                    return reason, ts
+        buf = partial
+    if buf:
+        obj = parse_line(buf)
+        if obj:
+            reason = str(obj.get("stopReason") or obj.get("stop_reason") or "")
+            if reason:
+                try:
+                    ts = int(str(obj.get("timestamp") or 0))
+                except Exception:
+                    ts = 0
+                return reason, ts
+    return "", 0
+
+
 def _pending_tool_call(path: str) -> str:
     """transcript 尾部是否还有未返回的 function_call（tool 执行中）→ 返回 tool 名，否则空串。"""
     pending: dict[str, str] = {}
-    for obj in _iter_json_objects(_tail_lines(path, 1024 * 1024)):
+    for obj in _iter_json_objects(_tail_lines(path, 4 * 1024 * 1024)):
         typ = obj.get("type")
         if typ not in ("function_call", "function_call_result"):
             continue
@@ -531,6 +591,13 @@ def session_recovery_info(conversation_id: str, transcript_home: str = "") -> di
         info["last_assistant_at_ms"] = int(activity.get("last_assistant_at_ms") or 0)
         info["terminal_stop_reason"] = activity.get("terminal_stop_reason", "")
         info["terminal_at_ms"] = int(activity.get("terminal_at_ms") or 0)
+        try:
+            term_reason, term_at_ms = _last_terminal_state(path)
+        except Exception:
+            term_reason, term_at_ms = "", 0
+        if term_reason:
+            info["terminal_stop_reason"] = term_reason
+            info["terminal_at_ms"] = term_at_ms
         info["pending_tool_call"] = _pending_tool_call(path)
         try:
             info["transcript_mtime_ms"] = int(os.path.getmtime(path) * 1000)
