@@ -1571,6 +1571,51 @@ def test_ticket_inputs_added_and_consumed_by_continue(tmp_path, monkeypatch):
         svc.close()
 
 
+def test_store_migrates_legacy_workers_and_tickets_schema(tmp_path):
+    db_path = tmp_path / "legacy" / "superagent.db"
+    os.makedirs(str(db_path.parent), exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    con.executescript("""
+        CREATE TABLE workers (
+            worker_id TEXT PRIMARY KEY, super_id TEXT NOT NULL, conversation_id TEXT,
+            title TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '',
+            backend TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued',
+            result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+            external INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, completed_at TEXT);
+        CREATE TABLE tickets (
+            ticket_id TEXT PRIMARY KEY, super_id TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'task',
+            status TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'superagent',
+            requester TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '',
+            external_refs TEXT NOT NULL DEFAULT '[]', deliverables TEXT NOT NULL DEFAULT '[]',
+            open_question TEXT NOT NULL DEFAULT '', waiting_on TEXT NOT NULL DEFAULT '',
+            active_worker_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, closed_at TEXT);
+    """)
+    con.commit()
+    con.close()
+
+    st = Store(str(db_path))
+    try:
+        worker_cols = {r[1] for r in st._conn.execute("PRAGMA table_info(workers)").fetchall()}
+        ticket_cols = {r[1] for r in st._conn.execute("PRAGMA table_info(tickets)").fetchall()}
+        assert "ticket_id" in worker_cols
+        assert "origin_thread_id" in ticket_cols
+        st.create_super(super_id="s-1", name="m", conversation_id="c-1",
+                        cwd=str(tmp_path), acp_cli="x")
+        t = st.create_ticket(ticket_id="t-1", super_id="s-1", title="T", kind="task",
+                             summary="", source="manual", requester="me", cwd=str(tmp_path))
+        assert t["origin_thread_id"] == ""
+        w = st.create_worker(worker_id="w-1", super_id="s-1", title="W", prompt="p",
+                             backend="x", cwd=str(tmp_path), ticket_id="t-1")
+        assert w["ticket_id"] == "t-1"
+    finally:
+        st.close()
+
+
 def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
     from superagent import autostart
 

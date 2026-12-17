@@ -1501,15 +1501,15 @@ class SuperagentService:
         }
         with self._lock:
             self._interactions[key] = waiter
-        self.store.update_worker(worker_id, status="needs_attention")
-        self._live.setdefault(worker_id, {})["phase"] = "needs_attention"
         worker = self.store.get_worker(worker_id) or {}
-        self._ticket_on_worker_attention(worker_id, title)
         self.store.add_event(
             worker.get("super_id", ""), worker_id, "interaction_request",
             f"worker {worker_id} ({worker.get('title', '')[:60]}) 等待审批: {title}",
             {"worker_id": worker_id, "request_id": request_id,
              "title": title, "options": options})
+        self.store.update_worker(worker_id, status="needs_attention")
+        self._live.setdefault(worker_id, {})["phase"] = "needs_attention"
+        self._ticket_on_worker_attention(worker_id, title)
         timeout = self.cfg.approval_timeout_sec
         answered = waiter["event"].wait(timeout=timeout if timeout > 0 else None)
         with self._lock:

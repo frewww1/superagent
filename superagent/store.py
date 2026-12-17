@@ -74,7 +74,6 @@ CREATE TABLE IF NOT EXISTS tickets (
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_super ON tickets(super_id, status);
 CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
-CREATE INDEX IF NOT EXISTS idx_workers_ticket ON workers(ticket_id);
 CREATE TABLE IF NOT EXISTS ticket_history (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_id TEXT NOT NULL,
@@ -167,6 +166,7 @@ class Store:
         if ticket_cols and "origin_thread_id" not in ticket_cols:
             self._conn.execute(
                 "ALTER TABLE tickets ADD COLUMN origin_thread_id TEXT NOT NULL DEFAULT ''")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_workers_ticket ON workers(ticket_id)")
         self._conn.commit()
 
     def close(self) -> None:
