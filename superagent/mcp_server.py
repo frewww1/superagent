@@ -129,16 +129,18 @@ def get_worker(worker_id: str) -> str:
 @mcp.tool()
 def spawn_worker(task: str, title: str = "", cwd: str = "", model: str = "",
                  super_id: str = "", ticket_id: str = "", kind: str = "task",
-                 summary: str = "", external_refs: list[dict] | None = None) -> str:
+                 summary: str = "", external_refs: list[dict] | None = None,
+                 thread_id: str = "") -> str:
     """派发一个新的后台 worker 会话执行任务。
 
     ticket_id 留空时会自动新建一张工单（kind 区分 requirement/bug/acceptance/research/ops/task 等），
     传入已有 ticket_id 则把本次执行挂到该工单下（同一件事的后续尝试/续跑）。
+    thread_id 可把外部话题（飞书等）关联到这工单。
     """
     payload = {"super_id": _sid(super_id) or None, "task": task,
                "title": title, "cwd": cwd, "model": model,
                "ticket_id": ticket_id or None, "kind": kind, "summary": summary,
-               "external_refs": external_refs}
+               "external_refs": external_refs, "thread_id": thread_id or None}
     return json.dumps(_request("POST", "/api/workers", payload, timeout=120), ensure_ascii=False)
 
 
@@ -146,12 +148,15 @@ def spawn_worker(task: str, title: str = "", cwd: str = "", model: str = "",
 def create_ticket(title: str, kind: str = "task", summary: str = "", priority: int = 0,
                   source: str = "superagent", requester: str = "", cwd: str = "",
                   external_refs: list[dict] | None = None,
-                  deliverables: list[dict] | None = None, super_id: str = "") -> str:
-    """新建一张工单（一件事的持久容器）。external_refs 可挂 0~N 个外部单据（Meego/飞书等）。"""
+                  deliverables: list[dict] | None = None, thread_id: str = "",
+                  super_id: str = "") -> str:
+    """新建一张工单（一件事的持久容器）。external_refs 可挂 0~N 个外部单据（Meego/飞书等）；
+    自发任务（无单据无话题）external_refs 留空即可；thread_id 可把外部话题作为来源关联。"""
     payload = {"super_id": _sid(super_id) or None, "title": title, "kind": kind,
                "summary": summary, "priority": int(priority), "source": source,
                "requester": requester, "cwd": cwd,
-               "external_refs": external_refs, "deliverables": deliverables}
+               "external_refs": external_refs, "deliverables": deliverables,
+               "thread_id": thread_id or None}
     return json.dumps(_request("POST", "/api/tickets", payload), ensure_ascii=False)
 
 
@@ -214,6 +219,73 @@ def close_ticket(ticket_id: str, status: str = "done", note: str = "") -> str:
     """关闭工单（status: done | cancelled），可附备注。"""
     return json.dumps(_request("POST", f"/api/tickets/{ticket_id}/close",
                                {"status": status, "note": note}), ensure_ascii=False)
+
+
+@mcp.tool()
+def find_tickets_by_external_ref(ref_type: str, ref_id: str,
+                                 include_closed: bool = False,
+                                 super_id: str = "") -> str:
+    """按外部单据（如 type=meegle_story, id=7212973023）查找已关联工单，避免同一单据建多张工单。"""
+    params = {"ref_type": ref_type, "ref_id": ref_id,
+              "include_closed": "1" if include_closed else "0"}
+    sid = _sid(super_id)
+    if sid:
+        params["super_id"] = sid
+    return json.dumps(_request("GET", "/api/tickets?" + urlencode(params)), ensure_ascii=False)
+
+
+@mcp.tool()
+def register_thread(source: str, external_id: str, title: str = "", summary: str = "",
+                    channel_ref: dict | None = None, super_id: str = "") -> str:
+    """登记外部话题（如飞书话题：source=feishu, external_id=chat_id:thread_root）。幂等。"""
+    payload = {"super_id": _sid(super_id) or None, "source": source,
+               "external_id": external_id, "title": title, "summary": summary,
+               "channel_ref": channel_ref}
+    return json.dumps(_request("POST", "/api/threads", payload), ensure_ascii=False)
+
+
+@mcp.tool()
+def list_threads(super_id: str = "") -> str:
+    """列出外部话题及其订阅的工单。"""
+    sid = _sid(super_id)
+    path = "/api/threads" + (f"?super_id={quote(sid, safe='')}" if sid else "")
+    return json.dumps(_request("GET", path), ensure_ascii=False)
+
+
+@mcp.tool()
+def get_thread(thread_id: str) -> str:
+    """查看单个外部话题（订阅工单、最近消息）。"""
+    return json.dumps(_request("GET", f"/api/threads/{thread_id}"), ensure_ascii=False)
+
+
+@mcp.tool()
+def subscribe_thread(thread_id: str, ticket_id: str, mode: str = "active") -> str:
+    """把话题订阅到工单（mode=active 后续消息驱动工单 / context 仅作上下文）。一工单可关联 N 个话题。"""
+    return json.dumps(_request("POST", f"/api/threads/{thread_id}/subscribe",
+                               {"ticket_id": ticket_id, "mode": mode}), ensure_ascii=False)
+
+
+@mcp.tool()
+def ingest_thread_message(text: str, source: str = "", external_id: str = "",
+                          thread_id: str = "", sender: str = "", ticket_id: str = "",
+                          external_msg_id: str = "", title: str = "",
+                          channel_ref: dict | None = None, super_id: str = "") -> str:
+    """接收一条外部话题消息：幂等记录后按“明确指向/单工单直投/needs_routing”路由。"""
+    payload = {"super_id": _sid(super_id) or None, "source": source,
+               "external_id": external_id, "thread_id": thread_id, "text": text,
+               "sender": sender, "external_msg_id": external_msg_id,
+               "ticket_id": ticket_id, "title": title, "channel_ref": channel_ref}
+    return json.dumps(_request("POST", "/api/threads/messages", payload), ensure_ascii=False)
+
+
+@mcp.tool()
+def route_thread_message(thread_id: str, external_msg_id: str, ticket_id: str = "",
+                         new_ticket: dict | None = None) -> str:
+    """研判后把一条话题消息路由到已有工单（ticket_id）或新建工单并订阅当前话题（new_ticket）。"""
+    payload = {"thread_id": thread_id, "external_msg_id": external_msg_id,
+               "ticket_id": ticket_id, "new_ticket": new_ticket}
+    return json.dumps(_request("POST", "/api/threads/messages/route", payload),
+                      ensure_ascii=False)
 
 
 @mcp.tool()

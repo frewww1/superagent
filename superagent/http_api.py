@@ -126,8 +126,62 @@ class SuperagentHandler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[3] == "unbind" and method == "POST":
                 return 200, svc.unbind_superagent(parts[2])
 
+        if len(parts) >= 2 and parts[:2] == ["api", "threads"]:
+            if method == "GET" and len(parts) == 2:
+                return 200, {"ok": True, "threads": svc.list_threads(
+                    super_id=query.get("super_id") or None)}
+            if method == "POST" and len(parts) == 2:
+                thread = svc.register_thread(
+                    super_id=body.get("super_id"),
+                    source=str(body.get("source") or ""),
+                    external_id=str(body.get("external_id") or ""),
+                    title=str(body.get("title") or ""),
+                    summary=str(body.get("summary") or ""),
+                    channel_ref=body.get("channel_ref"))
+                return 200, {"ok": True, "thread": thread}
+            if method == "POST" and parts == ["api", "threads", "messages"]:
+                result = svc.ingest_thread_message(
+                    super_id=body.get("super_id"),
+                    source=str(body.get("source") or ""),
+                    external_id=str(body.get("external_id") or ""),
+                    thread_id=str(body.get("thread_id") or ""),
+                    text=str(body.get("text") or ""),
+                    sender=str(body.get("sender") or ""),
+                    external_msg_id=str(body.get("external_msg_id") or ""),
+                    channel_ref=body.get("channel_ref"),
+                    ticket_id=str(body.get("ticket_id") or ""),
+                    title=str(body.get("title") or ""))
+                return 200, result
+            if method == "POST" and parts == ["api", "threads", "messages", "route"]:
+                result = svc.route_thread_message(
+                    thread_id=str(body.get("thread_id") or ""),
+                    external_msg_id=str(body.get("external_msg_id") or ""),
+                    ticket_id=str(body.get("ticket_id") or ""),
+                    new_ticket=body.get("new_ticket"))
+                return 200, result
+            if method == "GET" and len(parts) == 3:
+                return 200, {"ok": True, "thread": svc.get_thread(parts[2])}
+            if method == "POST" and len(parts) == 4 and parts[3] == "subscribe":
+                thread = svc.subscribe_thread(
+                    thread_id=parts[2], ticket_id=str(body.get("ticket_id") or ""),
+                    mode=str(body.get("mode") or "active"))
+                return 200, {"ok": True, "thread": thread}
+            if method == "POST" and len(parts) == 4 and parts[3] == "unsubscribe":
+                thread = svc.unsubscribe_thread(
+                    thread_id=parts[2], ticket_id=str(body.get("ticket_id") or ""))
+                return 200, {"ok": True, "thread": thread}
+
         if len(parts) >= 2 and parts[:2] == ["api", "tickets"]:
             if method == "GET" and len(parts) == 2:
+                ref_type = query.get("ref_type") or ""
+                ref_id = query.get("ref_id") or ""
+                if ref_type and ref_id:
+                    include_closed = str(query.get("include_closed", "0")).lower() not in ("0", "false", "no")
+                    tickets = svc.find_tickets_by_external_ref(
+                        ref_type=ref_type, ref_id=ref_id,
+                        super_id=query.get("super_id") or None,
+                        include_closed=include_closed)
+                    return 200, {"ok": True, "tickets": tickets}
                 try:
                     limit = int(query.get("limit", "100") or 100)
                 except ValueError:
@@ -149,7 +203,8 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     requester=str(body.get("requester") or ""),
                     cwd=body.get("cwd"),
                     external_refs=body.get("external_refs"),
-                    deliverables=body.get("deliverables"))
+                    deliverables=body.get("deliverables"),
+                    thread_id=str(body.get("thread_id") or ""))
                 return 200, {"ok": True, "ticket": ticket}
             if method == "GET" and len(parts) == 3:
                 return 200, {"ok": True, "ticket": svc.get_ticket(parts[2])}
@@ -190,6 +245,7 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     external_refs=body.get("external_refs"),
                     deliverables=body.get("deliverables"),
                     source=str(body.get("source") or "superagent"),
+                    thread_id=str(body.get("thread_id") or ""),
                 )
                 return 200, {"ok": True, "worker": worker}
             if len(parts) == 3 and method == "GET":

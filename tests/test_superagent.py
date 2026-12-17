@@ -1371,6 +1371,136 @@ def test_ticket_http_api_and_spawn_with_ticket(tmp_path, monkeypatch):
         svc.close()
 
 
+def test_threads_multi_thread_ticket_and_message_routing(tmp_path, monkeypatch):
+    svc, _, sup = _create(tmp_path, monkeypatch)
+    try:
+        th1 = svc.register_thread(
+            sup["super_id"], "feishu", "chat1:topic1", title="活动讨论",
+            channel_ref={"chat_id": "chat1", "thread_root": "topic1"})
+        th1_again = svc.register_thread(sup["super_id"], "feishu", "chat1:topic1")
+        assert th1_again["thread_id"] == th1["thread_id"]
+        assert th1["channel_ref"]["chat_id"] == "chat1"
+
+        # 一张工单挂一个外部单据，但可以关联 N 个话题
+        ref = {"type": "meegle_story", "id": "7212973023", "relation": "source"}
+        ticket = svc.create_ticket(
+            sup["super_id"], title="实现 7212973023", kind="requirement",
+            source="feishu", requester="alice", external_refs=[ref],
+            thread_id=th1["thread_id"])
+        tid = ticket["ticket_id"]
+        assert ticket["origin_thread_id"] == th1["thread_id"]
+        assert [t["thread_id"] for t in ticket["threads"]] == [th1["thread_id"]]
+        th2 = svc.register_thread(sup["super_id"], "feishu", "chat2:topic2")
+        svc.subscribe_thread(th2["thread_id"], tid, mode="active")
+        t = svc.get_ticket(tid)
+        assert {x["thread_id"] for x in t["threads"]} == {th1["thread_id"], th2["thread_id"]}
+
+        found = svc.find_tickets_by_external_ref(
+            "meegle_story", "7212973023", sup["super_id"])
+        assert [x["ticket_id"] for x in found] == [tid]
+
+        # 单工单话题：消息直接路由到该工单并追加 input
+        r1 = svc.ingest_thread_message(
+            sup["super_id"], thread_id=th1["thread_id"], text="参数改成 30",
+            sender="alice", external_msg_id="om_1")
+        assert r1["disposition"] == "routed" and r1["target_ticket_id"] == tid
+        assert len(svc.get_ticket(tid)["inputs"]) == 1
+        # 幂等：同一消息重复投递不重复追加
+        dup = svc.ingest_thread_message(
+            sup["super_id"], thread_id=th1["thread_id"], text="参数改成 30",
+            sender="alice", external_msg_id="om_1")
+        assert dup["duplicate"] is True and len(svc.get_ticket(tid)["inputs"]) == 1
+        # 第二个话题同样路由到同一工单
+        r2 = svc.ingest_thread_message(
+            sup["super_id"], thread_id=th2["thread_id"], text="另一个群补充说明",
+            sender="bob", external_msg_id="om_2")
+        assert r2["disposition"] == "routed" and r2["target_ticket_id"] == tid
+        assert len(svc.get_ticket(tid)["inputs"]) == 2
+
+        # 消息中明确带工单号：新话题自动订阅
+        r3 = svc.ingest_thread_message(
+            sup["super_id"], source="feishu", external_id="chat3:topic3",
+            text=f"看下 {tid} 的进度", sender="carol", external_msg_id="om_3")
+        assert r3["disposition"] == "routed" and r3["target_ticket_id"] == tid
+        th3 = svc.get_thread(r3["thread_id"])
+        assert any(x["ticket_id"] == tid for x in th3["tickets"])
+
+        # 已关闭工单被话题消息重新打开；waiting_human 被回答后恢复
+        svc.close_ticket(tid, status="done", note="关闭")
+        reopened = svc.ingest_thread_message(
+            sup["super_id"], thread_id=th1["thread_id"], text="还有个问题",
+            sender="alice", external_msg_id="om_4")
+        assert reopened["disposition"] == "routed" and reopened["reopened"] is True
+        assert svc.get_ticket(tid)["status"] == "open"
+        svc.update_ticket(tid, status="waiting_human", open_question="确认口径？")
+        resumed = svc.ingest_thread_message(
+            sup["super_id"], thread_id=th1["thread_id"], text="口径选 A",
+            sender="alice", external_msg_id="om_5")
+        assert resumed["resumed"] is True
+        t = svc.get_ticket(tid)
+        assert t["status"] == "open" and t["open_question"] == ""
+
+        # 同一话题多张活跃工单：返回 needs_routing，等研判后再路由/新建
+        other = svc.create_ticket(
+            sup["super_id"], title="修登录 bug", kind="bug", source="feishu",
+            thread_id=th1["thread_id"])
+        oid = other["ticket_id"]
+        amb = svc.ingest_thread_message(
+            sup["super_id"], thread_id=th1["thread_id"], text="这个怎么样了",
+            sender="alice", external_msg_id="om_6")
+        assert amb["disposition"] == "needs_routing"
+        assert {c["ticket_id"] for c in amb["candidates"]} >= {tid, oid}
+        routed = svc.route_thread_message(
+            th1["thread_id"], "om_6", ticket_id=tid)
+        assert routed["disposition"] == "routed" and routed["target_ticket_id"] == tid
+        assert routed["message"]["disposition"] == "routed"
+
+        # 研判后新建工单并订阅当前话题
+        amb2 = svc.ingest_thread_message(
+            sup["super_id"], thread_id=th1["thread_id"], text="顺便加个日志",
+            sender="alice", external_msg_id="om_7")
+        assert amb2["disposition"] == "needs_routing"
+        created_route = svc.route_thread_message(
+            th1["thread_id"], "om_7",
+            new_ticket={"title": "补充日志埋点", "kind": "task", "source": "feishu"})
+        assert created_route["disposition"] == "routed"
+        new_tid = created_route["target_ticket_id"]
+        new_ticket = svc.get_ticket(new_tid)
+        assert new_ticket["origin_thread_id"] == th1["thread_id"]
+        assert any(x["thread_id"] == th1["thread_id"] for x in new_ticket["threads"])
+        assert new_ticket["inputs"][-1]["text"] == "顺便加个日志"
+
+        # context 订阅不自动驱动工单
+        th_ctx = svc.register_thread(sup["super_id"], "feishu", "chat9:topic9")
+        svc.subscribe_thread(th_ctx["thread_id"], tid, mode="context")
+        ctx_msg = svc.ingest_thread_message(
+            sup["super_id"], thread_id=th_ctx["thread_id"], text="旁观一句",
+            sender="dave", external_msg_id="om_8")
+        assert ctx_msg["disposition"] == "needs_routing"
+
+        # 我自发的任务：无外部单据、无外部话题也能建单并派 worker
+        manual = svc.create_ticket(
+            sup["super_id"], title="我自己想做的事", kind="research",
+            source="manual", requester="me", summary="无单据无话题")
+        assert manual["external_refs"] == []
+        assert manual["origin_thread_id"] == "" and manual["threads"] == []
+        proactive = svc.create_ticket(
+            sup["super_id"], title="每日巡检", kind="ops",
+            source="proactive", requester="rule:daily-check")
+        assert proactive["external_refs"] == []
+        w = svc.spawn_worker(sup["super_id"], "simple task", title="聊天里派的事",
+                             kind="task", source="manual", thread_id=th1["thread_id"])
+        assert w["ticket_id"]
+        wt = svc.get_ticket(w["ticket_id"])
+        assert wt["origin_thread_id"] == th1["thread_id"]
+        assert wt["source"] == "manual"
+
+        threads = svc.list_threads(sup["super_id"])
+        assert {x["thread_id"] for x in threads} >= {th1["thread_id"], th2["thread_id"]}
+    finally:
+        svc.close()
+
+
 def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
     from superagent import autostart
 

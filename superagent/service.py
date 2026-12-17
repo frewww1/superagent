@@ -1,6 +1,7 @@
 """Superagent 协调服务：会话注册、worker 生命周期、事件收件箱、合并唤醒与审批挂起。"""
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -310,7 +311,8 @@ class SuperagentService:
     def create_ticket(self, super_id: str | None, title: str, kind: str = "task",
                       summary: str = "", priority: int = 0, source: str = "superagent",
                       requester: str = "", cwd: str | None = None,
-                      external_refs=None, deliverables=None) -> dict:
+                      external_refs=None, deliverables=None,
+                      thread_id: str = "") -> dict:
         sup = self._require_super(super_id)
         title = str(title or "").strip()
         if not title:
@@ -318,14 +320,29 @@ class SuperagentService:
         work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
         refs = self._normalize_external_refs(external_refs)
         dels = self._normalize_deliverables(deliverables)
+        origin_thread_id = str(thread_id or "").strip()
+        if origin_thread_id:
+            thread = self.store.get_thread(origin_thread_id)
+            if not thread:
+                raise NotFound(f"thread not found: {origin_thread_id}")
+            if thread.get("super_id") != sup["super_id"]:
+                raise ServiceError("thread belongs to another superagent")
         ticket_id = "t-" + uuid.uuid4().hex[:9]
         self.store.create_ticket(
             ticket_id=ticket_id, super_id=sup["super_id"], title=title,
             kind=str(kind or "task").strip() or "task", summary=str(summary or ""),
             source=str(source or "superagent"), requester=str(requester or ""),
-            cwd=work_cwd, priority=int(priority or 0), external_refs=refs, deliverables=dels)
-        self.store.add_ticket_history(ticket_id, "created",
-                                      f"created kind={kind or 'task'} source={source or 'superagent'}")
+            cwd=work_cwd, priority=int(priority or 0), external_refs=refs, deliverables=dels,
+            origin_thread_id=origin_thread_id)
+        self.store.add_ticket_history(
+            ticket_id, "created",
+            f"created kind={kind or 'task'} source={source or 'superagent'}"
+            + (f" thread={origin_thread_id}" if origin_thread_id else ""))
+        if origin_thread_id:
+            self.store.subscribe_thread(origin_thread_id, ticket_id, mode="active")
+            self.store.add_ticket_history(
+                ticket_id, "thread_subscribed",
+                f"thread {origin_thread_id} subscribed mode=active (origin)")
         return self.get_ticket(ticket_id)
 
     def _ticket_view(self, ticket: dict, include_workers: bool = True,
@@ -349,6 +366,8 @@ class SuperagentService:
                 })
             out["workers"] = workers
             out["history"] = self.store.list_ticket_history(out["ticket_id"], limit=history_limit)
+            out["threads"] = self.store.list_ticket_threads(out["ticket_id"])
+            out["inputs"] = self.store.list_ticket_inputs(out["ticket_id"], limit=50)
         return out
 
     def get_ticket(self, ticket_id: str) -> dict:
@@ -502,13 +521,306 @@ class SuperagentService:
             tid, "worker_attention", f"worker {worker_id} needs attention: {str(message or '')[:300]}")
 
     # ------------------------------------------------------------------
+    # 外部话题（Thread）、话题↔工单订阅与消息路由
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _ticket_brief(ticket: dict) -> dict:
+        return {
+            "ticket_id": ticket.get("ticket_id") or "",
+            "title": ticket.get("title") or "",
+            "kind": ticket.get("kind") or "",
+            "status": ticket.get("status") or "",
+            "summary": ticket.get("summary") or "",
+            "origin_thread_id": ticket.get("origin_thread_id") or "",
+        }
+
+    def register_thread(self, super_id: str | None, source: str, external_id: str,
+                        title: str = "", summary: str = "",
+                        channel_ref: dict | None = None) -> dict:
+        sup = self._require_super(super_id)
+        source = str(source or "").strip()
+        external_id = str(external_id or "").strip()
+        if not source:
+            raise ServiceError("source is required")
+        if not external_id:
+            raise ServiceError("external_id is required")
+        if channel_ref is not None and not isinstance(channel_ref, dict):
+            raise ServiceError("channel_ref must be an object")
+        existing = self.store.find_thread_by_external(sup["super_id"], source, external_id)
+        if existing:
+            update = {}
+            if title:
+                update["title"] = str(title)
+            if summary:
+                update["summary"] = str(summary)
+            if channel_ref is not None:
+                update["channel_ref"] = channel_ref
+            if update:
+                self.store.update_thread(existing["thread_id"], **update)
+            return self.get_thread(existing["thread_id"])
+        thread_id = "th-" + uuid.uuid4().hex[:9]
+        self.store.create_thread(
+            thread_id=thread_id, super_id=sup["super_id"], source=source,
+            external_id=external_id, channel_ref=channel_ref or {},
+            title=str(title or ""), summary=str(summary or ""))
+        return self.get_thread(thread_id)
+
+    def _thread_view(self, thread: dict, include_messages: bool = True,
+                     message_limit: int = 50) -> dict:
+        out = dict(thread)
+        out["channel_ref"] = dict(out.get("channel_ref") or {})
+        tickets = []
+        for sub in self.store.list_thread_subscriptions(out["thread_id"]):
+            ticket = self.store.get_ticket(sub["ticket_id"])
+            if not ticket:
+                continue
+            brief = self._ticket_brief(ticket)
+            brief["mode"] = sub.get("mode") or "active"
+            brief["active"] = bool(sub.get("active"))
+            brief["subscribed_at"] = sub.get("created_at")
+            tickets.append(brief)
+        out["tickets"] = tickets
+        if include_messages:
+            out["messages"] = self.store.list_thread_messages(
+                out["thread_id"], limit=message_limit)
+        return out
+
+    def get_thread(self, thread_id: str) -> dict:
+        thread = self.store.get_thread(str(thread_id or "").strip())
+        if not thread:
+            raise NotFound(f"thread not found: {thread_id}")
+        return self._thread_view(thread, include_messages=True)
+
+    def list_threads(self, super_id: str | None = None) -> list[dict]:
+        if super_id:
+            self._require_super(super_id)
+        rows = self.store.list_threads(super_id=super_id or None)
+        return [self._thread_view(t, include_messages=False) for t in rows]
+
+    def subscribe_thread(self, thread_id: str, ticket_id: str, mode: str = "active") -> dict:
+        mode = str(mode or "active").strip() or "active"
+        if mode not in ("active", "context"):
+            raise ServiceError("subscription mode must be active or context")
+        thread = self.store.get_thread(str(thread_id or "").strip())
+        if not thread:
+            raise NotFound(f"thread not found: {thread_id}")
+        ticket = self.store.get_ticket(str(ticket_id or "").strip())
+        if not ticket:
+            raise NotFound(f"ticket not found: {ticket_id}")
+        if ticket.get("super_id") != thread.get("super_id"):
+            raise ServiceError("thread and ticket belong to different superagents")
+        self.store.subscribe_thread(thread["thread_id"], ticket["ticket_id"], mode=mode)
+        update = {}
+        if not (ticket.get("origin_thread_id") or ""):
+            update["origin_thread_id"] = thread["thread_id"]
+        if update:
+            self.store.update_ticket(ticket["ticket_id"], **update)
+        self.store.add_ticket_history(
+            ticket["ticket_id"], "thread_subscribed",
+            f"thread {thread['thread_id']} subscribed mode={mode}")
+        return self.get_thread(thread["thread_id"])
+
+    def unsubscribe_thread(self, thread_id: str, ticket_id: str) -> dict:
+        thread = self.store.get_thread(str(thread_id or "").strip())
+        if not thread:
+            raise NotFound(f"thread not found: {thread_id}")
+        ticket = self.store.get_ticket(str(ticket_id or "").strip())
+        self.store.unsubscribe_thread(thread["thread_id"], str(ticket_id or "").strip())
+        if ticket:
+            self.store.add_ticket_history(
+                ticket["ticket_id"], "thread_unsubscribed",
+                f"thread {thread['thread_id']} unsubscribed")
+        return self.get_thread(thread["thread_id"])
+
+    def find_tickets_by_external_ref(self, ref_type: str, ref_id: str,
+                                     super_id: str | None = None,
+                                     include_closed: bool = False) -> list[dict]:
+        ref_type = str(ref_type or "").strip()
+        ref_id = str(ref_id or "").strip()
+        if not ref_type or not ref_id:
+            raise ServiceError("ref_type and ref_id are required")
+        if super_id:
+            self._require_super(super_id)
+        rows = self.store.list_tickets(super_id=super_id or None, include_closed=include_closed,
+                                       limit=500)
+        out = []
+        for ticket in rows:
+            for ref in ticket.get("external_refs") or []:
+                if not isinstance(ref, dict):
+                    continue
+                if (str(ref.get("type") or "") == ref_type
+                        and str(ref.get("id") or "") == ref_id):
+                    out.append(self._ticket_view(ticket, include_workers=False))
+                    break
+        return out
+
+    def _apply_thread_input(self, ticket: dict, thread_id: str, external_msg_id: str,
+                            sender: str, text: str) -> tuple[dict, bool, bool]:
+        tid = ticket["ticket_id"]
+        ticket_input = self.store.add_ticket_input(
+            tid, thread_id, external_msg_id, sender, text, status="pending")
+        self.store.update_thread(thread_id, last_active_at=_now())
+        self.store.add_ticket_history(
+            tid, "thread_input",
+            f"from {thread_id} {sender or '-'}: {str(text or '')[:300]}")
+        old_status = ticket.get("status") or ""
+        reopened = False
+        resumed = False
+        if old_status in _TICKET_CLOSED_STATUSES:
+            self.store.update_ticket(tid, status="open", closed_at=None,
+                                     waiting_on="", open_question="")
+            self.store.add_ticket_history(tid, "status", f"{old_status} -> open (reopened by thread message)")
+            reopened = True
+        elif old_status == "waiting_human":
+            self.store.update_ticket(tid, status="open", waiting_on="", open_question="")
+            self.store.add_ticket_history(tid, "status", f"{old_status} -> open (resumed by thread message)")
+            resumed = True
+        return ticket_input, reopened, resumed
+
+    def ingest_thread_message(self, super_id: str | None = None, source: str = "",
+                              external_id: str = "", thread_id: str = "",
+                              text: str = "", sender: str = "",
+                              external_msg_id: str = "", channel_ref: dict | None = None,
+                              ticket_id: str = "", title: str = "") -> dict:
+        """话题消息入口：幂等记录 -> 明确指向/单工单直投 -> 否则返回 needs_routing 待研判。"""
+        sup = self._require_super(super_id)
+        if thread_id:
+            thread = self.store.get_thread(str(thread_id).strip())
+            if not thread:
+                raise NotFound(f"thread not found: {thread_id}")
+            if thread.get("super_id") != sup["super_id"]:
+                raise ServiceError("thread belongs to another superagent")
+        else:
+            thread = self.register_thread(
+                sup["super_id"], source=source, external_id=external_id,
+                title=title, channel_ref=channel_ref)
+        tid = thread["thread_id"]
+        msg_id = str(external_msg_id or "").strip() or ("local-" + uuid.uuid4().hex)
+        existing_msg = self.store.find_thread_message(tid, msg_id)
+        if existing_msg:
+            routed = str(existing_msg.get("routed_ticket_id") or "")
+            return {
+                "ok": True, "duplicate": True, "disposition": existing_msg.get("disposition") or "",
+                "thread_id": tid, "message": existing_msg,
+                "message_seq": existing_msg.get("seq"),
+                "target_ticket_id": routed,
+            }
+
+        target = None
+        explicit_tid = str(ticket_id or "").strip()
+        if not explicit_tid:
+            m = re.search(r"\b(t-[0-9a-f]{9})\b", str(text or ""))
+            if m:
+                explicit_tid = m.group(1)
+        if explicit_tid:
+            target = self.store.get_ticket(explicit_tid)
+            if not target:
+                raise NotFound(f"ticket not found: {explicit_tid}")
+            if target.get("super_id") != sup["super_id"]:
+                raise ServiceError("ticket belongs to another superagent")
+            sub = self.store.get_subscription(tid, explicit_tid)
+            if not sub or not sub.get("active"):
+                self.subscribe_thread(tid, explicit_tid, mode="active")
+        else:
+            active_tickets = []
+            for sub in self.store.list_thread_subscriptions(tid):
+                if not sub.get("active"):
+                    continue
+                if (sub.get("mode") or "active") != "active":
+                    continue
+                ticket = self.store.get_ticket(sub["ticket_id"])
+                if ticket:
+                    active_tickets.append(ticket)
+            if len(active_tickets) == 1:
+                target = active_tickets[0]
+            else:
+                message = self.store.add_thread_message(
+                    tid, msg_id, sender, text, "needs_routing", "")
+                self.store.update_thread(tid, last_active_at=_now())
+                return {
+                    "ok": True, "duplicate": False, "disposition": "needs_routing",
+                    "thread_id": tid, "message": message, "message_seq": message.get("seq"),
+                    "target_ticket_id": "",
+                    "candidates": [self._ticket_brief(t) for t in active_tickets],
+                }
+
+        ticket_input, reopened, resumed = self._apply_thread_input(
+            target, tid, msg_id, sender, text)
+        message = self.store.add_thread_message(
+            tid, msg_id, sender, text, "routed", target["ticket_id"])
+        return {
+            "ok": True, "duplicate": False, "disposition": "routed",
+            "thread_id": tid, "message": message, "message_seq": message.get("seq"),
+            "target_ticket_id": target["ticket_id"],
+            "ticket": self.get_ticket(target["ticket_id"]),
+            "input": ticket_input, "reopened": reopened, "resumed": resumed,
+        }
+
+    def route_thread_message(self, thread_id: str, external_msg_id: str,
+                             ticket_id: str = "", new_ticket: dict | None = None) -> dict:
+        thread = self.store.get_thread(str(thread_id or "").strip())
+        if not thread:
+            raise NotFound(f"thread not found: {thread_id}")
+        tid = thread["thread_id"]
+        msg = self.store.find_thread_message(tid, str(external_msg_id or "").strip())
+        if not msg:
+            raise NotFound(f"thread message not found: {external_msg_id}")
+        if msg.get("disposition") == "routed" and msg.get("routed_ticket_id"):
+            return {
+                "ok": True, "duplicate": True, "disposition": "routed",
+                "thread_id": tid, "message": msg, "message_seq": msg.get("seq"),
+                "target_ticket_id": msg.get("routed_ticket_id"),
+            }
+        target = None
+        if isinstance(new_ticket, dict) and new_ticket:
+            title = str(new_ticket.get("title") or "").strip()
+            if not title:
+                raise ServiceError("new_ticket.title is required")
+            target = self.create_ticket(
+                super_id=thread["super_id"], title=title,
+                kind=str(new_ticket.get("kind") or "task"),
+                summary=str(new_ticket.get("summary") or ""),
+                priority=int(new_ticket.get("priority") or 0),
+                source=str(new_ticket.get("source") or thread.get("source") or "superagent"),
+                requester=str(new_ticket.get("requester") or ""),
+                cwd=new_ticket.get("cwd"),
+                external_refs=new_ticket.get("external_refs"),
+                deliverables=new_ticket.get("deliverables"),
+                thread_id=tid)
+        elif ticket_id:
+            target = self.store.get_ticket(str(ticket_id).strip())
+            if not target:
+                raise NotFound(f"ticket not found: {ticket_id}")
+            if target.get("super_id") != thread.get("super_id"):
+                raise ServiceError("ticket belongs to another superagent")
+            sub = self.store.get_subscription(tid, target["ticket_id"])
+            if not sub or not sub.get("active"):
+                self.subscribe_thread(tid, target["ticket_id"], mode="active")
+        else:
+            raise ServiceError("ticket_id or new_ticket is required")
+        ticket_input, reopened, resumed = self._apply_thread_input(
+            target, tid, msg.get("external_msg_id") or "", msg.get("sender") or "",
+            msg.get("text") or "")
+        self.store.update_thread_message(
+            msg["seq"], disposition="routed", routed_ticket_id=target["ticket_id"])
+        updated_msg = self.store.get_thread_message(msg["seq"]) or msg
+        return {
+            "ok": True, "duplicate": False, "disposition": "routed",
+            "thread_id": tid, "message": updated_msg, "message_seq": updated_msg.get("seq"),
+            "target_ticket_id": target["ticket_id"],
+            "ticket": self.get_ticket(target["ticket_id"]),
+            "input": ticket_input, "reopened": reopened, "resumed": resumed,
+        }
+
+    # ------------------------------------------------------------------
     # worker 生命周期
     # ------------------------------------------------------------------
     def spawn_worker(self, super_id: str | None, task: str, title: str = "",
                      cwd: str | None = None, model: str = "",
                      acp_cli: str | None = None, ticket_id: str | None = None,
                      kind: str = "task", summary: str = "", external_refs=None,
-                     deliverables=None, source: str = "superagent") -> dict:
+                     deliverables=None, source: str = "superagent",
+                     thread_id: str = "") -> dict:
         if not task or not task.strip():
             raise ServiceError("task is required")
         sup = self._require_super(super_id)
@@ -524,11 +836,14 @@ class SuperagentService:
                 raise NotFound(f"ticket not found: {ticket_id}")
             if ticket.get("super_id") != sup["super_id"]:
                 raise ServiceError("ticket belongs to another superagent")
+            if thread_id:
+                self.subscribe_thread(thread_id, ticket["ticket_id"], mode="active")
         else:
             ticket = self.create_ticket(
                 super_id=sup["super_id"], title=worker_title, kind=kind or "task",
                 summary=summary or task_text[:500], source=source or "superagent",
-                cwd=work_cwd, external_refs=external_refs, deliverables=deliverables)
+                cwd=work_cwd, external_refs=external_refs, deliverables=deliverables,
+                thread_id=thread_id)
         self.store.create_worker(
             worker_id=worker_id, super_id=sup["super_id"], title=worker_title,
             prompt=task_text, backend=backend, cwd=work_cwd, model=model or "",
