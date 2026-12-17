@@ -215,6 +215,23 @@ def update_ticket(ticket_id: str, status: str = "", summary: str = "",
 
 
 @mcp.tool()
+def add_ticket_input(ticket_id: str, text: str, sender: str = "",
+                     source: str = "manual", thread_id: str = "") -> str:
+    """建单后给工单追加补充信息（进入 inputs 队列，下次 continue 自动投递给 worker）。"""
+    payload = {"text": text, "sender": sender, "source": source, "thread_id": thread_id}
+    return json.dumps(_request("POST", f"/api/tickets/{ticket_id}/inputs", payload),
+                      ensure_ascii=False)
+
+
+@mcp.tool()
+def continue_ticket(ticket_id: str, prompt: str = "", worker_id: str = "") -> str:
+    """继续工单的已有 worker；prompt 留空时自动消费工单 pending inputs。"""
+    payload = {"prompt": prompt, "worker_id": worker_id}
+    return json.dumps(_request("POST", f"/api/tickets/{ticket_id}/continue", payload),
+                      ensure_ascii=False)
+
+
+@mcp.tool()
 def close_ticket(ticket_id: str, status: str = "done", note: str = "") -> str:
     """关闭工单（status: done | cancelled），可附备注。"""
     return json.dumps(_request("POST", f"/api/tickets/{ticket_id}/close",
@@ -289,8 +306,8 @@ def route_thread_message(thread_id: str, external_msg_id: str, ticket_id: str = 
 
 
 @mcp.tool()
-def continue_worker(worker_id: str, prompt: str) -> str:
-    """让已有 worker 会话继续一轮（追问/补充要求）。"""
+def continue_worker(worker_id: str, prompt: str = "") -> str:
+    """让已有 worker 会话继续一轮（追问/补充要求）。prompt 留空时自动投递工单 pending inputs。"""
     return json.dumps(_request("POST", f"/api/workers/{worker_id}/continue",
                                {"prompt": prompt}, timeout=120), ensure_ascii=False)
 

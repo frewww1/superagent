@@ -226,6 +226,19 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     parts[2], status=str(body.get("status") or "done"),
                     note=str(body.get("note") or ""))
                 return 200, {"ok": True, "ticket": ticket}
+            if method == "POST" and len(parts) == 4 and parts[3] == "inputs":
+                result = svc.add_ticket_input(
+                    ticket_id=parts[2], text=str(body.get("text") or ""),
+                    sender=str(body.get("sender") or ""),
+                    source=str(body.get("source") or "manual"),
+                    external_msg_id=str(body.get("external_msg_id") or ""),
+                    thread_id=str(body.get("thread_id") or ""))
+                return 200, result
+            if method == "POST" and len(parts) == 4 and parts[3] == "continue":
+                ticket = svc.continue_ticket(
+                    ticket_id=parts[2], prompt=str(body.get("prompt") or ""),
+                    worker_id=str(body.get("worker_id") or ""))
+                return 200, {"ok": True, "ticket": ticket}
 
         if len(parts) >= 2 and parts[:2] == ["api", "workers"]:
             if method == "GET" and len(parts) == 2:

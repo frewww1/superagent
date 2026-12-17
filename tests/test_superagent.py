@@ -1501,6 +1501,76 @@ def test_threads_multi_thread_ticket_and_message_routing(tmp_path, monkeypatch):
         svc.close()
 
 
+def test_ticket_inputs_added_and_consumed_by_continue(tmp_path, monkeypatch):
+    svc, log_path, sup = _create(tmp_path, monkeypatch)
+    try:
+        ticket = svc.create_ticket(
+            sup["super_id"], title="通用自发任务", kind="task",
+            source="manual", requester="me")
+        tid = ticket["ticket_id"]
+        w = svc.spawn_worker(sup["super_id"], "simple task", ticket_id=tid)
+        wid = w["worker_id"]
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="initial ticket worker complete")
+
+        # 建单后随时追加信息（不依赖外部单据/话题）
+        added = svc.add_ticket_input(tid, "补充：注意边界条件", sender="me")
+        assert added["ok"] and added["input"]["status"] == "pending"
+        assert any(h["kind"] == "input_added" for h in svc.get_ticket(tid)["history"])
+
+        # prompt 留空，仅消费 pending inputs 继续同一 worker
+        svc.continue_worker(wid, "")
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "补充：注意边界条件" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="input delivered to worker prompt")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="continue with input complete")
+        t = svc.get_ticket(tid)
+        assert any(i["text"] == "补充：注意边界条件" and i["status"] == "delivered"
+                   for i in t["inputs"])
+
+        # 话题消息进入 inputs，continue_ticket 自动选该工单最近的 worker
+        th = svc.register_thread(sup["super_id"], "feishu", "chat:topic-input")
+        svc.subscribe_thread(th["thread_id"], tid)
+        svc.ingest_thread_message(
+            sup["super_id"], thread_id=th["thread_id"], text="话题补充：加日志",
+            sender="alice", external_msg_id="om_ticket_input_1")
+        svc.continue_ticket(tid)
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "话题补充：加日志" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="thread input delivered to worker prompt")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="continue from thread input complete")
+
+        # 显式 prompt + pending input 一起投递
+        svc.add_ticket_input(tid, "另一条补充", sender="me")
+        svc.continue_worker(wid, "主指令")
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "主指令" in (r.get("text") or "")
+            and "另一条补充" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="prompt and input delivered together")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="continue with prompt+input complete")
+
+        # 无 prompt 且无 pending input 时拒绝
+        try:
+            svc.continue_worker(wid, "")
+            raise AssertionError("expected prompt required error")
+        except Exception as e:
+            assert "prompt is required" in str(e)
+
+        # 建单后还可追加备注/外部引用/产出
+        t = svc.update_ticket(
+            tid, note="追加备注",
+            external_refs=[{"type": "doc", "url": "https://example.com/doc"}],
+            add_deliverable={"type": "link", "url": "https://example.com/out"})
+        assert any(h["kind"] == "note" and "追加备注" in h["content"] for h in t["history"])
+        assert any(r.get("url") == "https://example.com/doc" for r in t["external_refs"])
+        assert any(d.get("url") == "https://example.com/out" for d in t["deliverables"])
+    finally:
+        svc.close()
+
+
 def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
     from superagent import autostart
 

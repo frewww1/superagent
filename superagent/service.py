@@ -585,6 +585,43 @@ class SuperagentService:
                 out["thread_id"], limit=message_limit)
         return out
 
+    def _consume_ticket_inputs(self, ticket_id: str) -> str:
+        """取出工单未投递的补充输入并标记 delivered；返回可拼进 prompt 的通用文本块。"""
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return ""
+        inputs = self.store.list_ticket_inputs(tid, pending_only=True)
+        if not inputs:
+            return ""
+        lines = ["[Ticket inputs] 以下为此工单新增的补充信息："]
+        for item in inputs:
+            origin = str(item.get("sender") or "unknown")
+            if item.get("thread_id"):
+                origin += f" @ {item.get('thread_id')}"
+            lines.append(f"- ({origin}) {str(item.get('text') or '').strip()}")
+        self.store.mark_ticket_inputs_delivered(tid)
+        self.store.add_ticket_history(
+            tid, "inputs_delivered", f"{len(inputs)} input(s) delivered")
+        return "\n".join(lines)
+
+    def add_ticket_input(self, ticket_id: str, text: str, sender: str = "",
+                         source: str = "manual", external_msg_id: str = "",
+                         thread_id: str = "") -> dict:
+        """建单后随时给工单加一条补充信息（不依赖话题/单据，通用入口）。"""
+        ticket = self.store.get_ticket(str(ticket_id or "").strip())
+        if not ticket:
+            raise NotFound(f"ticket not found: {ticket_id}")
+        text = str(text or "").strip()
+        if not text:
+            raise ServiceError("text is required")
+        ticket_input = self.store.add_ticket_input(
+            ticket["ticket_id"], str(thread_id or ""), str(external_msg_id or ""),
+            str(sender or ""), text, status="pending")
+        self.store.add_ticket_history(
+            ticket["ticket_id"], "input_added",
+            f"source={source or 'manual'} sender={sender or '-'}: {text[:300]}")
+        return {"ok": True, "ticket_id": ticket["ticket_id"], "input": ticket_input}
+
     def get_thread(self, thread_id: str) -> dict:
         thread = self.store.get_thread(str(thread_id or "").strip())
         if not thread:
@@ -848,23 +885,51 @@ class SuperagentService:
             worker_id=worker_id, super_id=sup["super_id"], title=worker_title,
             prompt=task_text, backend=backend, cwd=work_cwd, model=model or "",
             status="queued", ticket_id=ticket["ticket_id"])
-        self._start_worker_turn(worker_id, task_text, is_new=True)
+        extra_inputs = self._consume_ticket_inputs(ticket["ticket_id"])
+        final_prompt = task_text + ("\n\n" + extra_inputs if extra_inputs else "")
+        self._start_worker_turn(worker_id, final_prompt, is_new=True)
         return self.get_worker(worker_id)
 
-    def continue_worker(self, worker_id: str, prompt: str) -> dict:
+    def continue_worker(self, worker_id: str, prompt: str = "") -> dict:
         worker = self.store.get_worker(worker_id)
         if not worker:
             raise NotFound(f"worker not found: {worker_id}")
-        if not prompt or not prompt.strip():
-            raise ServiceError("prompt is required")
+        prompt = str(prompt or "").strip()
         with self._lock:
             turn = self._turns.get(worker_id)
         if turn is not None:
             raise ServiceError("worker is busy")
         if not worker.get("conversation_id"):
             raise ServiceError("worker has no conversation_id yet")
-        self._start_worker_turn(worker_id, prompt.strip(), is_new=False)
+        tid = str(worker.get("ticket_id") or "").strip()
+        extra_inputs = self._consume_ticket_inputs(tid) if tid else ""
+        if not prompt and not extra_inputs:
+            raise ServiceError("prompt is required")
+        final_prompt = "\n\n".join(p for p in (prompt, extra_inputs) if p)
+        self._start_worker_turn(worker_id, final_prompt, is_new=False)
         return self.get_worker(worker_id)
+
+    def continue_ticket(self, ticket_id: str, prompt: str = "",
+                        worker_id: str = "") -> dict:
+        """用已有 worker 继续工单；prompt 留空时自动消费工单 pending inputs。"""
+        ticket = self.store.get_ticket(str(ticket_id or "").strip())
+        if not ticket:
+            raise NotFound(f"ticket not found: {ticket_id}")
+        workers = self.store.list_ticket_workers(ticket["ticket_id"])
+        chosen = None
+        if worker_id:
+            for w in workers:
+                if w["worker_id"] == worker_id:
+                    chosen = w
+                    break
+            if not chosen:
+                raise NotFound(f"worker {worker_id} not found on ticket {ticket_id}")
+        elif workers:
+            chosen = workers[-1]
+        if not chosen:
+            raise ServiceError("ticket has no worker yet; use spawn_worker with ticket_id")
+        self.continue_worker(chosen["worker_id"], prompt)
+        return self.get_ticket(ticket["ticket_id"])
 
     def stop_worker(self, worker_id: str) -> dict:
         worker = self.store.get_worker(worker_id)
