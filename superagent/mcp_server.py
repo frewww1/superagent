@@ -310,6 +310,20 @@ def ingest_thread_message(text: str, source: str = "", external_id: str = "",
 
 
 @mcp.tool()
+def list_openspec_changes(limit: int = 100) -> str:
+    """列出 openspec/changes 下的变更目录（name/path/title/snippet），供 Router 判断话题对应哪个变更。"""
+    return json.dumps(_request("GET", f"/api/openspec/changes?limit={int(limit)}"),
+                      ensure_ascii=False)
+
+
+@mcp.tool()
+def search_openspec_changes(query: str, limit: int = 10) -> str:
+    """按话题关键词返回 openspec 变更候选及匹配片段；仅作参考，是否对应由你判断。"""
+    path = "/api/openspec/changes/search?" + urlencode({"query": query, "limit": int(limit)})
+    return json.dumps(_request("GET", path), ensure_ascii=False)
+
+
+@mcp.tool()
 def route_thread_message(thread_id: str, external_msg_id: str, ticket_id: str = "",
                          new_ticket: dict | None = None) -> str:
     """研判后把一条话题消息路由到已有工单（ticket_id）或新建工单并订阅当前话题（new_ticket）。"""

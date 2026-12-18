@@ -306,6 +306,20 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                 cwd=body.get("cwd"))
             return 200, {"ok": True, "worker": worker}
 
+        if method == "GET" and parts == ["api", "openspec", "changes"]:
+            try:
+                limit = int(query.get("limit", "100") or 100)
+            except ValueError:
+                limit = 100
+            return 200, {"ok": True, "changes": svc.list_openspec_changes(limit=limit)}
+        if method == "GET" and parts == ["api", "openspec", "changes", "search"]:
+            try:
+                limit = int(query.get("limit", "10") or 10)
+            except ValueError:
+                limit = 10
+            return 200, {"ok": True, "candidates": svc.search_openspec_changes(
+                query.get("query") or "", limit=limit)}
+
         if method == "POST" and parts == ["api", "hooks", "event"]:
             result = svc.hook_event(body)
             return 200, result

@@ -52,7 +52,6 @@ class Config:
     dispatcher_enabled: bool = True
     dispatcher_poll_interval_sec: float = 2.0
     dispatcher_max_concurrency: int = 0
-    auto_route_enabled: bool = True
     review_workflow: str = "sgr-review"
     changes_dir: str = ""
     feishu_adapter_enabled: bool = True
@@ -102,7 +101,6 @@ class Config:
                 "SUPERAGENT_DISPATCHER_POLL_INTERVAL_SEC", 2.0),
             dispatcher_max_concurrency=_env_int(
                 "SUPERAGENT_DISPATCHER_MAX_CONCURRENCY", 0),
-            auto_route_enabled=_env_bool("SUPERAGENT_AUTO_ROUTE", True),
             review_workflow=os.environ.get(
                 "SUPERAGENT_REVIEW_WORKFLOW", "sgr-review").strip() or "sgr-review",
             changes_dir=os.environ.get("SUPERAGENT_OPENSPEC_CHANGES_DIR", "").strip(),

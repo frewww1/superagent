@@ -65,7 +65,6 @@ def _make_service(tmp_path, monkeypatch, **overrides):
         feishu_adapter_enabled=False,
         meegle_adapter_enabled=False,
         dispatcher_enabled=False,
-        auto_route_enabled=False,
     )
     kwargs.update(overrides)
     cfg = Config.from_env(**kwargs)
@@ -1944,7 +1943,7 @@ def test_meegle_adapter_baseline_change_and_existing_ticket(tmp_path, monkeypatc
         svc.close()
 
 
-def test_auto_route_matches_openspec_change_or_creates_confirm_ticket(tmp_path, monkeypatch):
+def test_agent_routing_flow_candidates_and_route_thread_message(tmp_path, monkeypatch):
     changes_dir = tmp_path / "openspec" / "changes"
     (changes_dir / "my-caravan-feature").mkdir(parents=True)
     (changes_dir / "my-caravan-feature" / "proposal.md").write_text(
@@ -1954,26 +1953,55 @@ def test_auto_route_matches_openspec_change_or_creates_confirm_ticket(tmp_path, 
         "# 每日在线奖励\n每日在线时长奖励，跨天重置。\n", encoding="utf-8")
     svc, log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False,
-        auto_route_enabled=True, changes_dir=str(changes_dir))
+        changes_dir=str(changes_dir))
     try:
+        # 无活跃工单 -> needs_routing + 事件唤醒 Router Agent（不自动建单）
         r1 = svc.handle_source_message(
             sup["super_id"], source="feishu", external_id="oc_auto_a",
             title="研发群", text="商队贸易活动需要改一下", sender="alice",
             external_msg_id="om_auto_1")
-        assert r1["disposition"] == "routed", r1
-        assert r1.get("routed_by") == "router_change_match", r1
-        assert r1.get("matched_change") == "my-caravan-feature"
-        tid = r1["target_ticket_id"]
+        assert r1["disposition"] == "needs_routing", r1
+        assert not svc.list_tickets(sup["super_id"])
+        events = [e for e in svc.list_events(sup["super_id"]) if e["type"] == "routing_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["thread_id"] == r1["thread_id"]
+        assert payload["external_msg_id"] == "om_auto_1"
+        digest = svc._build_digest(sup, events)
+        assert "routing_request 路由指引" in digest and "sgr-review" in digest
+
+        # Router Agent 通过工具查看候选（由 agent 判断，不是机械自动决策）
+        changes = svc.list_openspec_changes()
+        assert {c["name"] for c in changes} == {"my-caravan-feature", "daily-reward"}
+        assert changes[0]["title"]
+        cands = svc.search_openspec_changes("商队贸易活动需要改一下")
+        assert cands and cands[0]["name"] == "my-caravan-feature"
+        assert cands[0]["score"] > 0
+        assert svc.search_openspec_changes("今天天气不错") == [] or \
+            svc.search_openspec_changes("今天天气不错")[0]["score"] < 3
+
+        # Agent 判断命中变更 -> route new_ticket workflow=sgr-review auto -> Dispatcher 派发
+        change_path = str(changes_dir / "my-caravan-feature")
+        routed = svc.route_thread_message(
+            r1["thread_id"], "om_auto_1",
+            new_ticket={
+                "title": "[sgr-review] my-caravan-feature", "kind": "review",
+                "summary": "商队贸易活动需要改一下",
+                "workflow": "sgr-review",
+                "instructions": "使用 sgr-review 技能对 openspec 变更 `my-caravan-feature` 进行评审/纠正。\n"
+                                f"变更目录: {change_path}\n话题消息: 商队贸易活动需要改一下",
+                "dispatch_policy": "auto",
+                "external_refs": [{"type": "openspec_change", "id": "my-caravan-feature",
+                                   "path": change_path}],
+                "source": "feishu", "requester": "alice"})
+        assert routed["disposition"] == "routed", routed
+        tid = routed["target_ticket_id"]
         t = svc.get_ticket(tid)
-        assert t["workflow"] == "sgr-review"
-        assert t["dispatch_policy"] == "auto"
+        assert t["workflow"] == "sgr-review" and t["dispatch_policy"] == "auto"
         assert t["kind"] == "review"
         assert any(x.get("type") == "openspec_change"
                    and x.get("id") == "my-caravan-feature" for x in t["external_refs"])
-        assert "sgr-review" in t["instructions"] and "商队贸易活动需要改一下" in t["instructions"]
         assert any("商队贸易活动需要改一下" in (i["text"] or "") for i in t["inputs"])
-        assert not [e for e in svc.list_events(sup["super_id"])
-                    if e["type"] == "routing_request"]
         stats = svc._dispatcher_once(force=True)
         assert any(x["ticket_id"] == tid for x in stats["dispatched"])
         wid = svc.store.list_ticket_workers(tid)[0]["worker_id"]
@@ -1985,16 +2013,25 @@ def test_auto_route_matches_openspec_change_or_creates_confirm_ticket(tmp_path, 
         _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
                     desc="sgr-review worker complete")
 
-        # 无匹配变更 -> 建人工确认工单，Dispatcher confirm 转 waiting_human + 事件
+        # 无对应变更 -> Agent 建 confirm 人工确认工单；Dispatcher 转 waiting_human + 事件
         r2 = svc.handle_source_message(
             sup["super_id"], source="feishu", external_id="oc_auto_b",
             title="闲聊群", text="今天天气不错，随便聊聊", sender="bob",
             external_msg_id="om_auto_2")
-        assert r2["disposition"] == "routed" and r2.get("routed_by") == "router_confirm", r2
-        cid = r2["target_ticket_id"]
+        assert r2["disposition"] == "needs_routing", r2
+        routed2 = svc.route_thread_message(
+            r2["thread_id"], "om_auto_2",
+            new_ticket={
+                "title": "[待确认] 今天天气不错", "kind": "task",
+                "summary": "今天天气不错，随便聊聊",
+                "workflow": "sgr-review",
+                "instructions": "未匹配到已有 openspec 变更，请人工确认目标变更后再执行。\n话题消息: 今天天气不错，随便聊聊",
+                "dispatch_policy": "confirm",
+                "source": "feishu", "requester": "bob"})
+        assert routed2["disposition"] == "routed", routed2
+        cid = routed2["target_ticket_id"]
         ct = svc.get_ticket(cid)
         assert ct["dispatch_policy"] == "confirm" and ct["workflow"] == "sgr-review"
-        assert "未匹配到已有 openspec 变更" in ct["instructions"]
         assert not svc.store.list_ticket_workers(cid)
         stats2 = svc._dispatcher_once(force=True)
         assert cid in stats2["waiting_confirmation"]
@@ -2003,16 +2040,19 @@ def test_auto_route_matches_openspec_change_or_creates_confirm_ticket(tmp_path, 
         assert [e for e in svc.list_events(sup["super_id"])
                 if e["type"] == "ticket_attention" and e["payload"].get("ticket_id") == cid]
 
-        # 显式提到变更名 -> 复用同一 openspec change 的已有工单并追加输入
+        # 后续话题再讨论同一变更：Agent 按 external_ref 找到已有工单并追加输入
         r3 = svc.handle_source_message(
             sup["super_id"], source="feishu", external_id="oc_auto_c",
-            title="研发群2", text="请再评审 my-caravan-feature 的估价逻辑",
-            sender="carol", external_msg_id="om_auto_3")
-        assert r3["disposition"] == "routed" and r3["target_ticket_id"] == tid, r3
-        assert r3.get("routed_by") == "router_change_match"
+            title="研发群2", text="请再评审该变更的估价逻辑", sender="carol",
+            external_msg_id="om_auto_3")
+        assert r3["disposition"] == "needs_routing", r3
+        existing = svc.find_tickets_by_external_ref(
+            "openspec_change", "my-caravan-feature", sup["super_id"], include_closed=False)
+        assert [x["ticket_id"] for x in existing] == [tid]
+        routed3 = svc.route_thread_message(r3["thread_id"], "om_auto_3", ticket_id=tid)
+        assert routed3["disposition"] == "routed" and routed3["target_ticket_id"] == tid
         t = svc.get_ticket(tid)
-        assert any("请再评审 my-caravan-feature 的估价逻辑" in (i["text"] or "")
-                   for i in t["inputs"])
+        assert any("请再评审该变更的估价逻辑" in (i["text"] or "") for i in t["inputs"])
         assert any(th["external_id"] == "oc_auto_c" for th in t["threads"])
     finally:
         svc.close()
