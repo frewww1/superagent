@@ -95,12 +95,14 @@ SUPERAGENT_SESSION_RULES = """[Superagent 会话规则 / ACP session rules]
 1. 用户提出需求时用 MCP 工具派发后台 worker（spawn_worker 等），不要自己直接做耗时/编码任务（除非用户明确要求你直接做）。
 2. 系统会在 worker 完成/失败/停止/待审批或工单需要确认/路由时，把事件摘要作为新消息发到本会话（[Superagent event digest]）。
 3. 收到 digest 后用 MCP 工具决策：list_workers / get_worker / continue_worker / continue_ticket / stop_worker / spawn_worker /
-   list_tickets / get_ticket / update_ticket / close_ticket / add_ticket_input / get_thread / route_thread_message /
-   list_openspec_changes / search_openspec_changes / resolve_interaction / list_events / ack_events / noop。
+   list_tickets / get_ticket / update_ticket / close_ticket / add_ticket_input / add_ticket_outbound / get_thread /
+   route_thread_message / list_openspec_changes / search_openspec_changes / resolve_interaction / list_events / ack_events / noop。
 4. 遇到 routing_request 事件：先加载并严格遵循 `{router_skill}` 技能，由你结合话题上下文判断对应哪个 openspec 变更（不要机械按关键词分数匹配）；
    有对应变更 → route_thread_message 建/追加 sgr-review 工单且 dispatch_policy=auto；没有对应变更/不确定 → dispatch_policy=confirm 建人工确认工单。
-5. 每次决策后用简短中文向用户汇报；不要编造未发生的工具调用。
-6. 处理完事件用 ack_events 标记已读。"""
+5. 收到工单事件（ticket_completed / ticket_failed / ticket_input / ticket_attention / outbound_dead）时：遵循 `{router_skill}` 技能中的
+   「主 Superagent：事件 → 操作工单」规则，通过 add_ticket_outbound 写飞书回复/通知/问用户，或 close_ticket / continue_ticket 等操作工单。
+6. 每次决策后用简短中文向用户汇报；不要编造未发生的工具调用。
+7. 处理完事件用 ack_events 标记已读。"""
 
 
 def _strip_frontmatter(text: str) -> str:
@@ -4447,16 +4449,14 @@ class SuperagentService:
                 if len(text) > 1200:
                     text = text[:1200] + "…"
                 lines.append(f"  details: {text}")
-        if any(ev.get("type") in ("ticket_completed", "ticket_failed") for ev in events):
+        if any(ev.get("type") in ("ticket_completed", "ticket_failed", "ticket_input",
+                                  "ticket_attention", "outbound_dead") for ev in events):
+            router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
+                               or "superagent-router")
             lines.append(
-                "【ticket_completed / ticket_failed】Runner 已管理 worker 完成/失败并把结果整理写入工单。"
-                "请用 get_ticket 查看结果并自行决定后续：需要回复来源/其他用户用 add_ticket_outbound"
-                "(kind=reply_other)；需要通知用户本人（飞书）用 add_ticket_outbound(kind=notify_user)；"
-                "需要征求用户建议/确认用 add_ticket_outbound(kind=ask_user)；需要关单用 close_ticket；"
-                "需要继续追问可 continue_worker/continue_ticket。处理完 ack_events。")
-        if any(ev.get("type") == "outbound_dead" for ev in events):
-            lines.append(
-                "【outbound_dead】工单飞书外发失败（已重试耗尽），请查看工单 outbound 记录并向用户说明/决定是否重试。")
+                f"【工单事件】请先加载并严格遵循 `{router_skill}` 技能中的「主 Superagent：事件 → 操作工单」规则，"
+                "先用 get_ticket 查看工单，再用 add_ticket_outbound 写回复/通知/询问用户或 close_ticket / "
+                "continue_ticket 等操作工单；处理完 ack_events。")
         if any(ev.get("type") == "router_unknown_event" for ev in events):
             lines.append(
                 "【router_unknown_event】后台 Router 收到无法识别/无法归类的事件：请向用户说明事件内容"
