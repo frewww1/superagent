@@ -1481,6 +1481,174 @@ class SuperagentService:
             self._meegle_adapter = adapter
         return adapter.poll_once()
 
+    def _changes_base_dir(self) -> str:
+        base = str(getattr(self.cfg, "changes_dir", "") or "").strip()
+        if not base:
+            base = os.path.join(self.default_cwd, "openspec", "changes")
+        return os.path.abspath(base)
+
+    def _load_changes_index(self) -> list[dict]:
+        base = self._changes_base_dir()
+        now = time.time()
+        cache = getattr(self, "_changes_cache", None)
+        if isinstance(cache, dict) and cache.get("base") == base and now - cache.get("at", 0.0) < 30.0:
+            return cache.get("entries") or []
+        entries: list[dict] = []
+        if os.path.isdir(base):
+            try:
+                names = sorted(os.listdir(base))
+            except Exception:
+                names = []
+            for name in names:
+                if name.startswith(".") or name == "archive":
+                    continue
+                path = os.path.join(base, name)
+                if not os.path.isdir(path):
+                    continue
+                parts = [name, name.replace("-", " ")]
+                for fname in ("proposal.md", "design.md", "tasks.md"):
+                    fp = os.path.join(path, fname)
+                    if not os.path.isfile(fp):
+                        continue
+                    try:
+                        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                            parts.append(f.read(20000))
+                    except Exception:
+                        pass
+                entries.append({"name": name, "path": path,
+                                "text": "\n".join(parts).lower()})
+        self._changes_cache = {"base": base, "at": now, "entries": entries}
+        return entries
+
+    def _match_openspec_change(self, query: str) -> dict | None:
+        """根据话题文本匹配 openspec/changes/<name>；只在唯一且足够明确时返回。"""
+        q = str(query or "").lower()
+        if not q.strip():
+            return None
+        entries = self._load_changes_index()
+        if not entries:
+            return None
+        compact_query = re.sub(r"\s+", "", q)
+        for entry in entries:
+            name = entry["name"].lower()
+            compact_name = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", name)
+            if len(name) >= 4 and name in q:
+                return {"name": entry["name"], "path": entry["path"],
+                        "score": 100.0, "reason": "name"}
+            if len(compact_name) >= 6 and compact_name in compact_query:
+                return {"name": entry["name"], "path": entry["path"],
+                        "score": 100.0, "reason": "name"}
+        tokens = set(re.findall(r"[a-z0-9]{3,}", q))
+        bigrams: set[str] = set()
+        for seg in re.findall(r"[\u4e00-\u9fff]+", q):
+            for i in range(len(seg) - 1):
+                bigrams.add(seg[i:i + 2])
+        scored = []
+        for entry in entries:
+            text = entry["text"]
+            score = 0.0
+            matched_tokens = []
+            for tok in tokens:
+                if tok in text:
+                    matched_tokens.append(tok)
+                    score += 3.0 if len(tok) >= 6 else 1.0
+            matched_bigrams = [bg for bg in bigrams if bg in text]
+            score += len(matched_bigrams) * 1.0
+            scored.append((score, entry, matched_tokens, matched_bigrams))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top = scored[0]
+        if top[0] < 3.0:
+            return None
+        if len(scored) > 1 and top[0] < scored[1][0] * 1.5:
+            return None
+        return {"name": top[1]["name"], "path": top[1]["path"], "score": top[0],
+                "matched_tokens": top[2], "matched_bigrams": top[3]}
+
+    def _auto_route_message(self, sup: dict, result: dict, source: str, text: str,
+                            sender: str, external_refs, thread_id: str, title: str,
+                            external_msg_id: str) -> dict | None:
+        tid_thread = str(thread_id or result.get("thread_id") or "").strip()
+        if not tid_thread:
+            return None
+        thread = self.store.get_thread(tid_thread) or {}
+        msg = result.get("message") if isinstance(result.get("message"), dict) else {}
+        stored_msg_id = str(msg.get("external_msg_id") or external_msg_id or "").strip()
+        if not stored_msg_id:
+            return None
+        query_parts = [str(title or ""), str(thread.get("title") or ""), str(text or "")]
+        try:
+            for m in self.store.list_thread_messages(tid_thread, limit=10):
+                query_parts.append(str(m.get("text") or ""))
+        except Exception:
+            pass
+        match = self._match_openspec_change("\n".join(query_parts))
+        workflow = str(getattr(self.cfg, "review_workflow", "sgr-review") or "sgr-review")
+        refs = self._normalize_external_refs(external_refs) if external_refs else []
+        first_line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
+        if match:
+            change_name = match["name"]
+            change_path = match["path"]
+            refs = refs + [{"type": "openspec_change", "id": change_name,
+                            "title": change_name, "path": change_path}]
+            existing = self.find_tickets_by_external_ref(
+                "openspec_change", change_name, super_id=sup["super_id"], include_closed=False)
+            if existing:
+                target_tid = existing[0]["ticket_id"]
+                sub = self.store.get_subscription(tid_thread, target_tid)
+                if not sub or not sub.get("active"):
+                    self.subscribe_thread(tid_thread, target_tid, mode="active")
+                route = self.route_thread_message(tid_thread, stored_msg_id, ticket_id=target_tid)
+                self.store.add_ticket_history(
+                    target_tid, "router_match",
+                    f"matched openspec change {change_name} score={match['score']}")
+            else:
+                instructions = (
+                    f"使用 {workflow} 技能对 openspec 变更 `{change_name}` 进行评审/纠正。\n"
+                    f"变更目录: {change_path}\n"
+                    f"触发来源话题: {tid_thread}\n"
+                    f"话题消息:\n{str(text or '')}"
+                )
+                ticket = self.create_ticket(
+                    sup["super_id"], title=f"[{workflow}] {change_name}", kind="review",
+                    summary=(first_line or f"评审 openspec 变更 {change_name}")[:500],
+                    source=source or "router", requester=sender or "",
+                    external_refs=refs, thread_id=tid_thread, workflow=workflow,
+                    instructions=instructions, dispatch_policy="auto")
+                route = self.route_thread_message(tid_thread, stored_msg_id,
+                                                 ticket_id=ticket["ticket_id"])
+                self.store.add_ticket_history(
+                    ticket["ticket_id"], "router_match",
+                    f"matched openspec change {change_name} score={match['score']} "
+                    f"-> auto {workflow}")
+            route["routed_by"] = "router_change_match"
+            route["matched_change"] = change_name
+            route["matched_change_path"] = change_path
+            route["super_id"] = sup["super_id"]
+            return route
+        # 未匹配到已有变更：建人工确认工单（Dispatcher confirm 会置 waiting_human 并发事件问人）
+        instructions = (
+            f"未匹配到已有 openspec 变更。\n"
+            f"请人工确认目标 openspec 变更（或指定要新建/指定的变更名称）；"
+            f"确认后再使用 {workflow} 技能执行。\n"
+            f"触发来源话题: {tid_thread}\n"
+            f"话题消息:\n{str(text or '')}"
+        )
+        title_text = f"[待确认] {(first_line or thread.get('title') or '未匹配到 openspec 变更')[:60]}"
+        ticket = self.create_ticket(
+            sup["super_id"], title=title_text, kind="task",
+            summary=(first_line or "未匹配到 openspec 变更，待人工确认")[:500],
+            source=source or "router", requester=sender or "",
+            external_refs=refs, thread_id=tid_thread, workflow=workflow,
+            instructions=instructions, dispatch_policy="confirm")
+        route = self.route_thread_message(tid_thread, stored_msg_id, ticket_id=ticket["ticket_id"])
+        self.store.add_ticket_history(
+            ticket["ticket_id"], "router_confirm",
+            "no matching openspec change -> confirm policy ticket")
+        route["routed_by"] = "router_confirm"
+        route["matched_change"] = ""
+        route["super_id"] = sup["super_id"]
+        return route
+
     def handle_source_message(self, super_id: str | None = None, source: str = "",
                               external_id: str = "", thread_id: str = "",
                               text: str = "", sender: str = "",
@@ -1498,6 +1666,14 @@ class SuperagentService:
         if result.get("duplicate"):
             return result
         if result.get("disposition") == "needs_routing":
+            if getattr(self.cfg, "auto_route_enabled", False) and not result.get("candidates"):
+                routed = self._auto_route_message(
+                    sup, result, source=source, text=text, sender=sender,
+                    external_refs=external_refs, thread_id=thread_id,
+                    title=title, external_msg_id=external_msg_id)
+                if routed is not None:
+                    routed["super_id"] = sup["super_id"]
+                    return routed
             refs = self._normalize_external_refs(external_refs) if external_refs else []
             detail_text = (f"来源={source or '-'} 话题={result.get('thread_id') or '-'} "
                            f"发送者={sender or '-'}: {str(text or '')[:400]}")
