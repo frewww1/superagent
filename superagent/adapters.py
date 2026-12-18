@@ -295,6 +295,27 @@ def _resolve_chat_open_id(service, cfg, local_chat: str, chat_name: str) -> str:
     return ""
 
 
+AI_REPLY_PREFIX = "【AI回复】"
+
+
+def _mark_ai_reply(content: str) -> str:
+    text = str(content or "")
+    if not text.strip():
+        return text
+    stripped = text.lstrip()
+    if stripped.startswith(AI_REPLY_PREFIX) or stripped.startswith("[AI回复]"):
+        return text
+    return AI_REPLY_PREFIX + text
+
+
+def _outbound_content(action: dict) -> tuple[str, str]:
+    text = str(action.get("text") or "")
+    markdown = str(action.get("markdown") or "")
+    if markdown:
+        return _mark_ai_reply(markdown), "markdown"
+    return _mark_ai_reply(text), "text"
+
+
 def _extract_provider_message_id(data) -> str:
     if isinstance(data, dict):
         for key in ("message_id", "messageId", "msg_id", "msgId"):
@@ -340,10 +361,8 @@ def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
         if not open_chat and not user_id:
             open_chat = str(getattr(cfg, "feishu_owner_chat_id", "") or "").strip()
             user_id = str(getattr(cfg, "feishu_owner_open_id", "") or "").strip()
-    text = str(action.get("text") or "")
-    markdown = str(action.get("markdown") or "")
-    content = markdown or text
-    flag = "--markdown" if markdown else "--text"
+    content, content_format = _outbound_content(action)
+    flag = "--markdown" if content_format == "markdown" else "--text"
     cli = str(getattr(cfg, "feishu_send_cli", "larkcli-plus") or "larkcli-plus")
     args: list[str] = []
     if open_message:
@@ -418,8 +437,12 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
             tid, aid, status="sent", provider_message_id=msg_id,
             lease_until=0, last_error="",
             sent_at=_iso_local(datetime.now().astimezone()))
-        echo_text = str(action.get("text") or action.get("markdown") or "")
-        record_outbound_echo(store, echo_text, cfg)
+        raw_echo = str(action.get("markdown") or action.get("text") or "")
+        marked_echo, _ = _outbound_content(action)
+        if raw_echo:
+            record_outbound_echo(store, raw_echo, cfg)
+        if marked_echo and marked_echo != raw_echo:
+            record_outbound_echo(store, marked_echo, cfg)
         store.add_ticket_history(tid, "outbound_sent",
                                  f"{action.get('kind')} msg={msg_id}")
         stats["sent"] += 1

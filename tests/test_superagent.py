@@ -3015,14 +3015,19 @@ def test_ticket_outbound_actions_sent_by_feishu_adapter(tmp_path, monkeypatch):
                  log_path.read_text(encoding="utf-8").splitlines() if x.strip()]
         assert len(lines) == 2
         assert "--chat-id" in lines[0] and "oc_test" in lines[0]
-        assert "答案在这里" in lines[0]
+        assert any("答案在这里" in str(x) for x in lines[0])
         assert "--chat-id" in lines[1] and "oc_owner" in lines[1]
+        c0 = lines[0][lines[0].index("--text") + 1]
+        c1 = lines[1][lines[1].index("--text") + 1]
+        assert c0 == "【AI回复】答案在这里"
+        assert c1 == "【AI回复】请查看处理结果"
         ticket_after = svc.get_ticket(tid)
         assert ticket_after["outbound_pending"] == 0
         assert all(a["status"] == "sent" and a["provider_message_id"] == "om_fake_1"
                    for a in ticket_after["outbound"])
         assert any(h["kind"] == "outbound_sent" for h in ticket_after["history"])
         assert is_outbound_echo(svc, "答案在这里")
+        assert is_outbound_echo(svc, "【AI回复】答案在这里")
 
         monkeypatch.setenv("FAKE_SEND_FAIL", "1")
         svc.cfg.outbound_max_attempts = 1
@@ -3032,6 +3037,37 @@ def test_ticket_outbound_actions_sent_by_feishu_adapter(tmp_path, monkeypatch):
         dead_events = [e for e in svc.list_events(sid) if e["type"] == "outbound_dead"]
         assert len(dead_events) == 1
         assert svc.get_ticket(tid)["outbound"][-1]["status"] == "dead"
+    finally:
+        svc.close()
+
+
+def test_outbound_messages_marked_ai_reply_and_idempotent(tmp_path, monkeypatch):
+    send_cli, log_path = _write_fake_send_cli(tmp_path, monkeypatch)
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        outbound_enabled=True, feishu_send_cli=send_cli)
+    try:
+        sid = sup["super_id"]
+        monkeypatch.setenv("SUPERAGENT_FEISHU_CHAT_MAP", json.dumps({"7526": "oc_test"}))
+        ticket = svc.create_ticket(sid, title="外发标识", dispatch_policy="manual")
+        tid = ticket["ticket_id"]
+        svc.store.update_ticket(tid, reply_target={"chat_id": "7526"})
+        svc.create_ticket_outbound(tid, "reply_other", "普通文本")
+        svc.create_ticket_outbound(tid, "reply_other", markdown="**粗体内容**")
+        svc.create_ticket_outbound(tid, "reply_other", "【AI回复】已带标识")
+        stats = svc.process_outbound_once()
+        assert stats["sent"] == 3 and not stats["errors"], stats
+        lines = [json.loads(x) for x in
+                 log_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        contents = []
+        for args in lines:
+            flag = "--markdown" if "--markdown" in args else "--text"
+            contents.append(args[args.index(flag) + 1])
+        assert contents == [
+            "【AI回复】普通文本",
+            "【AI回复】**粗体内容**",
+            "【AI回复】已带标识",
+        ]
     finally:
         svc.close()
 
