@@ -553,13 +553,24 @@ def start_adapter_threads(service) -> list:
     cfg = service.cfg
     threads = []
 
-    def _resolve_super(configured: str) -> str:
-        sup = service._require_super(configured or None)
-        return sup["super_id"]
+    def _resolve_super(configured: str, env_key: str) -> str:
+        sid = (configured or os.environ.get(env_key, "").strip()
+               or os.environ.get("SUPERAGENT_ADAPTER_SUPER_ID", "").strip())
+        if sid:
+            return service._require_super(sid)["super_id"]
+        try:
+            return service._require_super(None)["super_id"]
+        except Exception:
+            supers = service.store.list_supers()
+            if not supers:
+                raise
+            # 多个 superagent 时默认绑定到最新创建的那个，可用环境变量显式指定
+            return supers[-1]["super_id"]
 
     if getattr(cfg, "feishu_adapter_enabled", False):
         try:
-            super_id = _resolve_super(getattr(cfg, "feishu_adapter_super_id", ""))
+            super_id = _resolve_super(getattr(cfg, "feishu_adapter_super_id", ""),
+                                      "SUPERAGENT_FEISHU_SUPER_ID")
         except Exception as e:
             logger.error("feishu adapter disabled: %s", e)
             super_id = ""
@@ -583,7 +594,8 @@ def start_adapter_threads(service) -> list:
 
     if getattr(cfg, "meegle_adapter_enabled", False):
         try:
-            super_id = _resolve_super(getattr(cfg, "meegle_adapter_super_id", ""))
+            super_id = _resolve_super(getattr(cfg, "meegle_adapter_super_id", ""),
+                                      "SUPERAGENT_MEEGLE_SUPER_ID")
         except Exception as e:
             logger.error("meegle adapter disabled: %s", e)
             super_id = ""

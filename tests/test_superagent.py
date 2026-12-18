@@ -62,6 +62,9 @@ def _make_service(tmp_path, monkeypatch, **overrides):
         wake_debounce_sec=0.1,
         poll_interval_sec=0.05,
         approval_policy="auto",
+        feishu_adapter_enabled=False,
+        meegle_adapter_enabled=False,
+        dispatcher_enabled=False,
     )
     kwargs.update(overrides)
     cfg = Config.from_env(**kwargs)
