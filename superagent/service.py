@@ -676,6 +676,33 @@ class SuperagentService:
             tid, "inputs_delivered", f"{len(inputs)} input(s) delivered")
         return "\n".join(lines)
 
+    def _resume_or_reopen_ticket_for_input(self, ticket_id: str,
+                                           reason: str = "thread message") -> tuple[bool, bool]:
+        """按新输入恢复工单状态；waiting_human 的 confirm 工单保持等待人工确认。"""
+        tid = str(ticket_id or "").strip()
+        if not tid:
+            return False, False
+        ticket = self.store.get_ticket(tid)
+        if not ticket:
+            return False, False
+        old_status = str(ticket.get("status") or "")
+        policy = str(ticket.get("dispatch_policy") or "manual")
+        if old_status in _TICKET_CLOSED_STATUSES:
+            self.store.update_ticket(tid, status="open", closed_at=None,
+                                     waiting_on="", open_question="")
+            self.store.add_ticket_history(
+                tid, "status", f"{old_status} -> open (reopened by {reason})")
+            return True, False
+        if old_status == "waiting_human" and policy == "confirm":
+            return False, False
+        if old_status in ("waiting_human", "idle"):
+            self.store.update_ticket(tid, status="open",
+                                     waiting_on="", open_question="")
+            self.store.add_ticket_history(
+                tid, "status", f"{old_status} -> open (resumed by {reason})")
+            return False, True
+        return False, False
+
     def add_ticket_input(self, ticket_id: str, text: str, sender: str = "",
                          source: str = "manual", external_msg_id: str = "",
                          thread_id: str = "") -> dict:
@@ -690,20 +717,14 @@ class SuperagentService:
             ticket["ticket_id"], str(thread_id or ""), str(external_msg_id or ""),
             str(sender or ""), text, status="pending")
         old_status = ticket.get("status") or ""
-        if old_status in _TICKET_CLOSED_STATUSES:
-            self.store.update_ticket(ticket["ticket_id"], status="open", closed_at=None,
-                                     waiting_on="", open_question="")
-            self.store.add_ticket_history(
-                ticket["ticket_id"], "status", f"{old_status} -> open (reopened by input)")
-        elif old_status in ("waiting_human", "idle"):
-            self.store.update_ticket(ticket["ticket_id"], status="open",
-                                     waiting_on="", open_question="")
-            self.store.add_ticket_history(
-                ticket["ticket_id"], "status", f"{old_status} -> open (resumed by input)")
+        policy = str(ticket.get("dispatch_policy") or "manual")
+        if old_status in _TICKET_CLOSED_STATUSES or old_status in ("waiting_human", "idle"):
+            self._resume_or_reopen_ticket_for_input(ticket["ticket_id"], "input")
         self.store.add_ticket_history(
             ticket["ticket_id"], "input_added",
             f"source={source or 'manual'} sender={sender or '-'}: {text[:300]}")
-        self._wake_dispatcher()
+        if not (old_status == "waiting_human" and policy == "confirm"):
+            self._wake_dispatcher()
         return {"ok": True, "ticket_id": ticket["ticket_id"], "input": ticket_input}
 
     def get_thread(self, thread_id: str) -> dict:
@@ -776,7 +797,8 @@ class SuperagentService:
         return out
 
     def _apply_thread_input(self, ticket: dict, thread_id: str, external_msg_id: str,
-                            sender: str, text: str) -> tuple[dict, bool, bool]:
+                            sender: str, text: str, urgent: bool = False,
+                            defer_dispatch: bool = False) -> tuple[dict, bool, bool, bool, bool]:
         tid = ticket["ticket_id"]
         ticket_input = self.store.add_ticket_input(
             tid, thread_id, external_msg_id, sender, text, status="pending")
@@ -785,25 +807,33 @@ class SuperagentService:
             tid, "thread_input",
             f"from {thread_id} {sender or '-'}: {str(text or '')[:300]}")
         old_status = ticket.get("status") or ""
+        policy = str(ticket.get("dispatch_policy") or "manual")
+        waiting_confirmation = (old_status == "waiting_human"
+                                and policy == "confirm")
         reopened = False
         resumed = False
-        if old_status in _TICKET_CLOSED_STATUSES:
-            self.store.update_ticket(tid, status="open", closed_at=None,
-                                     waiting_on="", open_question="")
-            self.store.add_ticket_history(tid, "status", f"{old_status} -> open (reopened by thread message)")
-            reopened = True
-        elif old_status in ("waiting_human", "idle"):
-            self.store.update_ticket(tid, status="open", waiting_on="", open_question="")
-            self.store.add_ticket_history(tid, "status", f"{old_status} -> open (resumed by thread message)")
-            resumed = True
-        self._wake_dispatcher()
-        return ticket_input, reopened, resumed
+        pending_transition = False
+        if waiting_confirmation:
+            # confirm 工单等待人工确认期间收到新消息：只记录，不回到 open 触发反复 attention
+            pass
+        elif defer_dispatch and not urgent:
+            if (old_status in _TICKET_CLOSED_STATUSES
+                    or old_status in ("waiting_human", "idle")):
+                pending_transition = True
+        else:
+            reopened, resumed = self._resume_or_reopen_ticket_for_input(
+                tid, "thread message")
+        if not defer_dispatch and not waiting_confirmation:
+            self._wake_dispatcher()
+        return ticket_input, reopened, resumed, pending_transition, waiting_confirmation
 
     def ingest_thread_message(self, super_id: str | None = None, source: str = "",
                               external_id: str = "", thread_id: str = "",
                               text: str = "", sender: str = "",
                               external_msg_id: str = "", channel_ref: dict | None = None,
-                              ticket_id: str = "", title: str = "") -> dict:
+                              ticket_id: str = "", title: str = "",
+                              urgent: bool = False,
+                              defer_dispatch: bool = False) -> dict:
         """话题消息入口：幂等记录 -> 明确指向/单工单直投 -> 否则返回 needs_routing 待研判。"""
         sup = self._require_super(super_id)
         if thread_id:
@@ -866,8 +896,9 @@ class SuperagentService:
                     "candidates": [self._ticket_brief(t) for t in active_tickets],
                 }
 
-        ticket_input, reopened, resumed = self._apply_thread_input(
-            target, tid, msg_id, sender, text)
+        ticket_input, reopened, resumed, pending_transition, waiting_confirmation = \
+            self._apply_thread_input(target, tid, msg_id, sender, text,
+                                     urgent=urgent, defer_dispatch=defer_dispatch)
         message = self.store.add_thread_message(
             tid, msg_id, sender, text, "routed", target["ticket_id"])
         return {
@@ -876,6 +907,8 @@ class SuperagentService:
             "target_ticket_id": target["ticket_id"],
             "ticket": self.get_ticket(target["ticket_id"]),
             "input": ticket_input, "reopened": reopened, "resumed": resumed,
+            "pending_transition": pending_transition,
+            "waiting_confirmation": waiting_confirmation,
         }
 
     def route_thread_message(self, thread_id: str, external_msg_id: str,
@@ -923,9 +956,10 @@ class SuperagentService:
                 self.subscribe_thread(tid, target["ticket_id"], mode="active")
         else:
             raise ServiceError("ticket_id or new_ticket is required")
-        ticket_input, reopened, resumed = self._apply_thread_input(
-            target, tid, msg.get("external_msg_id") or "", msg.get("sender") or "",
-            msg.get("text") or "")
+        ticket_input, reopened, resumed, pending_transition, waiting_confirmation = \
+            self._apply_thread_input(
+                target, tid, msg.get("external_msg_id") or "", msg.get("sender") or "",
+                msg.get("text") or "")
         self.store.update_thread_message(
             msg["seq"], disposition="routed", routed_ticket_id=target["ticket_id"])
         updated_msg = self.store.get_thread_message(msg["seq"]) or msg
@@ -935,6 +969,8 @@ class SuperagentService:
             "target_ticket_id": target["ticket_id"],
             "ticket": self.get_ticket(target["ticket_id"]),
             "input": ticket_input, "reopened": reopened, "resumed": resumed,
+            "pending_transition": pending_transition,
+            "waiting_confirmation": waiting_confirmation,
         }
 
     # ------------------------------------------------------------------
@@ -1413,6 +1449,36 @@ class SuperagentService:
             if self._stop_event.is_set():
                 break
 
+    def _adapter_held_ticket_ids(self) -> set[str]:
+        """读取适配器持久化缓冲中尚未 flush 的工单输入，窗口内暂缓 dispatcher 派发。"""
+        held: set[str] = set()
+        try:
+            states = self.store.list_adapter_state("feishu")
+        except Exception:
+            return held
+        for row in states:
+            key = str(row.get("state_key") or "")
+            if not key.startswith("pending:"):
+                continue
+            value = row.get("value")
+            if not isinstance(value, dict):
+                continue
+            for item in value.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                result = item.get("result") if isinstance(item.get("result"), dict) else {}
+                if result.get("disposition") == "routed":
+                    tid = str(result.get("target_ticket_id") or "")
+                    if not tid:
+                        ticket = (result.get("ticket")
+                                  if isinstance(result.get("ticket"), dict) else {})
+                        tid = str(ticket.get("ticket_id") or "")
+                    if tid:
+                        held.add(tid)
+                elif item.get("ticket_id"):
+                    held.add(str(item.get("ticket_id")))
+        return held
+
     def _dispatcher_once(self, force: bool = False) -> dict:
         """消费工单的确定性派发循环：只按工单状态/策略/workflow 派发，不做语义判断。"""
         stats: dict = {"dispatched": [], "waiting_confirmation": [], "skipped": 0}
@@ -1427,9 +1493,13 @@ class SuperagentService:
                 if tracked or (w.get("status") or "") in (
                         "queued", "starting", "running", "needs_attention"):
                     active_count += 1
+        held_tickets = self._adapter_held_ticket_ids()
         tickets = self.store.list_tickets(include_closed=False, limit=500)
         for ticket in reversed(tickets):
             tid = ticket["ticket_id"]
+            if tid in held_tickets:
+                stats["skipped"] += 1
+                continue
             policy = str(ticket.get("dispatch_policy") or "manual")
             if policy not in ("auto", "confirm"):
                 continue
@@ -1639,26 +1709,34 @@ class SuperagentService:
                               text: str = "", sender: str = "",
                               external_msg_id: str = "", channel_ref: dict | None = None,
                               ticket_id: str = "", title: str = "",
-                              external_refs=None, emit_events: bool = True) -> dict:
+                              external_refs=None, emit_events: bool = True,
+                              urgent: bool = False,
+                              defer_dispatch: bool = False) -> dict:
         """适配器入口：幂等入库并按规则路由；needs_routing/手动单会发事件唤醒 Superagent。
 
         emit_events=False 供适配器批量聚合时使用：先逐条落库路由，再调用
         emit_source_events 将整轮消息合并成尽可能少的事件。
+        defer_dispatch=True 供非紧急聚合窗口使用：只落库记录输入，不立刻唤醒
+        dispatcher，也不立刻修改工单状态，等窗口 flush 时合并处理。
         """
         sup = self._require_super(super_id or None)
         result = self.ingest_thread_message(
             super_id=sup["super_id"], source=source, external_id=external_id,
             thread_id=thread_id, text=text, sender=sender,
             external_msg_id=external_msg_id, channel_ref=channel_ref,
-            ticket_id=ticket_id, title=title)
+            ticket_id=ticket_id, title=title,
+            urgent=urgent, defer_dispatch=defer_dispatch)
         result["super_id"] = sup["super_id"]
         if emit_events:
             self._emit_source_events(sup["super_id"], [{
                 "result": result, "source": source, "sender": sender,
                 "text": text, "external_msg_id": external_msg_id,
-                "external_refs": external_refs,
-            }])
-        elif not result.get("duplicate") and result.get("disposition") == "routed":
+                "external_refs": external_refs, "urgent": urgent,
+            }], urgent=urgent)
+        elif (not result.get("duplicate")
+              and result.get("disposition") == "routed"
+              and not defer_dispatch
+              and not result.get("waiting_confirmation")):
             self._wake_dispatcher()
         return result
 
@@ -1668,11 +1746,42 @@ class SuperagentService:
         sup = self._require_super(super_id or None)
         self._emit_source_events(sup["super_id"], items, urgent=urgent)
 
+    @staticmethod
+    def _ticket_policy_label(policy: str) -> str:
+        return {"manual": "手动派发", "auto": "自动派发",
+                "confirm": "等待确认"}.get(policy, policy or "手动派发")
+
+    def _build_ticket_message_entry(self, item: dict, result: dict,
+                                    ticket: dict) -> dict:
+        thread_id = str(result.get("thread_id") or ticket.get("origin_thread_id") or "")
+        msg_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
+        input_obj = result.get("input") if isinstance(result.get("input"), dict) else {}
+        external_msg_id = str(msg_obj.get("external_msg_id")
+                              or item.get("external_msg_id") or "")
+        message_seq = result.get("message_seq")
+        if message_seq is None:
+            message_seq = msg_obj.get("seq")
+        sender = str(item.get("sender") or "")
+        text = str(item.get("text") or "")
+        details = (f"来自话题 {thread_id or '-'} 发送者 {sender or '-'}: "
+                   f"{text[:400]}")
+        return {
+            "thread_id": thread_id,
+            "external_msg_id": external_msg_id,
+            "message_seq": message_seq,
+            "input_seq": input_obj.get("seq"),
+            "sender": sender,
+            "text": text[:2000],
+            "details": details,
+            "urgent": bool(item.get("urgent")),
+        }
+
     def _emit_source_events(self, super_id: str, items: list,
                             urgent: bool = False) -> None:
         routing_payloads: list[dict] = []
-        manual_payloads: list[dict] = []
-        routed_any = False
+        routing_urgent = False
+        routed_records: list[tuple[dict, dict, str]] = []
+        routed_ticket_ids: list[str] = []
         for item in items or []:
             if not isinstance(item, dict):
                 continue
@@ -1683,6 +1792,8 @@ class SuperagentService:
             sender = str(item.get("sender") or "")
             text = str(item.get("text") or "")
             external_msg_id = str(item.get("external_msg_id") or "")
+            if item.get("urgent"):
+                routing_urgent = True
             if result.get("disposition") == "needs_routing":
                 raw_refs = item.get("external_refs")
                 refs = self._normalize_external_refs(raw_refs) if raw_refs else []
@@ -1700,21 +1811,199 @@ class SuperagentService:
                     "details": detail_text,
                 })
             elif result.get("disposition") == "routed":
-                routed_any = True
-                ticket = result.get("ticket") or {}
-                if ticket.get("dispatch_policy") == "manual":
-                    manual_payloads.append({
-                        "ticket_id": ticket.get("ticket_id"),
-                        "thread_id": result.get("thread_id"),
-                        "details": f"来自话题 {result.get('thread_id')} 发送者 {sender or '-'}: "
-                                   f"{text[:400]}",
-                    })
-        if routed_any:
-            self._wake_dispatcher()
+                tid = str(result.get("target_ticket_id") or "")
+                if not tid:
+                    ticket_snap = (result.get("ticket")
+                                   if isinstance(result.get("ticket"), dict) else {})
+                    tid = str(ticket_snap.get("ticket_id") or "")
+                if tid:
+                    routed_records.append((item, result, tid))
+                    if tid not in routed_ticket_ids:
+                        routed_ticket_ids.append(tid)
+        # 窗口 flush 时补做非紧急消息延迟的工单状态恢复（幂等）
+        for tid in routed_ticket_ids:
+            self._resume_or_reopen_ticket_for_input(tid, "thread message")
+        groups: dict[tuple[str, str], dict] = {}
+        group_order: list[tuple[str, str]] = []
+        for item, result, tid in routed_records:
+            ticket = self.store.get_ticket(tid)
+            if not ticket:
+                ticket = result.get("ticket") if isinstance(result.get("ticket"), dict) else {}
+            policy = str(ticket.get("dispatch_policy") or "manual")
+            status = str(ticket.get("status") or "")
+            kind = ("ticket_attention" if policy == "confirm"
+                    and status in ("waiting_human", "open") else "ticket_input")
+            key = (kind, tid)
+            if key not in groups:
+                groups[key] = {
+                    "kind": kind, "ticket_id": tid, "ticket": ticket,
+                    "ticket_title": str(ticket.get("title") or ""),
+                    "dispatch_policy": policy,
+                    "workflow": str(ticket.get("workflow") or ""),
+                    "instructions": str(ticket.get("instructions") or ""),
+                    "waiting_human": status == "waiting_human",
+                    "open_question": str(ticket.get("open_question") or ""),
+                    "thread_ids": [], "external_msg_ids": [],
+                    "messages": [], "seen": set(),
+                    "urgent": bool(item.get("urgent")),
+                }
+                group_order.append(key)
+            group = groups[key]
+            entry = self._build_ticket_message_entry(item, result, ticket)
+            dedupe_key = (entry["thread_id"], entry["external_msg_id"],
+                          entry.get("input_seq"), entry.get("text"))
+            if dedupe_key in group["seen"]:
+                continue
+            group["seen"].add(dedupe_key)
+            group["messages"].append(entry)
+            group["urgent"] = bool(group["urgent"] or entry.get("urgent"))
+            if entry["thread_id"] and entry["thread_id"] not in group["thread_ids"]:
+                group["thread_ids"].append(entry["thread_id"])
+            if (entry["external_msg_id"]
+                    and entry["external_msg_id"] not in group["external_msg_ids"]):
+                group["external_msg_ids"].append(entry["external_msg_id"])
+        input_groups = [groups[k] for k in group_order
+                        if groups[k]["kind"] == "ticket_input"]
+        attention_groups = [groups[k] for k in group_order
+                            if groups[k]["kind"] == "ticket_attention"]
+        for group in attention_groups:
+            tid = group["ticket_id"]
+            ticket = self.store.get_ticket(tid) or group.get("ticket") or {}
+            policy = str(ticket.get("dispatch_policy")
+                         or group.get("dispatch_policy") or "manual")
+            status = str(ticket.get("status") or "")
+            group["ticket_title"] = str(ticket.get("title")
+                                        or group.get("ticket_title") or "")
+            group["dispatch_policy"] = policy
+            group["workflow"] = str(ticket.get("workflow") or "")
+            group["instructions"] = str(ticket.get("instructions") or "")
+            if policy == "confirm" and status == "open":
+                question = f"确认执行工单「{group['ticket_title'] or tid}」？"
+                self.store.update_ticket(
+                    tid, status="waiting_human", waiting_on="human",
+                    open_question=question)
+                self.store.add_ticket_history(
+                    tid, "dispatch_confirmation_requested", question)
+                group["open_question"] = question
+                group["waiting_human"] = True
+                group["confirmation_requested"] = True
+            else:
+                group["open_question"] = str(
+                    ticket.get("open_question") or group.get("open_question") or "")
         if routing_payloads:
-            self._emit_routing_requests(super_id, routing_payloads, urgent=urgent)
-        if manual_payloads:
-            self._emit_manual_ticket_inputs(super_id, manual_payloads, urgent=urgent)
+            self._emit_routing_requests(
+                super_id, routing_payloads, urgent=bool(urgent or routing_urgent))
+        if input_groups:
+            self._emit_ticket_notification_event(super_id, "ticket_input",
+                                                 input_groups, urgent=urgent)
+        if attention_groups:
+            self._emit_ticket_notification_event(super_id, "ticket_attention",
+                                                 attention_groups, urgent=urgent)
+        if routed_ticket_ids:
+            self._wake_dispatcher()
+
+    def _emit_ticket_notification_event(self, super_id: str, kind: str,
+                                        groups: list[dict], urgent: bool = False) -> None:
+        urgent = bool(urgent or any(g.get("urgent") for g in groups))
+        prefix = "【紧急】" if urgent else ""
+        ticket_ids: list[str] = []
+        items_payload: list[dict] = []
+        all_messages: list[dict] = []
+        detail_parts: list[str] = []
+        total_messages = 0
+        for idx, group in enumerate(groups, 1):
+            tid = group.get("ticket_id") or ""
+            if tid and tid not in ticket_ids:
+                ticket_ids.append(tid)
+            messages = list(group.get("messages") or [])
+            total_messages += len(messages)
+            enriched = []
+            for msg in messages:
+                msg_copy = dict(msg)
+                msg_copy.setdefault("ticket_id", tid)
+                enriched.append(msg_copy)
+            all_messages.extend(enriched)
+            details = "\n".join(
+                f"#{m_index} {str(msg.get('details') or '').strip()}"
+                for m_index, msg in enumerate(messages, 1))
+            item_payload = {
+                "ticket_id": tid,
+                "title": group.get("ticket_title") or "",
+                "ticket_title": group.get("ticket_title") or "",
+                "dispatch_policy": group.get("dispatch_policy") or "",
+                "count": len(messages),
+                "thread_ids": list(group.get("thread_ids") or []),
+                "external_msg_ids": list(group.get("external_msg_ids") or []),
+                "messages": enriched,
+                "items": enriched,
+                "details": details,
+                "urgent": bool(group.get("urgent")),
+            }
+            if kind == "ticket_attention":
+                item_payload["waiting_confirmation"] = True
+                item_payload["waiting_human"] = bool(group.get("waiting_human"))
+                item_payload["open_question"] = group.get("open_question") or ""
+                item_payload["workflow"] = group.get("workflow") or ""
+                item_payload["instructions"] = group.get("instructions") or ""
+                if group.get("confirmation_requested"):
+                    item_payload["confirmation_requested"] = True
+            items_payload.append(item_payload)
+            detail_parts.append(
+                f"[{tid} | {group.get('ticket_title') or '-'} | "
+                f"{len(messages)} 条]\n{details}")
+        payload: dict = {
+            "urgent": urgent,
+            "count": total_messages,
+            "ticket_ids": ticket_ids,
+            "ticket_id": ticket_ids[0] if ticket_ids else "",
+            "items": items_payload,
+            "messages": all_messages,
+            "details": "\n".join(detail_parts),
+        }
+        if len(items_payload) == 1:
+            only = items_payload[0]
+            for key in ("title", "ticket_title", "dispatch_policy", "thread_ids",
+                        "external_msg_ids", "open_question", "workflow",
+                        "instructions", "waiting_confirmation", "waiting_human",
+                        "confirmation_requested"):
+                if key in only:
+                    payload[key] = only[key]
+            thread_ids = only.get("thread_ids") or []
+            payload["thread_id"] = thread_ids[0] if thread_ids else ""
+            if len(only["messages"]) == 1:
+                only_msg = only["messages"][0]
+                payload["external_msg_id"] = only_msg.get("external_msg_id") or ""
+                payload["sender"] = only_msg.get("sender") or ""
+                payload["text"] = only_msg.get("text") or ""
+        if kind == "ticket_attention":
+            if len(groups) == 1:
+                group = groups[0]
+                title = group.get("ticket_title") or "-"
+                if group.get("confirmation_requested"):
+                    summary = (f"{prefix}工单 {group.get('ticket_id') or '-'} ({title}) "
+                               f"等待确认是否派发（窗口聚合 {total_messages} 条新消息）")
+                else:
+                    summary = (f"{prefix}工单 {group.get('ticket_id') or '-'} ({title}) "
+                               f"等待确认期间收到 {total_messages} 条新消息")
+            else:
+                summary = (f"{prefix}{len(groups)} 张等待确认工单聚合收到 "
+                           f"{total_messages} 条新消息")
+            self._emit_ticket_event(super_id, "ticket_attention", summary, payload)
+            return
+        if len(groups) == 1:
+            group = groups[0]
+            policy_label = self._ticket_policy_label(
+                str(group.get("dispatch_policy") or "manual"))
+            tid = group.get("ticket_id") or "-"
+            if total_messages == 1:
+                summary = f"{prefix}工单 {tid} 收到新输入（{policy_label}）"
+            else:
+                summary = (f"{prefix}工单 {tid} 聚合收到 {total_messages} 条新输入"
+                           f"（{policy_label}）")
+        else:
+            summary = (f"{prefix}{len(groups)} 张工单聚合收到 "
+                       f"{total_messages} 条新输入")
+        self._emit_ticket_event(super_id, "ticket_input", summary, payload)
 
     def _emit_routing_requests(self, super_id: str, payloads: list[dict],
                                urgent: bool = False) -> None:
@@ -1772,32 +2061,6 @@ class SuperagentService:
             f"{prefix}来源 {source or '-'} 收到 {len(payloads)} 条待研判消息"
             f"（话题 {', '.join(thread_ids) or '-'}）",
             payload)
-
-    def _emit_manual_ticket_inputs(self, super_id: str, payloads: list[dict],
-                                   urgent: bool = False) -> None:
-        urgent = bool(urgent)
-        prefix = "【紧急】" if urgent else ""
-        if len(payloads) == 1:
-            payload = dict(payloads[0])
-            payload["urgent"] = urgent
-            self._emit_ticket_event(
-                super_id, "ticket_input",
-                f"{prefix}工单 {payload.get('ticket_id') or '-'} 收到新输入（手动派发）",
-                payload)
-            return
-        detail_lines = [f"#{idx} {p.get('details') or ''}"
-                        for idx, p in enumerate(payloads, 1)]
-        payload = {
-            "urgent": urgent,
-            "count": len(payloads),
-            "ticket_ids": [p.get("ticket_id") or "" for p in payloads],
-            "ticket_id": payloads[0].get("ticket_id") or "",
-            "items": payloads,
-            "details": "\n".join(detail_lines),
-        }
-        self._emit_ticket_event(
-            super_id, "ticket_input",
-            f"{prefix}{len(payloads)} 张手动派发工单收到新输入", payload)
 
     # ------------------------------------------------------------------
     # 启动恢复：daemon 重启后接管 DB 中残留的在途 worker

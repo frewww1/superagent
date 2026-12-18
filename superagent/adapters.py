@@ -258,8 +258,15 @@ class FeishuWorkHubAdapter:
         if (window_start > 0 and self.aggregate_window > 0
                 and now - window_start < self.aggregate_window):
             return 0
+        had_routed = any(
+            isinstance(item.get("result"), dict)
+            and item["result"].get("disposition") == "routed"
+            for item in items)
         self.service.emit_source_events(self.super_id, items)
         self._save_pending({"window_start": 0.0, "items": []})
+        if had_routed:
+            # 缓冲已清空后再唤醒一次，确保 dispatcher 不会因仍看到 pending hold 而跳过
+            self.service._wake_dispatcher()
         stats["flushed"] = int(stats.get("flushed") or 0) + len(items)
         return len(items)
 
@@ -304,9 +311,22 @@ class FeishuWorkHubAdapter:
                 external_id=external_id, title=thread_title,
                 channel_ref=channel_ref, text=text,
                 sender=sender,
-                external_msg_id=message_id, emit_events=False)
+                external_msg_id=message_id, emit_events=False,
+                urgent=urgent, defer_dispatch=not urgent)
             if not result.get("duplicate"):
+                disposition = str(result.get("disposition") or "")
+                if disposition == "needs_routing":
+                    kind = "routing_request"
+                else:
+                    ticket = (result.get("ticket")
+                              if isinstance(result.get("ticket"), dict) else {})
+                    policy = str(ticket.get("dispatch_policy") or "")
+                    status = str(ticket.get("status") or "")
+                    kind = ("ticket_attention" if policy == "confirm"
+                            and status in ("waiting_human", "open")
+                            else "ticket_input")
                 pending_events.append({
+                    "kind": kind,
                     "result": result, "source": "feishu", "sender": sender,
                     "text": text, "external_msg_id": message_id,
                     "external_refs": None, "urgent": urgent,
@@ -372,8 +392,7 @@ class FeishuWorkHubAdapter:
     def _dispatch_pending_events(self, pending_events: list[dict],
                                  stats: dict) -> None:
         urgent_items: list[dict] = []
-        immediate_items: list[dict] = []
-        normal_routing: list[dict] = []
+        normal_items: list[dict] = []
         for item in pending_events:
             if not isinstance(item, dict):
                 continue
@@ -382,16 +401,12 @@ class FeishuWorkHubAdapter:
                 continue
             if item.get("urgent"):
                 urgent_items.append(item)
-            elif result.get("disposition") == "needs_routing":
-                normal_routing.append(item)
             else:
-                immediate_items.append(item)
+                normal_items.append(item)
         if urgent_items:
             self.service.emit_source_events(self.super_id, urgent_items, urgent=True)
-        if immediate_items:
-            self.service.emit_source_events(self.super_id, immediate_items)
-        if normal_routing:
-            self._queue_pending(normal_routing)
+        if normal_items:
+            self._queue_pending(normal_items)
 
     def poll_once(self) -> dict:
         stats = {"mode": "larkbridge", "messages": 0, "routed": 0,
