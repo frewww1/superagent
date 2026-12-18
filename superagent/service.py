@@ -105,6 +105,20 @@ _TICKET_STATUSES = ("open", "working", "waiting_human", "ready", "blocked", "fai
 _TICKET_CLOSED_STATUSES = ("done", "cancelled")
 
 
+SUPERAGENT_SESSION_RULES = """[Superagent 会话规则 / ACP session rules]
+
+你是 Superagent（常驻协调者，运行在 ACP 会话里），用户通过你管理后台 worker、工单（ticket）和外部话题（thread）。
+1. 用户提出需求时用 MCP 工具派发后台 worker（spawn_worker 等），不要自己直接做耗时/编码任务（除非用户明确要求你直接做）。
+2. 系统会在 worker 完成/失败/停止/待审批或工单需要确认/路由时，把事件摘要作为新消息发到本会话（[Superagent event digest]）。
+3. 收到 digest 后用 MCP 工具决策：list_workers / get_worker / continue_worker / continue_ticket / stop_worker / spawn_worker /
+   list_tickets / get_ticket / update_ticket / close_ticket / add_ticket_input / get_thread / route_thread_message /
+   list_openspec_changes / search_openspec_changes / resolve_interaction / list_events / ack_events / noop。
+4. 遇到 routing_request 事件：先加载并严格遵循 `{router_skill}` 技能，由你结合话题上下文判断对应哪个 openspec 变更（不要机械按关键词分数匹配）；
+   有对应变更 → route_thread_message 建/追加 sgr-review 工单且 dispatch_policy=auto；没有对应变更/不确定 → dispatch_policy=confirm 建人工确认工单。
+5. 每次决策后用简短中文向用户汇报；不要编造未发生的工具调用。
+6. 处理完事件用 ack_events 标记已读。"""
+
+
 class SuperagentService:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -223,6 +237,10 @@ class SuperagentService:
             super_id=super_id, name=name or conversation_id[:8],
             conversation_id=conversation_id, cwd=work_cwd, acp_cli=backend,
             auto_wake=self.cfg.auto_wake if auto_wake is None else bool(auto_wake))
+        if not bind_conversation_id:
+            # 新建会话已用 bootstrap prompt 启动；绑定已有会话则在首次唤醒时注入会话规则
+            self.store.update_super(super_id, prompt_injected_at=_now())
+            sup = self.store.get_super(super_id) or sup
         out = self._super_view(sup)
         out["bootstrap_reply"] = bootstrap_reply
         return out
@@ -2222,8 +2240,15 @@ class SuperagentService:
             self._wake_turns[super_id] = turn
         try:
             sup = self.store.get_super(super_id) or {}
+            prompt = digest
+            inject_rules = not bool(sup.get("prompt_injected_at"))
+            if inject_rules:
+                router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
+                                   or "superagent-router")
+                rules = SUPERAGENT_SESSION_RULES.replace("{router_skill}", router_skill)
+                prompt = rules + "\n\n" + digest
             res = run_turn(
-                prompt=digest,
+                prompt=prompt,
                 conversation_id=conversation_id,
                 cwd=sup.get("cwd") or self.default_cwd,
                 acp_cli=sup.get("acp_cli") or self.cfg.acp_cli,
@@ -2232,7 +2257,10 @@ class SuperagentService:
             )
             if res.get("cancelled") or res.get("is_error"):
                 raise RuntimeError(str(res.get("error") or res.get("stop_reason") or "wake turn failed"))
-            self.store.update_super(super_id, last_wake_at=_now())
+            update = {"last_wake_at": _now()}
+            if inject_rules:
+                update["prompt_injected_at"] = _now()
+            self.store.update_super(super_id, **update)
             with self._lock:
                 self._last_wake_error.pop(super_id, None)
             logger.info("woke superagent %s with %d event(s)", super_id, len(seqs))

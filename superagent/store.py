@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS superagents (
     auto_wake INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    last_wake_at TEXT
+    last_wake_at TEXT,
+    prompt_injected_at TEXT
 );
 CREATE TABLE IF NOT EXISTS workers (
     worker_id TEXT PRIMARY KEY,
@@ -178,6 +179,9 @@ class Store:
         if ticket_cols and "origin_thread_id" not in ticket_cols:
             self._conn.execute(
                 "ALTER TABLE tickets ADD COLUMN origin_thread_id TEXT NOT NULL DEFAULT ''")
+        super_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(superagents)").fetchall()}
+        if super_cols and "prompt_injected_at" not in super_cols:
+            self._conn.execute("ALTER TABLE superagents ADD COLUMN prompt_injected_at TEXT")
         for col, ddl in (
             ("workflow", "ALTER TABLE tickets ADD COLUMN workflow TEXT NOT NULL DEFAULT ''"),
             ("instructions", "ALTER TABLE tickets ADD COLUMN instructions TEXT NOT NULL DEFAULT ''"),
@@ -228,7 +232,8 @@ class Store:
                 "SELECT * FROM superagents ORDER BY created_at").fetchall()]
 
     def update_super(self, super_id: str, **fields) -> None:
-        allowed = {"auto_wake", "conversation_id", "name", "cwd", "acp_cli", "last_wake_at"}
+        allowed = {"auto_wake", "conversation_id", "name", "cwd", "acp_cli", "last_wake_at",
+                   "prompt_injected_at"}
         sets, vals = [], []
         for k, v in fields.items():
             if k in allowed:

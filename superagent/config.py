@@ -56,14 +56,14 @@ class Config:
     changes_dir: str = ""
     router_skill: str = "superagent-router"
     feishu_adapter_enabled: bool = True
-    feishu_adapter_mode: str = "search"
     feishu_adapter_poll_interval_sec: float = 60.0
     feishu_adapter_initial_lookback_sec: float = 600.0
-    feishu_adapter_overlap_sec: float = 120.0
+    feishu_adapter_overlap_sec: float = 2.0
     feishu_adapter_chat_refresh_sec: float = 600.0
-    feishu_adapter_cli: str = "larkcli-plus"
+    feishu_adapter_cli: str = "larkbridge"
     feishu_adapter_super_id: str = ""
     feishu_adapter_ignore_self: bool = True
+    feishu_adapter_ignore_names: str = "workhub"
     feishu_adapter_max_chats: int = 0
     meegle_adapter_enabled: bool = True
     meegle_adapter_poll_interval_sec: float = 120.0
@@ -108,19 +108,19 @@ class Config:
             router_skill=os.environ.get(
                 "SUPERAGENT_ROUTER_SKILL", "superagent-router").strip() or "superagent-router",
             feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", True),
-            feishu_adapter_mode=os.environ.get(
-                "SUPERAGENT_FEISHU_MODE", "search").strip() or "search",
             feishu_adapter_poll_interval_sec=_env_float(
                 "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),
             feishu_adapter_initial_lookback_sec=_env_float(
                 "SUPERAGENT_FEISHU_INITIAL_LOOKBACK_SEC", 600.0),
             feishu_adapter_overlap_sec=_env_float(
-                "SUPERAGENT_FEISHU_OVERLAP_SEC", 120.0),
+                "SUPERAGENT_FEISHU_OVERLAP_SEC", 2.0),
             feishu_adapter_chat_refresh_sec=_env_float(
                 "SUPERAGENT_FEISHU_CHAT_REFRESH_SEC", 600.0),
-            feishu_adapter_cli=os.environ.get("SUPERAGENT_FEISHU_CLI", "larkcli-plus"),
+            feishu_adapter_cli=os.environ.get("SUPERAGENT_FEISHU_CLI", "larkbridge"),
             feishu_adapter_super_id=os.environ.get("SUPERAGENT_FEISHU_SUPER_ID", "").strip(),
             feishu_adapter_ignore_self=_env_bool("SUPERAGENT_FEISHU_IGNORE_SELF", True),
+            feishu_adapter_ignore_names=os.environ.get(
+                "SUPERAGENT_FEISHU_IGNORE_NAMES", "workhub"),
             feishu_adapter_max_chats=_env_int("SUPERAGENT_FEISHU_MAX_CHATS", 0),
             meegle_adapter_enabled=_env_bool("SUPERAGENT_MEEGLE_ADAPTER", True),
             meegle_adapter_poll_interval_sec=_env_float(

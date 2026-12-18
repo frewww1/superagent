@@ -92,7 +92,7 @@ def _iso_local(dt: datetime) -> str:
 
 
 class FeishuWorkHubAdapter:
-    """通过 WorkHub 的 larkcli-plus（用户身份）轮询所有会话（群聊 + 私聊）的新消息。"""
+    """通过 WorkHub 的 larkbridge（本机只读飞书消息库）拉取所有会话的新消息。"""
 
     name = "feishu"
 
@@ -101,282 +101,160 @@ class FeishuWorkHubAdapter:
         self.store = service.store
         self.super_id = super_id
         self.cfg = cfg
-        self.cli = getattr(cfg, "feishu_adapter_cli", "larkcli-plus") or "larkcli-plus"
+        self.cli = getattr(cfg, "feishu_adapter_cli", "larkbridge") or "larkbridge"
         self.initial_lookback = float(
             getattr(cfg, "feishu_adapter_initial_lookback_sec", 600.0) or 600.0)
-        self.overlap = max(0.0, float(getattr(cfg, "feishu_adapter_overlap_sec", 120.0) or 0.0))
-        self.chat_refresh_sec = float(
-            getattr(cfg, "feishu_adapter_chat_refresh_sec", 600.0) or 600.0)
+        self.overlap = max(2.0, float(
+            getattr(cfg, "feishu_adapter_overlap_sec", 2.0) or 2.0))
         self.ignore_self = bool(getattr(cfg, "feishu_adapter_ignore_self", True))
-        self.max_chats = int(getattr(cfg, "feishu_adapter_max_chats", 0) or 0)
-        self.mode = str(getattr(cfg, "feishu_adapter_mode", "search") or "search").strip().lower()
-        if self.mode not in ("search", "chats"):
-            self.mode = "search"
-        self._chats: list[dict] = []
-        self._chats_at = 0.0
-        self._self_open_id: str | None = None
+        ignore_raw = str(getattr(cfg, "feishu_adapter_ignore_names", "workhub") or "")
+        self.ignore_names = {x.strip().lower() for x in ignore_raw.split(",") if x.strip()}
+        self._self_id = ""
+        self._status_cache = {"at": 0.0, "data": {}}
 
-    def _get_self_open_id(self) -> str:
-        if self._self_open_id is not None:
-            return self._self_open_id
-        try:
-            data = _run_cli(self.cli, ["whoami"], timeout=60)
-            on_behalf = data.get("onBehalfOf") if isinstance(data.get("onBehalfOf"), dict) else {}
-            self._self_open_id = str(on_behalf.get("openId") or "").strip()
-        except Exception as e:
-            logger.warning("feishu adapter whoami failed: %s", e)
-            self._self_open_id = ""
-        return self._self_open_id
-
-    def list_chats(self, force: bool = False) -> list[dict]:
+    def _get_status(self, force: bool = False) -> dict:
         now = time.time()
-        if not force and self._chats and now - self._chats_at < self.chat_refresh_sec:
-            return self._chats
-        chats: list[dict] = []
-        token = ""
-        seen_tokens = set()
-        for _ in range(50):
-            args = ["im", "+chat-list", "--types=group,p2p", "--sort", "active_time",
-                    "--page-size", "100", "--format", "json"]
-            if token:
-                args += ["--page-token", token]
-            res = _run_cli(self.cli, args, timeout=120)
-            data = res.get("data") if isinstance(res.get("data"), dict) else res
-            page = data.get("chats") or []
-            chats.extend([c for c in page if isinstance(c, dict) and c.get("chat_id")])
-            if self.max_chats and len(chats) >= self.max_chats:
-                chats = chats[:self.max_chats]
-                break
-            token = str(data.get("page_token") or "")
-            if not data.get("has_more") or not token or token in seen_tokens:
-                break
-            seen_tokens.add(token)
-        self._chats = chats
-        self._chats_at = now
-        return chats
+        if not force and now - self._status_cache["at"] < 30.0:
+            return self._status_cache["data"]
+        data = _run_cli(self.cli, ["status", "--json"], timeout=60)
+        data = data if isinstance(data, dict) else {}
+        self._status_cache = {"at": now, "data": data}
+        return data
 
-    def _cursor(self, chat_id: str):
-        key = f"cursor:{chat_id}"
-        state = self.store.get_adapter_state(self.name, key)
-        return state if isinstance(state, dict) else {}
+    def _is_ignored_sender(self, from_id: str, from_name: str) -> bool:
+        fid = str(from_id or "").strip()
+        name = str(from_name or "").strip()
+        low = name.lower()
+        if self.ignore_self and fid and self._self_id and fid == self._self_id:
+            return True
+        if not name:
+            return False
+        if low in self.ignore_names or low in ("workhub", "系统消息", "system"):
+            return True
+        if low.endswith("bot") or low.endswith("robot") or low.endswith("机器人"):
+            return True
+        return False
 
-    def _set_cursor(self, chat_id: str, end_dt: datetime, chat: dict, processed: int):
-        key = f"cursor:{chat_id}"
-        self.store.set_adapter_state(self.name, key, {
-            "last_end": _iso_local(end_dt),
-            "chat_id": chat_id,
-            "chat_name": chat.get("name") or "",
-            "last_poll_at": _iso_local(datetime.now().astimezone()),
-            "processed": processed,
-        })
-
-    def _list_chat_messages(self, chat_id: str, start_dt: datetime,
-                            end_dt: datetime) -> list[dict]:
-        messages: list[dict] = []
-        token = ""
-        seen_tokens = set()
-        for _ in range(50):
-            args = ["im", "+chat-messages-list", "--chat-id", chat_id,
-                    "--start", _iso_local(start_dt), "--end", _iso_local(end_dt),
-                    "--order", "asc", "--page-size", "50", "--no-reactions",
-                    "--format", "json"]
-            if token:
-                args += ["--page-token", token]
-            res = _run_cli(self.cli, args, timeout=120)
-            data = res.get("data") if isinstance(res.get("data"), dict) else res
-            page = data.get("messages") or []
-            messages.extend([m for m in page if isinstance(m, dict)])
-            token = str(data.get("page_token") or "")
-            if not data.get("has_more") or not token or token in seen_tokens:
-                break
-            seen_tokens.add(token)
-        return messages
-
-    def poll_chat(self, chat: dict, stats: dict) -> int:
-        chat_id = str(chat.get("chat_id") or "")
-        chat_name = str(chat.get("name") or chat_id)
-        now = datetime.now().astimezone()
-        cursor = self._cursor(chat_id)
-        last_end_raw = cursor.get("last_end") or ""
-        try:
-            last_end = datetime.fromisoformat(last_end_raw) if last_end_raw else None
-        except Exception:
-            last_end = None
-        if last_end is None:
-            start_dt = now - timedelta(seconds=self.initial_lookback)
-        else:
-            start_dt = last_end - timedelta(seconds=self.overlap)
-        if start_dt >= now:
-            start_dt = now - timedelta(seconds=max(1.0, self.overlap))
-        messages = self._list_chat_messages(chat_id, start_dt, now)
-        processed = 0
-        self_open_id = self._get_self_open_id() if self.ignore_self else ""
-        for msg in messages:
-            if msg.get("deleted"):
-                continue
-            sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
-            sender_type = str(sender.get("sender_type") or "user")
-            if sender_type != "user" or sender.get("is_agent"):
-                continue
-            sender_id = str(sender.get("id") or "")
-            if self.ignore_self and self_open_id and sender_id == self_open_id:
-                continue
-            message_id = str(msg.get("message_id") or "").strip()
-            text = str(msg.get("content") or "").strip()
-            if not message_id or not text:
-                continue
-            thread_ref = str(msg.get("thread_id") or msg.get("root_id")
-                             or msg.get("parent_id") or "").strip()
-            if thread_ref:
-                external_id = f"{chat_id}:{thread_ref}"
-                thread_title = f"{chat_name} · {thread_ref}"
-            else:
-                external_id = chat_id
-                thread_title = chat_name
-            channel_ref = {
-                "type": "feishu",
-                "chat_id": chat_id,
-                "chat_name": chat_name,
-                "message_id": message_id,
-            }
-            if thread_ref:
-                channel_ref["thread_root"] = thread_ref
-            sender_name = str(sender.get("name") or sender_id or "feishu")
+    def _load_cursor(self):
+        state = self.store.get_adapter_state(self.name, "cursor:events")
+        if isinstance(state, dict) and state.get("since") is not None:
             try:
-                result = self.service.handle_source_message(
-                    super_id=self.super_id, source="feishu",
-                    external_id=external_id, title=thread_title,
-                    channel_ref=channel_ref, text=text, sender=sender_name,
-                    external_msg_id=message_id)
-                processed += 1
-                if result.get("duplicate"):
-                    stats["duplicates"] += 1
-                elif result.get("disposition") == "routed":
-                    stats["routed"] += 1
-                elif result.get("disposition") == "needs_routing":
-                    stats["needs_routing"] += 1
-            except Exception as e:
-                stats["errors"].append({"chat_id": chat_id, "message_id": message_id,
-                                        "error": str(e)})
-                logger.warning("feishu adapter ingest failed (%s/%s): %s",
-                               chat_id, message_id, e)
-        self._set_cursor(chat_id, now, chat, processed)
-        return processed
-
-    def _list_search_messages(self, start_dt: datetime, end_dt: datetime) -> list[dict]:
-        messages: list[dict] = []
-        token = ""
-        seen_tokens = set()
-        for _ in range(100):
-            args = ["im", "+messages-search", "--start", _iso_local(start_dt),
-                    "--end", _iso_local(end_dt), "--page-size", "50", "--format", "json"]
-            if token:
-                args += ["--page-token", token]
-            res = _run_cli(self.cli, args, timeout=120)
-            data = res.get("data") if isinstance(res.get("data"), dict) else res
-            page = data.get("messages") or []
-            messages.extend([m for m in page if isinstance(m, dict)])
-            token = str(data.get("page_token") or "")
-            if not data.get("has_more") or not token or token in seen_tokens:
-                break
-            seen_tokens.add(token)
-        return messages
-
-    def poll_search(self, stats: dict) -> None:
-        cursor_key = "cursor:search"
-        state = self.store.get_adapter_state(self.name, cursor_key)
-        now = datetime.now().astimezone()
-        last_end = None
-        if isinstance(state, dict) and state.get("last_end"):
-            try:
-                last_end = datetime.fromisoformat(str(state["last_end"]))
+                return int(state["since"])
             except Exception:
-                last_end = None
-        if last_end is None:
-            start_dt = now - timedelta(seconds=self.initial_lookback)
-        else:
-            start_dt = last_end - timedelta(seconds=self.overlap)
-        if start_dt >= now:
-            start_dt = now - timedelta(seconds=max(1.0, self.overlap))
-        messages = self._list_search_messages(start_dt, now)
-        self_open_id = self._get_self_open_id() if self.ignore_self else ""
-        for msg in messages:
-            if msg.get("deleted"):
-                continue
-            sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
-            if str(sender.get("sender_type") or "user") != "user" or sender.get("is_agent"):
-                continue
-            sender_id = str(sender.get("id") or "")
-            if self.ignore_self and self_open_id and sender_id == self_open_id:
-                continue
-            message_id = str(msg.get("message_id") or "").strip()
-            text = str(msg.get("content") or "").strip()
-            chat_id = str(msg.get("chat_id") or "").strip()
-            if not message_id or not text or not chat_id:
-                continue
-            thread_ref = str(msg.get("thread_id") or msg.get("root_id")
-                             or msg.get("parent_id") or "").strip()
-            if thread_ref:
-                external_id = f"{chat_id}:{thread_ref}"
-            else:
-                external_id = chat_id
-            channel_ref = {
-                "type": "feishu",
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "chat_type": str(msg.get("chat_type") or ""),
-            }
-            if thread_ref:
-                channel_ref["thread_root"] = thread_ref
-            sender_name = str(sender.get("name") or sender_id or "feishu")
-            try:
-                result = self.service.handle_source_message(
-                    super_id=self.super_id, source="feishu",
-                    external_id=external_id, title=chat_id,
-                    channel_ref=channel_ref, text=text, sender=sender_name,
-                    external_msg_id=message_id)
-                stats["messages"] += 1
-                if result.get("duplicate"):
-                    stats["duplicates"] += 1
-                elif result.get("disposition") == "routed":
-                    stats["routed"] += 1
-                elif result.get("disposition") == "needs_routing":
-                    stats["needs_routing"] += 1
-            except Exception as e:
-                stats["errors"].append({"chat_id": chat_id, "message_id": message_id,
-                                        "error": str(e)})
-                logger.warning("feishu adapter ingest failed (%s/%s): %s",
-                               chat_id, message_id, e)
-        self.store.set_adapter_state(self.name, cursor_key, {
-            "last_end": _iso_local(now),
+                pass
+        return None
+
+    def _save_cursor(self, since: int) -> None:
+        self.store.set_adapter_state(self.name, "cursor:events", {
+            "since": int(since),
             "last_poll_at": _iso_local(datetime.now().astimezone()),
-            "messages": len(messages),
         })
+
+    def _ingest_item(self, item: dict, stats: dict) -> None:
+        if not isinstance(item, dict):
+            return
+        if item.get("deleted"):
+            return
+        if str(item.get("kind") or "") == "system":
+            return
+        from_id = str(item.get("fromId") or "")
+        from_name = str(item.get("fromName") or "")
+        if self._is_ignored_sender(from_id, from_name):
+            return
+        message_id = str(item.get("messageId") or item.get("message_id") or "").strip()
+        chat_id = str(item.get("chatId") or item.get("chat_id") or "").strip()
+        text = str(item.get("textFull") or item.get("text") or "").strip()
+        if not message_id or not chat_id or not text:
+            return
+        chat_name = str(item.get("chatName") or chat_id)
+        thread_id = str(item.get("threadId") or "").strip()
+        if thread_id:
+            external_id = f"{chat_id}:{thread_id}"
+            thread_title = f"{chat_name} · {thread_id}"
+        else:
+            external_id = chat_id
+            thread_title = chat_name
+        channel_ref = {
+            "type": "feishu",
+            "chat_id": chat_id,
+            "chat_name": chat_name,
+            "message_id": message_id,
+        }
+        if thread_id:
+            channel_ref["thread_id"] = thread_id
+        try:
+            result = self.service.handle_source_message(
+                super_id=self.super_id, source="feishu",
+                external_id=external_id, title=thread_title,
+                channel_ref=channel_ref, text=text,
+                sender=from_name or from_id or "feishu",
+                external_msg_id=message_id)
+            stats["messages"] += 1
+            if result.get("duplicate"):
+                stats["duplicates"] += 1
+            elif result.get("disposition") == "routed":
+                stats["routed"] += 1
+            elif result.get("disposition") == "needs_routing":
+                stats["needs_routing"] += 1
+        except Exception as e:
+            stats["errors"].append({"chat_id": chat_id, "message_id": message_id,
+                                    "error": str(e)})
+            logger.warning("feishu adapter ingest failed (%s/%s): %s",
+                           chat_id, message_id, e)
+
+    def _poll_events(self, stats: dict) -> int:
+        status = self._get_status()
+        consent = status.get("consent") if isinstance(status.get("consent"), dict) else {}
+        if status.get("consentRequired") or not consent.get("accepted", False):
+            raise AdapterError(
+                "Lark Bridge 未启用：请在 WorkHub → LinkAgent → Lark Bridge 确认只读说明并点击启用")
+        if status.get("logged_in") is False:
+            raise AdapterError("飞书未运行/未登录，Lark Bridge 暂不可读")
+        self._self_id = str(status.get("selfId") or "")
+        now_s = int(time.time())
+        saved = self._load_cursor()
+        if saved is None:
+            since = max(0, now_s - int(self.initial_lookback))
+        else:
+            since = max(0, int(saved) - int(self.overlap))
+        next_since = since
+        for _ in range(100):
+            res = _run_cli(self.cli, [
+                "events", "--since", str(int(since)), "--limit", "200", "--json",
+            ], timeout=120)
+            payload = res.get("data") if isinstance(res.get("data"), dict) else res
+            items = payload.get("items") or payload.get("messages") or []
+            has_more = bool(payload.get("hasMore") or payload.get("has_more"))
+            page_next_raw = payload.get("nextSince")
+            if page_next_raw is None:
+                page_next_raw = payload.get("next_since")
+            try:
+                page_next = int(page_next_raw) if page_next_raw is not None else int(next_since)
+            except Exception:
+                page_next = int(next_since)
+            for item in items:
+                self._ingest_item(item, stats)
+            if page_next > next_since:
+                next_since = page_next
+            if not has_more or not items or page_next <= since:
+                break
+            since = page_next
+        self._save_cursor(next_since)
+        return next_since
 
     def poll_once(self) -> dict:
-        stats = {"mode": self.mode, "chats": 0, "messages": 0, "routed": 0,
+        stats = {"mode": "larkbridge", "messages": 0, "routed": 0,
                  "needs_routing": 0, "duplicates": 0, "errors": []}
-        if self.mode != "chats":
-            try:
-                self.poll_search(stats)
-            except Exception as e:
-                stats["errors"].append({"stage": "search", "error": str(e)})
-                logger.warning("feishu adapter search poll failed: %s", e)
-        else:
-            chats = self.list_chats()
-            stats["chats"] = len(chats)
-            for chat in chats:
-                try:
-                    stats["messages"] += self.poll_chat(chat, stats)
-                except Exception as e:
-                    stats["errors"].append({"chat_id": chat.get("chat_id"), "error": str(e)})
-                    logger.warning("feishu adapter poll chat %s failed: %s",
-                                   chat.get("chat_id"), e)
+        try:
+            self._poll_events(stats)
+        except Exception as e:
+            stats["errors"].append({"stage": "events", "error": str(e)})
+            logger.warning("feishu larkbridge poll failed: %s", e)
         self.store.set_adapter_state(self.name, "__status__", {
-            "mode": self.mode,
+            "mode": "larkbridge",
             "last_poll_at": _iso_local(datetime.now().astimezone()),
-            "chats": stats["chats"], "messages": stats["messages"],
-            "routed": stats["routed"], "needs_routing": stats["needs_routing"],
+            "messages": stats["messages"], "routed": stats["routed"],
+            "needs_routing": stats["needs_routing"],
             "duplicates": stats["duplicates"], "errors": len(stats["errors"]),
         })
         return stats

@@ -1701,22 +1701,23 @@ def test_dispatcher_auto_dispatch_confirm_policy_and_followup(tmp_path, monkeypa
         svc.close()
 
 
-def test_feishu_workhub_adapter_polls_all_chats_and_routes(tmp_path, monkeypatch):
-    fake_cli = tmp_path / "fake_lark.py"
-    fixture = tmp_path / "feishu_fixture.json"
+def test_feishu_larkbridge_adapter_polls_all_chats_and_routes(tmp_path, monkeypatch):
+    fake_cli = tmp_path / "fake_larkbridge.py"
+    fixture = tmp_path / "feishu_bridge_fixture.json"
     fake_cli.write_text(
         "import json, os, sys\n"
         "d = json.load(open(os.environ['FAKE_FEISHU_FIXTURE'], encoding='utf-8'))\n"
         "a = sys.argv[1:]\n"
-        "if a[:1] == ['whoami']:\n"
-        "    print(json.dumps({'ok': True, 'onBehalfOf': {'openId': 'ou_self'}})); sys.exit(0)\n"
-        "if a[:2] == ['im', '+chat-list']:\n"
-        "    print(json.dumps({'ok': True, 'data': {'chats': d.get('chats', []), 'has_more': False}})); sys.exit(0)\n"
-        "if a[:2] == ['im', '+chat-messages-list']:\n"
-        "    cid = a[a.index('--chat-id') + 1]\n"
-        "    msgs = d.get('messages', {}).get(cid, [])\n"
-        "    print(json.dumps({'ok': True, 'data': {'messages': msgs, 'has_more': False}})); sys.exit(0)\n"
-        "print(json.dumps({'ok': False, 'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
+        "if a[:1] == ['status']:\n"
+        "    print(json.dumps({'ok': True, 'consentRequired': False,\n"
+        "        'consent': {'accepted': True}, 'logged_in': True, 'selfId': 'ou_self'}))\n"
+        "    sys.exit(0)\n"
+        "if a[:1] == ['events']:\n"
+        "    items = d.get('items', [])\n"
+        "    print(json.dumps({'items': items, 'nextSince': d.get('nextSince', 2000),\n"
+        "        'hasMore': False}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
         encoding="utf-8")
     monkeypatch.setenv("FAKE_FEISHU_FIXTURE", str(fixture))
     monkeypatch.setenv("MSYS_NO_PATHCONV", "1")
@@ -1724,33 +1725,29 @@ def test_feishu_workhub_adapter_polls_all_chats_and_routes(tmp_path, monkeypatch
     svc, log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False,
         feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        feishu_adapter_mode="chats",
         feishu_adapter_ignore_self=True)
-    try:
-        chats = [
-            {"chat_id": "oc_chat1", "name": "研发群", "chat_mode": "group"},
-            {"chat_id": "oc_chat2", "name": "私聊", "chat_mode": "p2p"},
-        ]
-        msg1 = {"message_id": "om_1", "content": "第一条需求消息",
-                "sender": {"id": "ou_alice", "name": "alice", "sender_type": "user"}}
-        msg_self = {"message_id": "om_self", "content": "我自己发的",
-                    "sender": {"id": "ou_self", "name": "me", "sender_type": "user"}}
-        msg_bot = {"message_id": "om_bot", "content": "机器人消息",
-                   "sender": {"id": "ou_bot", "name": "bot", "sender_type": "bot"}}
-        msg2 = {"message_id": "om_2", "content": "私聊内容",
-                "sender": {"id": "ou_bob", "name": "bob", "sender_type": "user"}}
-        fixture.write_text(json.dumps({
-            "chats": chats,
-            "messages": {"oc_chat1": [msg1, msg_self, msg_bot], "oc_chat2": [msg2]},
-        }, ensure_ascii=False), encoding="utf-8")
 
+    def msg(mid, chat_id, chat_name, from_id, from_name, content, thread_id=None):
+        return {"messageId": mid, "chatId": chat_id, "chatName": chat_name,
+                "chatType": 2, "fromId": from_id, "fromName": from_name,
+                "text": content, "textFull": content, "kind": "text",
+                "threadId": thread_id, "replyToId": None, "deleted": False}
+
+    try:
+        fixture.write_text(json.dumps({"nextSince": 2000, "items": [
+            msg("m1", "c1", "研发群", "u_alice", "alice", "第一条需求消息"),
+            msg("m_self", "c1", "研发群", "ou_self", "me", "我自己发的"),
+            msg("m_bot", "c1", "研发群", "u_bot", "SGRA_Bot", "机器人消息"),
+            msg("m_wh", "c1", "研发群", "u_wh", "WorkHub", "Agent 任务完成卡片"),
+            msg("m2", "c2", "私聊", "u_bob", "bob", "私聊内容", thread_id="t9"),
+        ]}, ensure_ascii=False), encoding="utf-8")
         r1 = svc.poll_feishu_once()
-        assert r1["chats"] == 2 and r1["messages"] == 2, r1
-        assert r1["needs_routing"] == 2 and r1["routed"] == 0
+        assert r1["mode"] == "larkbridge", r1
+        assert r1["messages"] == 2 and r1["needs_routing"] == 2, r1
         assert not r1["errors"]
         threads = {t["external_id"]: t for t in svc.list_threads(sup["super_id"])}
-        assert set(threads) == {"oc_chat1", "oc_chat2"}
-        th1 = threads["oc_chat1"]
+        assert set(threads) == {"c1", "c2:t9"}
+        th1 = threads["c1"]
         assert th1["source"] == "feishu"
         th1_full = svc.get_thread(th1["thread_id"])
         assert th1_full["messages"][0]["sender"] == "alice"
@@ -1760,22 +1757,18 @@ def test_feishu_workhub_adapter_polls_all_chats_and_routes(tmp_path, monkeypatch
         ev1 = [e for e in events if e["payload"].get("thread_id") == th1["thread_id"]][0]
         assert "第一条需求消息" in ev1["payload"]["text"]
 
-        # 建单（挂 th1 + 订阅 th2），新消息应自动路由到同一工单并自动派发
         ticket = svc.create_ticket(
             sup["super_id"], title="实现需求", kind="requirement",
             workflow="dev-workflow", instructions="完成需求并自测",
             dispatch_policy="auto", thread_id=th1["thread_id"])
         tid = ticket["ticket_id"]
-        svc.subscribe_thread(threads["oc_chat2"]["thread_id"], tid, mode="active")
-        msg3 = {"message_id": "om_3", "content": "补充说明A",
-                "sender": {"id": "ou_alice", "name": "alice", "sender_type": "user"}}
-        msg4 = {"message_id": "om_4", "content": "补充说明B",
-                "sender": {"id": "ou_bob", "name": "bob", "sender_type": "user"}}
-        fixture.write_text(json.dumps({
-            "chats": chats,
-            "messages": {"oc_chat1": [msg1, msg_self, msg_bot, msg3],
-                         "oc_chat2": [msg2, msg4]},
-        }, ensure_ascii=False), encoding="utf-8")
+        svc.subscribe_thread(threads["c2:t9"]["thread_id"], tid, mode="active")
+        fixture.write_text(json.dumps({"nextSince": 2010, "items": [
+            msg("m1", "c1", "研发群", "u_alice", "alice", "第一条需求消息"),
+            msg("m3", "c1", "研发群", "u_alice", "alice", "补充说明A"),
+            msg("m2", "c2", "私聊", "u_bob", "bob", "私聊内容", thread_id="t9"),
+            msg("m4", "c2", "私聊", "u_bob", "bob", "补充说明B", thread_id="t9"),
+        ]}, ensure_ascii=False), encoding="utf-8")
         r2 = svc.poll_feishu_once()
         assert r2["routed"] == 2 and r2["duplicates"] == 2, r2
         t = svc.get_ticket(tid)
@@ -1794,65 +1787,34 @@ def test_feishu_workhub_adapter_polls_all_chats_and_routes(tmp_path, monkeypatch
         svc.close()
 
 
-def test_feishu_search_mode_polls_all_chats(tmp_path, monkeypatch):
-    fake_cli = tmp_path / "fake_lark_search.py"
-    fixture = tmp_path / "feishu_search_fixture.json"
-    fake_cli.write_text(
-        "import json, os, sys\n"
-        "d = json.load(open(os.environ['FAKE_FEISHU_FIXTURE'], encoding='utf-8'))\n"
-        "a = sys.argv[1:]\n"
-        "if a[:1] == ['whoami']:\n"
-        "    print(json.dumps({'ok': True, 'onBehalfOf': {'openId': 'ou_self'}})); sys.exit(0)\n"
-        "if a[:2] == ['im', '+messages-search']:\n"
-        "    print(json.dumps({'ok': True, 'data': {'messages': d.get('messages', []), 'has_more': False}})); sys.exit(0)\n"
-        "print(json.dumps({'ok': False, 'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
-        encoding="utf-8")
-    monkeypatch.setenv("FAKE_FEISHU_FIXTURE", str(fixture))
-    monkeypatch.setenv("MSYS_NO_PATHCONV", "1")
-    cli = json.dumps([sys.executable, str(fake_cli)])
-    svc, log_path, sup = _create(
-        tmp_path, monkeypatch, dispatcher_enabled=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        feishu_adapter_mode="search", feishu_adapter_ignore_self=True)
+def test_promote_existing_conversation_injects_superagent_rules_once(tmp_path, monkeypatch):
+    svc, log_path = _make_service(
+        tmp_path, monkeypatch, auto_wake=True, wake_debounce_sec=0.05,
+        poll_interval_sec=0.05)
     try:
-        fixture.write_text(json.dumps({"messages": [
-            {"message_id": "om_s1", "chat_id": "oc_g1", "chat_type": "group",
-             "content": "群里发的需求", "sender": {"id": "ou_a", "name": "alice",
-                                              "sender_type": "user"}},
-            {"message_id": "om_s2", "chat_id": "oc_g1", "content": "app 卡片",
-             "sender": {"id": "cli_x", "name": "app", "sender_type": "app"}},
-            {"message_id": "om_s3", "chat_id": "oc_g1", "content": "我自己发的",
-             "sender": {"id": "ou_self", "name": "me", "sender_type": "user"}},
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r1 = svc.poll_feishu_once()
-        assert r1["mode"] == "search" and r1["messages"] == 1, r1
-        assert r1["needs_routing"] == 1
-        threads = svc.list_threads(sup["super_id"])
-        assert len(threads) == 1 and threads[0]["external_id"] == "oc_g1"
-        th_id = threads[0]["thread_id"]
-        ticket = svc.create_ticket(
-            sup["super_id"], title="群需求", kind="requirement",
-            workflow="dev", dispatch_policy="auto", thread_id=th_id)
-        tid = ticket["ticket_id"]
-        fixture.write_text(json.dumps({"messages": [
-            {"message_id": "om_s1", "chat_id": "oc_g1", "chat_type": "group",
-             "content": "群里发的需求", "sender": {"id": "ou_a", "name": "alice",
-                                              "sender_type": "user"}},
-            {"message_id": "om_s5", "chat_id": "oc_g1", "chat_type": "group",
-             "content": "跨聊天检索到的补充", "sender": {"id": "ou_b", "name": "bob",
-                                              "sender_type": "user"}},
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r2 = svc.poll_feishu_once()
-        assert r2["routed"] == 1 and r2["duplicates"] == 1, r2
-        stats = svc._dispatcher_once(force=True)
-        assert any(x["ticket_id"] == tid for x in stats["dispatched"])
-        wid = svc.store.list_ticket_workers(tid)[0]["worker_id"]
+        sup = svc.promote_superagent("conv-existing", name="promoted")
+        assert not sup.get("prompt_injected_at")
+        svc._emit_ticket_event(
+            sup["super_id"], "ticket_attention", "first-event",
+            {"details": "first-event-details"})
         _wait_until(lambda: any(
-            r.get("type") == "prompt" and "跨聊天检索到的补充" in (r.get("text") or "")
-            and "dev" in (r.get("text") or "")
-            for r in _read_log(str(log_path))), desc="search mode input delivered")
-        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
-                    desc="search mode worker complete")
+            r.get("type") == "prompt" and r.get("sessionId") == "conv-existing"
+            and "Superagent 会话规则" in (r.get("text") or "")
+            and "first-event-details" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="rules injected in first wake")
+        _wait_until(lambda: svc.store.get_super(sup["super_id"]).get("prompt_injected_at"),
+                    desc="prompt_injected_at persisted")
+        row = svc.store.get_super(sup["super_id"])
+        assert row.get("prompt_injected_at")
+        svc._emit_ticket_event(
+            sup["super_id"], "ticket_attention", "second-event",
+            {"details": "second-event-details"})
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "second-event-details" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="second wake delivered")
+        prompts = [r.get("text", "") for r in _read_log(str(log_path))
+                   if r.get("type") == "prompt" and r.get("sessionId") == "conv-existing"]
+        assert sum(1 for t in prompts if "Superagent 会话规则" in t) == 1
     finally:
         svc.close()
 
