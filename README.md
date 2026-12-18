@@ -12,6 +12,8 @@
                               ▼
    superagent service（HTTP API + SQLite 调度关系 + 唤醒循环）
      ├─ AcpRunner：buddycn --acp（IDE 会话）/ codebuddy --acp（独立 CLI）
+     ├─ 三个 ACP agent：主 Superagent（事件/router/工单操作）、Topic Agent（话题归属）、Worker（执行）
+     ├─ Dispatcher：按工单状态确定性派发/续跑 worker；worker 终态直接回写工单并通知 Superagent
      ├─ workers / events / superagents（只存关系、状态、结果标量、事件与游标）
      ├─ Inbox + WakeScheduler：事件入队 → debounce 合并 → 注入 superagent 会话
      ├─ Interaction(ask)：worker 权限/计划审批挂起，等 API/MCP 决议后继续

@@ -66,9 +66,7 @@ def _make_service(tmp_path, monkeypatch, **overrides):
         feishu_adapter_enabled=False,
         meegle_adapter_enabled=False,
         dispatcher_enabled=False,
-        router_agent_enabled=False,
         topic_agent_enabled=False,
-        runner_enabled=False,
         outbound_enabled=False,
         feishu_topic_batch_size=1,
     )
@@ -1736,7 +1734,6 @@ def test_feishu_larkbridge_adapter_polls_and_manages_topics(tmp_path, monkeypatc
                 svc.store.list_topic_messages(by_chat["c2"]["topic_id"])] == ["m3"]
         assert by_chat["c2"]["trigger"] == "dm"
         assert svc.list_threads(sup["super_id"]) == []
-        assert _router_queue(svc) == []
 
         r2 = svc.poll_feishu_once()
         assert r2["duplicates"] == 3 and r2["messages"] == 0, r2
@@ -1744,10 +1741,19 @@ def test_feishu_larkbridge_adapter_polls_and_manages_topics(tmp_path, monkeypatc
             svc.store.update_topic(topic["topic_id"], last_active_at="2000-01-01T00:00:00")
         r3 = svc.poll_feishu_once()
         assert r3["handed"] == 3, r3
-        queue = _router_queue(svc)
-        assert len(queue) == 2
-        assert {b["topic_id"] for b in queue} == {t["topic_id"] for t in topics}
-        assert {len(b["messages"]) for b in queue} == {1, 2}
+        threads = svc.list_threads(sup["super_id"])
+        assert len(threads) == 2
+        assert {t["source"] for t in threads} == {"feishu"}
+        req_events = [e for e in svc.list_events(sup["super_id"])
+                      if e["type"] == "routing_request"]
+        assert len(req_events) == 2
+        assert {e["payload"].get("thread_id") for e in req_events} == {
+            t["thread_id"] for t in threads}
+        thread_for_c1 = next(t for t in threads
+                             if (t.get("channel_ref") or {}).get("chat_id") == "c1")
+        msgs = svc.get_thread(thread_for_c1["thread_id"])["messages"]
+        assert {m["disposition"] for m in msgs} == {"needs_routing"}
+        assert {m["external_msg_id"] for m in msgs} == {"m1", "m2"}
     finally:
         svc.close()
 
@@ -2227,11 +2233,6 @@ def _pending_messages(svc):
     return messages
 
 
-def _router_queue(svc):
-    state = svc.store.get_adapter_state("topic_router", "queue") or {}
-    return list(state.get("items") or [])
-
-
 def _all_topics(svc, super_id):
     return svc.store.list_topics(super_id=super_id, limit=5000)
 
@@ -2281,11 +2282,18 @@ def test_feishu_normal_messages_wait_for_aggregate_window(tmp_path, monkeypatch)
               "sender": "alice", "text": "需求A", "trigger": "at_me"}
         res1 = svc.process_topic_messages(sid, [m1], now=base)
         assert res1["created"] == 1 and res1["handed"] == 0, res1
-        assert _router_queue(svc) == []
+        assert svc.list_threads(sid) == []
+        assert not svc.list_events(sid)
         assert svc.flush_topic_handoffs(sid, now=base + 200.0)["handed"] == 0
-        assert len(_router_queue(svc)) == 0
+        assert svc.list_threads(sid) == []
         assert svc.flush_topic_handoffs(sid, now=base + 310.0)["handed"] == 1
-        assert len(_router_queue(svc)) == 1
+        threads = svc.list_threads(sid)
+        assert len(threads) == 1
+        assert (threads[0].get("channel_ref") or {}).get("chat_id") == "c1"
+        events = [e for e in svc.list_events(sid) if e["type"] == "routing_request"]
+        assert len(events) == 1
+        assert events[0]["payload"]["thread_id"] == threads[0]["thread_id"]
+        assert "需求A" in events[0]["payload"]["text"]
     finally:
         svc.close()
 
@@ -2308,12 +2316,14 @@ def test_feishu_urgent_messages_close_immediately_and_stay_separate(tmp_path, mo
         r1 = svc.poll_feishu_once()
         assert r1["messages"] == 4 and r1["created"] == 2 and r1["ignored"] == 2, r1
         assert r1["handed"] == 1 and not r1["errors"], r1
-        queue = _router_queue(svc)
-        assert len(queue) == 1
-        assert queue[0]["urgent"] is True
-        assert [m["message_id"] for m in queue[0]["messages"]] == ["m_kw"]
         topics = _all_topics(svc, sup["super_id"])
         assert {t["chat_id"] for t in topics} == {"c1", "c4"}
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1 and events[0]["payload"]["urgent"] is True
+        assert events[0]["summary"].startswith("【紧急】")
+        assert events[0]["payload"]["external_msg_id"] == "m_kw"
+        assert "P0-登录失败" in events[0]["payload"]["text"]
     finally:
         svc.close()
 
@@ -2345,9 +2355,13 @@ def test_feishu_pending_buffer_persists_across_restart(tmp_path, monkeypatch):
             "sender": "alice", "text": "重启前普通消息", "trigger": "at_me"}], now=base + 50.0)
         assert dup["duplicates"] == 1, dup
         assert svc2.flush_topic_handoffs(sid, base + 320.0)["handed"] == 1
-        queue = _router_queue(svc2)
-        assert len(queue) == 1
-        assert queue[0]["messages"][0]["text"] == "重启前普通消息"
+        threads = svc2.list_threads(sid)
+        assert len(threads) == 1
+        msgs = svc2.get_thread(threads[0]["thread_id"])["messages"]
+        assert len(msgs) == 1 and msgs[0]["text"] == "重启前普通消息"
+        assert msgs[0]["disposition"] == "needs_routing"
+        events = [e for e in svc2.list_events(sid) if e["type"] == "routing_request"]
+        assert len(events) == 1
     finally:
         svc2.close()
 
@@ -2371,10 +2385,11 @@ def test_urgent_rules_are_configurable(tmp_path, monkeypatch):
         ]}, ensure_ascii=False), encoding="utf-8")
         r = svc.poll_feishu_once()
         assert r["messages"] == 4 and r["created"] == 4 and r["handed"] == 3, r
-        queue = _router_queue(svc)
-        assert len(queue) == 3
-        assert all(b["urgent"] for b in queue)
-        assert {m["message_id"] for b in queue for m in b["messages"]} == {
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 3
+        assert all(e["payload"]["urgent"] for e in events)
+        assert {e["payload"]["external_msg_id"] for e in events} == {
             "m_custom_sender", "m_custom_chat", "m_custom_kw"}
         assert len(_all_topics(svc, sup["super_id"])) == 4
     finally:
@@ -2405,7 +2420,7 @@ def test_build_digest_marks_urgent_events(tmp_path, monkeypatch):
         svc.close()
 
 
-def test_topic_router_deterministic_appends_to_existing_ticket(tmp_path, monkeypatch):
+def test_closed_topic_deterministic_appends_to_existing_ticket(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
@@ -2414,36 +2429,28 @@ def test_topic_router_deterministic_appends_to_existing_ticket(tmp_path, monkeyp
             sup["super_id"], title="手动工单", dispatch_policy="manual",
             thread_id=th["thread_id"])
         tid = ticket["ticket_id"]
-        svc.submit_closed_topics(sup["super_id"], [_topic_bundle(
+        n = svc.submit_closed_topics(sup["super_id"], [_topic_bundle(
             sup["super_id"], "c1:m1",
             [("m1", "alice", "第一条补充", True), ("m2", "bob", "第二条补充")],
             chat_name="研发群")])
-        assert len(_router_queue(svc)) == 1
-        res = svc.process_topic_router_once()
-        assert res["processed"] and res["mode"] == "deterministic", res
-        assert res["agent_called"] is False and res["routed_tickets"] == [tid]
+        assert n == 1
         t = svc.get_ticket(tid)
         assert {i["text"] for i in t["inputs"]} == {"第一条补充", "第二条补充"}
         assert len([h for h in t["history"] if h["kind"] == "thread_input"]) == 2
         assert len(svc.get_thread(th["thread_id"])["messages"]) == 2
         assert not svc.list_events(sup["super_id"])
-        assert _router_queue(svc) == []
 
         svc.submit_closed_topics(sup["super_id"], [_topic_bundle(
             sup["super_id"], "c1:m1",
             [("m1", "alice", "第一条补充", True), ("m2", "bob", "第二条补充")],
             chat_name="研发群")])
-        res2 = svc.process_topic_router_once()
-        assert res2["processed"] and res2["mode"] == "deterministic", res2
         assert len(svc.get_ticket(tid)["inputs"]) == 2
         assert len(svc.get_thread(th["thread_id"])["messages"]) == 2
         assert not svc.list_events(sup["super_id"])
     finally:
         svc.close()
 
-
-
-def test_topic_router_waiting_confirmation_appends_silently(tmp_path, monkeypatch):
+def test_closed_topic_waiting_confirmation_appends_silently(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
@@ -2460,8 +2467,6 @@ def test_topic_router_waiting_confirmation_appends_silently(tmp_path, monkeypatc
             sup["super_id"], "c2:m1",
             [("m1", "alice", "补充口径A", True), ("m2", "bob", "补充口径B")],
             chat_name="确认群")])
-        res = svc.process_topic_router_once()
-        assert res["processed"] and res["mode"] == "deterministic", res
         t = svc.get_ticket(tid)
         assert t["status"] == "waiting_human"
         assert t["waiting_on"] == "human" and t["open_question"] == question
@@ -2472,20 +2477,15 @@ def test_topic_router_waiting_confirmation_appends_silently(tmp_path, monkeypatc
         svc.submit_closed_topics(sup["super_id"], [_topic_bundle(
             sup["super_id"], "c2:m1", [("m3", "carol", "补充口径C", True)],
             chat_name="确认群")])
-        res2 = svc.process_topic_router_once()
-        assert res2["processed"] and res2["mode"] == "deterministic", res2
         t = svc.get_ticket(tid)
         assert t["status"] == "waiting_human" and t["open_question"] == question
         assert {i["text"] for i in t["inputs"]} == {
             "补充口径A", "补充口径B", "补充口径C"}
         assert not svc.list_events(sup["super_id"])
-        assert _router_queue(svc) == []
     finally:
         svc.close()
 
-
-
-def test_topic_router_urgent_bundle_appends_without_superagent_events(tmp_path, monkeypatch):
+def test_closed_topic_urgent_bundle_appends_without_superagent_events(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
@@ -2515,10 +2515,6 @@ def test_topic_router_urgent_bundle_appends_without_superagent_events(tmp_path, 
                  "text": "P0-手动群故障", "urgent": True, "trigger": "urgent"},
             ], chat_name="手动群", urgent=True),
         ])
-        res1 = svc.process_topic_router_once()
-        res2 = svc.process_topic_router_once()
-        assert res1["processed"] and res2["processed"], (res1, res2)
-        assert res1["mode"] == "deterministic" and res2["mode"] == "deterministic"
         confirm = svc.get_ticket(cid)
         assert confirm["status"] == "waiting_human"
         assert {i["text"] for i in confirm["inputs"]} == {
@@ -2526,60 +2522,51 @@ def test_topic_router_urgent_bundle_appends_without_superagent_events(tmp_path, 
         manual = svc.get_ticket(mid)
         assert {i["text"] for i in manual["inputs"]} == {"P0-手动群故障"}
         assert not svc.list_events(sup["super_id"])
-        assert _router_queue(svc) == []
     finally:
         svc.close()
 
-
-
-def test_topic_router_queue_persists_across_restart(tmp_path, monkeypatch):
+def test_routing_request_persists_across_restart(tmp_path, monkeypatch):
     svc1, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
-        th_manual = svc1.register_thread(
-            sup["super_id"], "feishu", "c5:m_manual_persist", title="手动群")
-        manual_ticket = svc1.create_ticket(
-            sup["super_id"], title="持久化手动", dispatch_policy="manual",
-            thread_id=th_manual["thread_id"])
-        th_confirm = svc1.register_thread(
-            sup["super_id"], "feishu", "c6:m_confirm_persist", title="确认群")
-        confirm_ticket = svc1.create_ticket(
-            sup["super_id"], title="持久化确认", dispatch_policy="confirm",
-            thread_id=th_confirm["thread_id"])
-        svc1.update_ticket(confirm_ticket["ticket_id"], status="waiting_human",
-                           waiting_on="human", open_question="确认执行工单「持久化确认」？")
         svc1.submit_closed_topics(sup["super_id"], [
             _topic_bundle(sup["super_id"], "c5:m_manual_persist",
-                          [("m_manual_persist", "alice", "重启前手动补充", True)],
+                          [("m_manual_persist", "alice", "重启前问题A", True)],
                           chat_name="手动群"),
             _topic_bundle(sup["super_id"], "c6:m_confirm_persist",
-                          [("m_confirm_persist", "bob", "重启前确认补充", True)],
+                          [("m_confirm_persist", "bob", "重启前问题B", True)],
                           chat_name="确认群"),
         ])
-        assert len(_router_queue(svc1)) == 2
-        assert not svc1.list_events(sup["super_id"])
+        events = [e for e in svc1.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 2
+        assert len(svc1.list_threads(sup["super_id"])) == 2
     finally:
         svc1.close()
 
     svc2, _log_path2 = _make_service(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
-        assert len(_router_queue(svc2)) == 2
-        res1 = svc2.process_topic_router_once()
-        res2 = svc2.process_topic_router_once()
-        assert res1["processed"] and res2["processed"], (res1, res2)
-        assert svc2.get_ticket(manual_ticket["ticket_id"])["inputs"][0]["text"] ==             "重启前手动补充"
-        confirm = svc2.get_ticket(confirm_ticket["ticket_id"])
-        assert confirm["status"] == "waiting_human"
-        assert "重启前确认补充" in {i["text"] for i in confirm["inputs"]}
-        assert _router_queue(svc2) == []
-        assert not svc2.list_events(sup["super_id"])
+        events = [e for e in svc2.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 2
+        threads = svc2.list_threads(sup["super_id"])
+        assert len(threads) == 2
+        th = next(t for t in threads if t["external_id"] == "c5:m_manual_persist")
+        msgs = svc2.get_thread(th["thread_id"])["messages"]
+        assert len(msgs) == 1 and msgs[0]["disposition"] == "needs_routing"
+        routed = svc2.route_thread_message(
+            th["thread_id"], "m_manual_persist",
+            new_ticket={"title": "[待确认] 重启前问题A", "kind": "task",
+                        "summary": "重启前问题A", "dispatch_policy": "confirm"})
+        assert routed["disposition"] == "routed"
+        tid = routed["target_ticket_id"]
+        assert svc2.get_ticket(tid)["inputs"][0]["text"] == "重启前问题A"
+        assert svc2.get_thread(th["thread_id"])["messages"][0]["disposition"] == "routed"
     finally:
         svc2.close()
 
-
-
-def test_topic_router_auto_ticket_inputs_wait_for_close_before_dispatch(tmp_path, monkeypatch):
+def test_closed_topic_auto_ticket_inputs_dispatch_to_same_worker(tmp_path, monkeypatch):
     svc, log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
@@ -2600,16 +2587,11 @@ def test_topic_router_auto_ticket_inputs_wait_for_close_before_dispatch(tmp_path
             sup["super_id"], "c7:m_auto_1",
             [("m_auto_1", "alice", "补充一", True), ("m_auto_2", "bob", "补充二")],
             chat_name="自动群")])
-        stats2 = svc._dispatcher_once(force=True)
-        assert not stats2["dispatched"], stats2
-        assert svc.get_ticket(tid)["dispatch_attempts"] == 1
-
-        res = svc.process_topic_router_once()
-        assert res["processed"] and res["mode"] == "deterministic", res
         assert not [e for e in svc.list_events(sup["super_id"])
                     if e["type"] == "ticket_input"]
-        stats3 = svc._dispatcher_once(force=True)
-        assert len(stats3["dispatched"]) == 1
+        stats2 = svc._dispatcher_once(force=True)
+        assert len(stats2["dispatched"]) == 1
+        assert stats2["dispatched"][0]["worker_id"] == wid
         _wait_until(lambda: svc.get_ticket(tid)["dispatch_attempts"] == 2,
                     desc="followup auto dispatch counted")
         _wait_until(lambda: any(
@@ -2620,8 +2602,6 @@ def test_topic_router_auto_ticket_inputs_wait_for_close_before_dispatch(tmp_path
                     desc="followup auto ticket worker complete")
     finally:
         svc.close()
-
-
 
 def test_feishu_topic_triggers_and_same_topic_aggregation(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
@@ -2707,8 +2687,6 @@ def test_topic_cleanup_deletes_closed_ticket_and_overflow_oldest(tmp_path, monke
             "messages": [{"message_id": "mt", "sender": "alice", "text": "消息mt",
                           "urgent": False, "trigger": "at_me"}],
         }])
-        proc = svc.process_topic_router_once()
-        assert proc["processed"] and proc["mode"] == "deterministic", proc
         linked = svc.store.get_topic("tp-linked")
         assert linked["ticket_id"] == ticket["ticket_id"]
         assert linked["thread_ref_id"] == th["thread_id"]
@@ -2742,18 +2720,20 @@ def test_feishu_topic_idle_resets_on_new_message(tmp_path, monkeypatch):
         assert svc.flush_topic_handoffs(sid, now=base + 499.0)["handed"] == 0
         flush = svc.flush_topic_handoffs(sid, now=base + 510.0)
         assert flush["handed"] == 2, flush
-        queue = _router_queue(svc)
-        assert len(queue) == 1
-        assert [m["message_id"] for m in queue[0]["messages"]] == ["m1", "m2"]
+        events = [e for e in svc.list_events(sid) if e["type"] == "routing_request"]
+        assert len(events) == 1
+        threads = svc.list_threads(sid)
+        assert len(threads) == 1
+        msgs = svc.get_thread(threads[0]["thread_id"])["messages"]
+        assert [m["external_msg_id"] for m in msgs] == ["m1", "m2"]
     finally:
         svc.close()
 
 
 
-def test_topic_router_new_topic_uses_independent_agent_session(tmp_path, monkeypatch):
+def test_closed_topic_new_topic_routes_via_main_superagent_and_dispatcher(tmp_path, monkeypatch):
     svc, log_path, sup = _create(
-        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        router_agent_enabled=False)
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
         assert not svc.list_events(sup["super_id"])
         svc.submit_closed_topics(sup["super_id"], [_topic_bundle(
@@ -2761,77 +2741,71 @@ def test_topic_router_new_topic_uses_independent_agent_session(tmp_path, monkeyp
             [("m_new1", "alice", "新话题一", True),
              ("m_new2", "bob", "补充说明")],
             chat_name="研发群", trigger="at_me")])
-        assert len(_router_queue(svc)) == 1
-        res = svc.process_topic_router_once()
-        assert res["processed"] and res["mode"] == "router_agent", res
-        assert res["agent_called"] is True
         thread = svc.store.find_thread_by_external(
             sup["super_id"], "feishu", "c9:m_new1")
         assert thread is not None
         msgs = svc.store.list_thread_messages(thread["thread_id"])
         assert [m["external_msg_id"] for m in msgs] == ["m_new1", "m_new2"]
-        assert not svc.list_events(sup["super_id"])
-        logs = _read_log(str(log_path))
-        router_prompts = [r for r in logs if r.get("type") == "prompt"
-                          and "[Topic Router Task]" in (r.get("text") or "")]
-        assert len(router_prompts) == 1
-        fallback_tickets = [t for t in svc.list_tickets(sup["super_id"])
-                            if t.get("dispatch_policy") == "confirm"
-                            and str(t.get("title") or "").startswith("[待确认]")]
-        assert len(fallback_tickets) == 1
-        p1 = router_prompts[0]
-        assert "Superagent Router" in p1["text"]
-        assert "route_thread_message" in p1["text"]
-        assert f"thread_id: {thread['thread_id']}" in p1["text"]
-        assert "c9:m_new1" not in p1["text"] and "新话题一" not in p1["text"]
-        session_state = svc.store.get_adapter_state("topic_router", "session")
-        assert session_state and session_state["conversation_id"] == p1["sessionId"]
+        assert {m["disposition"] for m in msgs} == {"needs_routing"}
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["thread_id"] == thread["thread_id"]
+        assert set(payload["external_msg_ids"]) == {"m_new1", "m_new2"}
+        digest = svc._build_digest(sup, events)
+        assert "type=routing_request" in digest and thread["thread_id"] in digest
 
-        svc.submit_closed_topics(sup["super_id"], [_topic_bundle(
-            sup["super_id"], "c9:m_new3", [("m_new3", "carol", "另一个话题", True)],
-            chat_name="研发群", trigger="at_me")])
-        res2 = svc.process_topic_router_once()
-        assert res2["processed"] and res2["mode"] == "router_agent", res2
-        logs2 = _read_log(str(log_path))
-        router_prompts = [r for r in logs2 if r.get("type") == "prompt"
-                          and "[Topic Router Task]" in (r.get("text") or "")]
-        assert len(router_prompts) == 2
-        assert router_prompts[1]["sessionId"] == p1["sessionId"]
-        assert "规则提醒" in router_prompts[1]["text"]
-        assert not svc.list_events(sup["super_id"])
-        assert _router_queue(svc) == []
+        # 主 Superagent 执行路由：咨询建 auto 工单，同话题其余消息追加到同一工单
+        routed = svc.route_thread_message(
+            thread["thread_id"], "m_new1",
+            new_ticket={"title": "[咨询] 新话题一", "kind": "question",
+                        "summary": "新话题一", "workflow": "",
+                        "instructions": "只查证并回答，不要修改代码或文档。",
+                        "dispatch_policy": "auto", "source": "feishu",
+                        "requester": "alice"})
+        tid = routed["target_ticket_id"]
+        routed2 = svc.route_thread_message(
+            thread["thread_id"], "m_new2", ticket_id=tid)
+        assert routed2["target_ticket_id"] == tid
+        t = svc.get_ticket(tid)
+        assert t["dispatch_policy"] == "auto"
+        assert {i["text"] for i in t["inputs"]} == {"新话题一", "补充说明"}
+
+        # 进程 Dispatcher 取到工单直接派给 worker
+        stats = svc._dispatcher_once(force=True)
+        assert any(x["ticket_id"] == tid for x in stats["dispatched"]), stats
+        wid = svc.store.list_ticket_workers(tid)[0]["worker_id"]
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "新话题一" in (r.get("text") or "")
+            and "补充说明" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="consultation worker prompt")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="consultation worker complete")
+        assert not any("[Topic Router Task]" in (r.get("text") or "")
+                       for r in _read_log(str(log_path)) if r.get("type") == "prompt")
     finally:
         svc.close()
 
-
-def test_topic_router_agent_failure_retries_then_falls_back_confirm(tmp_path, monkeypatch):
+def test_routing_request_not_duplicated_on_resubmit(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
-        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        router_agent_enabled=False, router_agent_max_attempts=2)
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
-        def boom(*a, **k):
-            raise RuntimeError("acp down")
-        monkeypatch.setattr(svc, "_invoke_router_turn", boom)
-        svc.submit_closed_topics(sup["super_id"], [_topic_bundle(
+        bundle = _topic_bundle(
             sup["super_id"], "c8:m_fail",
             [("m_fail", "alice", "FAIL_PROMPT 无法自动路由", True)],
-            chat_name="问题群", trigger="at_me")])
-        res1 = svc.process_topic_router_once()
-        assert res1["processed"] is False and res1["attempts"] == 1, res1
-        state = svc.store.get_adapter_state("topic_router", "queue")
-        state["items"][0]["next_retry_at"] = 0
-        svc.store.set_adapter_state("topic_router", "queue", state)
-        res2 = svc.process_topic_router_once()
-        assert res2["processed"] is False and res2["attempts"] == 2, res2
-        assert _router_queue(svc) == []
-        ticket = [t for t in svc.list_tickets(sup["super_id"])
-                  if t["title"].startswith("[待确认]")][0]
-        assert ticket["dispatch_policy"] == "confirm"
-        detail = svc.get_ticket(ticket["ticket_id"])
-        assert any("无法自动路由" in (i["text"] or "") for i in detail["inputs"])
+            chat_name="问题群", trigger="at_me")
+        svc.submit_closed_topics(sup["super_id"], [bundle])
+        svc.submit_closed_topics(sup["super_id"], [bundle])
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1
+        threads = svc.list_threads(sup["super_id"])
+        assert len(threads) == 1
+        msgs = svc.get_thread(threads[0]["thread_id"])["messages"]
+        assert len(msgs) == 1 and msgs[0]["disposition"] == "needs_routing"
     finally:
         svc.close()
-
 
 def test_topic_agent_output_parsing(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
@@ -2852,10 +2826,9 @@ def test_topic_agent_output_parsing(tmp_path, monkeypatch):
         svc.close()
 
 
-def test_list_pending_actions_and_router_tick(tmp_path, monkeypatch):
+def test_list_pending_actions_summary(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
-        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        router_agent_enabled=False, router_tick_interval_sec=1800.0)
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
         sid = sup["super_id"]
         ticket = svc.create_ticket(sid, title="等确认工单", dispatch_policy="confirm")
@@ -2872,124 +2845,47 @@ def test_list_pending_actions_and_router_tick(tmp_path, monkeypatch):
         assert pending["tickets"][0]["open_question"] == "确认执行？"
         assert [w["worker_id"] for w in pending["workers"]] == ["w-attn"]
         assert [w["worker_id"] for w in pending["failed_workers"]] == ["w-fail"]
-
-        assert svc._maybe_enqueue_router_tick() == 1
-        assert svc._maybe_enqueue_router_tick() == 0
-        assert _router_queue(svc)[0]["kind"] == "router_tick"
-        prompts = []
-
-        def fake_turn(sup_obj, prompt, session, conversation_id):
-            prompts.append(prompt)
-            return {"result": '{"notify": true, "summary": "有 1 张待确认工单：等确认工单"}',
-                    "session_id": "conv-router-a"}
-
-        monkeypatch.setattr(svc, "_invoke_router_turn", fake_turn)
-        res = svc.process_topic_router_once()
-        assert res["processed"] and res["notify"] is True, res
-        assert "定时巡检（Router Tick）" in prompts[0]
-        assert "[Topic Router Tick Task]" in prompts[0]
-        events = svc.list_events(sid)
-        assert len(events) == 1 and events[0]["type"] == "router_tick"
-        assert "等确认工单" in events[0]["summary"]
-
-        svc.store.set_adapter_state("topic_router", "tick", {"last_tick_at": 0})
-        assert svc._maybe_enqueue_router_tick() == 1
-        monkeypatch.setattr(
-            svc, "_invoke_router_turn",
-            lambda *a, **k: {"result": '{"notify": false, "summary": ""}',
-                             "session_id": "conv-router-a"})
-        res2 = svc.process_topic_router_once()
-        assert res2["processed"] and res2["notify"] is False, res2
-        assert len(svc.list_events(sid)) == 1
-
-        svc.store.set_adapter_state("topic_router", "tick", {"last_tick_at": 0})
-        assert svc._maybe_enqueue_router_tick() == 1
-
-        def boom(*a, **k):
-            raise RuntimeError("acp down")
-
-        monkeypatch.setattr(svc, "_invoke_router_turn", boom)
-        res3 = svc.process_topic_router_once()
-        assert res3["processed"] and res3["notify"] is True, res3
-        assert res3.get("fallback") is True
-        assert len(svc.list_events(sid)) == 2
     finally:
         svc.close()
 
-
-def test_router_unknown_event_notifies_superagent(tmp_path, monkeypatch):
+def test_worker_completion_finalizes_ticket_and_emits_event(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
-        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        router_agent_enabled=False)
-    try:
-        svc.store.set_adapter_state("topic_router", "queue", {"items": [{
-            "bundle_id": "u1", "kind": "mystery_event",
-            "super_id": sup["super_id"], "summary": "未知事件内容",
-        }]})
-        res = svc.process_topic_router_once()
-        assert res["processed"] and res["mode"] == "unknown_event_fallback", res
-        events = svc.list_events(sup["super_id"])
-        assert len(events) == 1 and events[0]["type"] == "router_unknown_event"
-        assert "未知事件内容" in events[0]["summary"]
-        assert _router_queue(svc) == []
-    finally:
-        svc.close()
-
-
-def test_runner_manages_worker_push_then_writes_ticket_and_notifies_superagent(tmp_path, monkeypatch):
-    svc, _log_path, sup = _create(
-        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        runner_enabled=True, runner_poll_interval_sec=3600.0)
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
     try:
         sid = sup["super_id"]
         ticket = svc.create_ticket(sid, title="问答任务", instructions="回答 A",
                                    dispatch_policy="manual")
         tid = ticket["ticket_id"]
         svc.store.create_worker(
-            "w-run1", sid, "问答任务", "请回答 A", "fake", str(tmp_path),
-            conversation_id="conv-r1", status="completed", ticket_id=tid)
-        svc.store.update_ticket(tid, status="working", active_worker_id="w-run1")
-        svc._on_worker_finalized("w-run1", "completed", "初始答案片段", "", "ref1")
-        assert svc.get_ticket(tid)["status"] == "working"
-        assert not [e for e in svc.list_events(sid) if e["type"] == "worker_completed"]
+            "w-det1", sid, "问答任务", "请回答 A", "fake", str(tmp_path),
+            conversation_id="conv-d1", status="completed", ticket_id=tid)
+        svc.store.update_ticket(tid, status="working", active_worker_id="w-det1")
+        emitted = svc._on_worker_finalized("w-det1", "completed", "答案完整", "", "ref1")
+        assert emitted is True
+        t = svc.get_ticket(tid)
+        assert t["status"] == "ready" and t["waiting_on"] == "human"
+        assert t["active_worker_id"] == ""
+        assert any(d.get("type") == "worker_result" and d.get("worker_id") == "w-det1"
+                   for d in t["deliverables"])
+        events = [e for e in svc.list_events(sid)
+                  if e["type"] == "worker_completed" and e["worker_id"] == "w-det1"]
+        assert len(events) == 1
+        assert events[0]["payload"]["ticket_id"] == tid
 
-        responses = [
-            json.dumps({"action": "continue", "message": "请补充关键结论"}),
-            json.dumps({"action": "done", "summary": "答案已完整",
-                        "deliverables": [{"type": "answer", "summary": "结论 A"}]}),
-        ]
-        calls = []
-
-        def fake_runner(ticket_obj, prompt):
-            calls.append(prompt)
-            return {"result": responses.pop(0)}
-
-        continued = []
-        monkeypatch.setattr(svc, "_invoke_runner_agent", fake_runner)
-        monkeypatch.setattr(svc, "continue_worker",
-                            lambda wid, prompt="": (continued.append((wid, prompt)) or
-                                                    {"ok": True, "worker_id": wid}))
-        res1 = svc.process_runner_once()
-        assert res1["processed"] and res1["action"] == "continue", res1
-        assert continued == [("w-run1", "请补充关键结论")]
-        assert svc.get_ticket(tid)["runner_pushes"] == 1
-        assert not [e for e in svc.list_events(sid) if e["type"] == "ticket_completed"]
-        assert "Worker 最近输出" in calls[0]
-
-        svc._on_worker_finalized("w-run1", "completed", "补充后的完整答案", "", "ref2")
-        res2 = svc.process_runner_once()
-        assert res2["processed"] and res2["action"] == "done", res2
-        ticket_after = svc.get_ticket(tid)
-        assert ticket_after["status"] == "ready"
-        assert ticket_after["waiting_on"] == "superagent"
-        assert any(d.get("type") == "result" and "答案已完整" in (d.get("summary") or "")
-                   for d in ticket_after["deliverables"])
-        events = svc.list_events(sid)
-        completed = [e for e in events if e["type"] == "ticket_completed"]
-        assert len(completed) == 1
-        assert completed[0]["payload"]["ticket_id"] == tid
-        assert "答案已完整" in completed[0]["payload"]["summary"]
-        assert not [e for e in events if e["type"] == "worker_completed"]
+        t2 = svc.create_ticket(sid, title="失败任务", dispatch_policy="manual")
+        tid2 = t2["ticket_id"]
+        svc.store.create_worker(
+            "w-det2", sid, "失败任务", "FAIL_PROMPT", "fake", str(tmp_path),
+            conversation_id="conv-d2", status="failed", ticket_id=tid2)
+        svc.store.update_ticket(tid2, status="working", active_worker_id="w-det2")
+        svc._on_worker_finalized("w-det2", "failed", "", "boom", "ref2")
+        t2_after = svc.get_ticket(tid2)
+        assert t2_after["status"] == "failed" and t2_after["waiting_on"] == "human"
+        assert "boom" in t2_after["open_question"]
+        failed_events = [e for e in svc.list_events(sid)
+                         if e["type"] == "worker_failed" and e["worker_id"] == "w-det2"]
+        assert len(failed_events) == 1
+        assert failed_events[0]["payload"]["ticket_id"] == tid2
     finally:
         svc.close()
 
@@ -3066,13 +2962,12 @@ def test_ticket_outbound_actions_sent_by_feishu_adapter(tmp_path, monkeypatch):
 def test_topic_retention_and_resume_original_worker_on_new_input(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        topic_agent_enabled=False, runner_enabled=True,
-        runner_poll_interval_sec=3600.0,
+        topic_agent_enabled=False,
         adapter_aggregate_window_sec=0.0, topic_resolved_retention_sec=3600.0)
     try:
         sid = sup["super_id"]
         th = svc.register_thread(sid, "feishu", "tp-reopen", title="续聊话题")
-        ticket = svc.create_ticket(sid, title="原任务", dispatch_policy="manual",
+        ticket = svc.create_ticket(sid, title="原任务", dispatch_policy="auto",
                                    thread_id=th["thread_id"])
         tid = ticket["ticket_id"]
         svc.store.create_worker(
@@ -3095,23 +2990,23 @@ def test_topic_retention_and_resume_original_worker_on_new_input(tmp_path, monke
                                     dispatched=False)
         svc.store.update_topic("tp-reopen", status="active",
                                last_active_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
-        monkeypatch.setattr(svc, "process_runner_once",
-                            lambda now=None: {"processed": False, "reason": "test"})
         flush = svc.flush_topic_handoffs(sid)
         assert flush["handed"] == 1, flush
-        proc = svc.process_topic_router_once()
-        assert proc["processed"] and proc["mode"] == "deterministic", proc
         ticket_after = svc.get_ticket(tid)
-        assert ticket_after["status"] == "working"
-        assert ticket_after["waiting_on"] == "runner"
+        assert ticket_after["status"] == "open"
         assert "继续问一下" in {i["text"] for i in ticket_after["inputs"]}
-        job = svc.store.claim_due_runner_job(now=time.time() + 5)
-        assert job is not None
-        assert job["reason"] == "thread_input" and job["worker_id"] == "w-re1"
-        assert job["ticket_id"] == tid
+
+        continued = []
+        monkeypatch.setattr(
+            svc, "continue_worker",
+            lambda wid, prompt="": (continued.append((wid, prompt)) or
+                                    {"ok": True, "worker_id": wid}))
+        stats = svc._dispatcher_once(force=True)
+        assert any(x["ticket_id"] == tid and x["worker_id"] == "w-re1"
+                   for x in stats["dispatched"]), stats
+        assert [wid for wid, _ in continued] == ["w-re1"]
     finally:
         svc.close()
-
 
 def test_cleanup_keeps_topic_while_outbound_pending(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(

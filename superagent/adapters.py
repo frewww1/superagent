@@ -4,8 +4,8 @@
 - 飞书适配器只负责话题聚合管理：取数、游标、去重、触发识别、同话题归并、
   5 分钟静默关闭，并通过 service.submit_closed_topics 把关闭的话题包移交给下一层；
 - 适配器不创建工单、不判定路由事件、不直接唤醒主 superagent；
-- Topic Router 层（service 内部独立后台 agent 会话）负责话题的路由规则与建单/追加；
-- 工单派发由 daemon 内的 Dispatcher 循环负责。
+- 主 Superagent 收到 routing_request 事件后按技能执行话题路由（建单/追加）；
+- 工单派发由 daemon 内的 Dispatcher 循环负责，直接交给 worker 执行。
 """
 import hashlib
 import json
@@ -429,7 +429,7 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
 class FeishuWorkHubAdapter:
     """飞书适配器（取数/过滤/协议解析）：把新消息交给 Topic 层做话题归属管理。
 
-    话题聚合、LLM 归属判定、持久化、5 分钟静默交 Router、清理都在 Topic 层完成；
+    话题聚合、LLM 归属判定、持久化、5 分钟静默交主 Superagent、清理都在 Topic 层完成；
     适配器不持有话题状态，也不产生工单/事件。
     """
 

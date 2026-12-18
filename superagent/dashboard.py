@@ -56,7 +56,7 @@ TICKET_UI_HTML = r"""<!doctype html>
     <div class="toolbar" id="statusFilter"></div>
     <div style="overflow:auto">
       <table>
-        <thead><tr><th>ID</th><th>标题</th><th>状态</th><th>策略</th><th>Runner/woker</th><th>外发</th><th>摘要</th><th>更新时间</th></tr></thead>
+        <thead><tr><th>ID</th><th>标题</th><th>状态</th><th>策略</th><th>Worker</th><th>外发</th><th>摘要</th><th>更新时间</th></tr></thead>
         <tbody id="ticketRows"></tbody>
       </table>
     </div>
@@ -217,7 +217,7 @@ async function openTicket(id){
         <dt>ticket_id</dt><dd><code>${esc(t.ticket_id)}</code></dd>
         <dt>策略/workflow</dt><dd>${esc(t.dispatch_policy||'-')} / ${esc(t.workflow||'-')}</dd>
         <dt>来源/requester</dt><dd>${esc(t.source||'-')} / ${esc(t.requester||'-')}</dd>
-        <dt>runner_pushes</dt><dd>${esc(t.runner_pushes||0)}</dd>
+        
         <dt>open_question</dt><dd>${esc(t.open_question||'-')}</dd>
         <dt>summary</dt><dd>${esc(t.summary||'-')}</dd>
         <dt>reply_target</dt><dd>${rt}</dd>

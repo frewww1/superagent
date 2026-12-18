@@ -56,11 +56,6 @@ class Config:
     changes_dir: str = ""
     router_skill: str = "superagent-router"
     superagent_agent: str = "superagent"
-    router_agent_enabled: bool = True
-    router_agent_acp_cli: str = ""
-    router_agent_poll_interval_sec: float = 1.0
-    router_agent_max_attempts: int = 3
-    router_tick_interval_sec: float = 1800.0
     topic_agent_enabled: bool = True
     topic_agent_acp_cli: str = ""
     topic_agent_max_batch: int = 30
@@ -77,11 +72,6 @@ class Config:
     topic_backfill_keep_per_chat: int = 200
     topic_backfill_retention_sec: float = 86400.0
     topic_backfill_max_total: int = 10000
-    runner_enabled: bool = True
-    runner_acp_cli: str = ""
-    runner_poll_interval_sec: float = 1.0
-    runner_max_pushes: int = 5
-    runner_max_attempts: int = 2
     outbound_enabled: bool = True
     outbound_poll_interval_sec: float = 2.0
     feishu_send_cli: str = "larkcli-plus"
@@ -150,14 +140,6 @@ class Config:
                 "SUPERAGENT_ROUTER_SKILL", "superagent-router").strip() or "superagent-router",
             superagent_agent=os.environ.get(
                 "SUPERAGENT_AGENT", "superagent").strip() or "superagent",
-            router_agent_enabled=_env_bool("SUPERAGENT_ROUTER_AGENT", True),
-            router_agent_acp_cli=os.environ.get(
-                "SUPERAGENT_ROUTER_AGENT_ACP_CLI", "").strip(),
-            router_agent_poll_interval_sec=_env_float(
-                "SUPERAGENT_ROUTER_AGENT_POLL_INTERVAL_SEC", 1.0),
-            router_agent_max_attempts=_env_int("SUPERAGENT_ROUTER_AGENT_MAX_ATTEMPTS", 3),
-            router_tick_interval_sec=_env_float(
-                "SUPERAGENT_ROUTER_TICK_INTERVAL_SEC", 1800.0),
             topic_agent_enabled=_env_bool("SUPERAGENT_TOPIC_AGENT", True),
             topic_agent_acp_cli=os.environ.get(
                 "SUPERAGENT_TOPIC_AGENT_ACP_CLI", "").strip(),
@@ -186,12 +168,6 @@ class Config:
                 "SUPERAGENT_TOPIC_BACKFILL_RETENTION_SEC", 86400.0),
             topic_backfill_max_total=_env_int(
                 "SUPERAGENT_TOPIC_BACKFILL_MAX_TOTAL", 10000),
-            runner_enabled=_env_bool("SUPERAGENT_RUNNER", True),
-            runner_acp_cli=os.environ.get("SUPERAGENT_RUNNER_ACP_CLI", "").strip(),
-            runner_poll_interval_sec=_env_float(
-                "SUPERAGENT_RUNNER_POLL_INTERVAL_SEC", 1.0),
-            runner_max_pushes=_env_int("SUPERAGENT_RUNNER_MAX_PUSHES", 5),
-            runner_max_attempts=_env_int("SUPERAGENT_RUNNER_MAX_ATTEMPTS", 2),
             outbound_enabled=_env_bool("SUPERAGENT_OUTBOUND", True),
             outbound_poll_interval_sec=_env_float(
                 "SUPERAGENT_OUTBOUND_POLL_INTERVAL_SEC", 2.0),
