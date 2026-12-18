@@ -67,10 +67,18 @@ def _run_cli(command: str, args: list[str], timeout: float = 120.0,
     env["MSYS_NO_PATHCONV"] = "1"
     if extra_env:
         env.update(extra_env)
+    run_kwargs = {
+        "capture_output": True, "text": True,
+        "encoding": "utf-8", "errors": "replace", "timeout": timeout, "env": env,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        run_kwargs["startupinfo"] = startupinfo
     try:
-        proc = subprocess.run(
-            base + list(args), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout, env=env)
+        proc = subprocess.run(base + list(args), **run_kwargs)
     except Exception as e:
         raise AdapterError(f"run CLI failed: {e}") from e
     stdout = proc.stdout or ""
@@ -150,7 +158,8 @@ class FeishuWorkHubAdapter:
             "last_poll_at": _iso_local(datetime.now().astimezone()),
         })
 
-    def _ingest_item(self, item: dict, stats: dict) -> None:
+    def _ingest_item(self, item: dict, stats: dict,
+                     pending_events: list[dict]) -> None:
         if not isinstance(item, dict):
             return
         if item.get("deleted"):
@@ -183,12 +192,19 @@ class FeishuWorkHubAdapter:
         if thread_id:
             channel_ref["thread_id"] = thread_id
         try:
+            sender = from_name or from_id or "feishu"
             result = self.service.handle_source_message(
                 super_id=self.super_id, source="feishu",
                 external_id=external_id, title=thread_title,
                 channel_ref=channel_ref, text=text,
-                sender=from_name or from_id or "feishu",
-                external_msg_id=message_id)
+                sender=sender,
+                external_msg_id=message_id, emit_events=False)
+            if not result.get("duplicate"):
+                pending_events.append({
+                    "result": result, "source": "feishu", "sender": sender,
+                    "text": text, "external_msg_id": message_id,
+                    "external_refs": None,
+                })
             stats["messages"] += 1
             if result.get("duplicate"):
                 stats["duplicates"] += 1
@@ -218,6 +234,7 @@ class FeishuWorkHubAdapter:
         else:
             since = max(0, int(saved) - int(self.overlap))
         next_since = since
+        pending_events: list[dict] = []
         for _ in range(100):
             res = _run_cli(self.cli, [
                 "events", "--since", str(int(since)), "--limit", "200", "--json",
@@ -233,12 +250,14 @@ class FeishuWorkHubAdapter:
             except Exception:
                 page_next = int(next_since)
             for item in items:
-                self._ingest_item(item, stats)
+                self._ingest_item(item, stats, pending_events)
             if page_next > next_since:
                 next_since = page_next
             if not has_more or not items or page_next <= since:
                 break
             since = page_next
+        if pending_events:
+            self.service.emit_source_events(self.super_id, pending_events)
         self._save_cursor(next_since)
         return next_since
 
@@ -354,6 +373,7 @@ class MeegleAdapter:
             return stats
         entries = self._group_workitems(raw_items)
         stats["items"] = len(entries)
+        pending_events: list[dict] = []
         for entry in entries:
             project_key = entry["project_key"]
             wid = entry["work_item_id"]
@@ -392,6 +412,7 @@ class MeegleAdapter:
             except Exception:
                 existing_ticket_id = ""
             external_id = f"workitem:{project_key}:{wid}"
+            external_msg_id = f"meegle:{project_key}:{wid}:{sig[:16]}"
             try:
                 result = self.service.handle_source_message(
                     super_id=self.super_id, source="meegle",
@@ -399,8 +420,15 @@ class MeegleAdapter:
                     channel_ref={"type": "meegle", "project_key": project_key,
                                  "work_item_id": wid},
                     text=text, sender="meegle",
-                    external_msg_id=f"meegle:{project_key}:{wid}:{sig[:16]}",
-                    ticket_id=existing_ticket_id, external_refs=refs)
+                    external_msg_id=external_msg_id,
+                    ticket_id=existing_ticket_id, external_refs=refs,
+                    emit_events=False)
+                if not result.get("duplicate"):
+                    pending_events.append({
+                        "result": result, "source": "meegle", "sender": "meegle",
+                        "text": text, "external_msg_id": external_msg_id,
+                        "external_refs": refs,
+                    })
                 stats["events"] += 1
                 if result.get("duplicate"):
                     stats["duplicates"] += 1
@@ -415,6 +443,12 @@ class MeegleAdapter:
             except Exception as e:
                 stats["errors"].append({"work_item_id": wid, "error": str(e)})
                 logger.warning("meegle adapter ingest failed (%s): %s", wid, e)
+        if pending_events:
+            try:
+                self.service.emit_source_events(self.super_id, pending_events)
+            except Exception as e:
+                stats["errors"].append({"stage": "events", "error": str(e)})
+                logger.warning("meegle adapter emit events failed: %s", e)
         self.store.set_adapter_state(self.name, "__status__", {
             "last_poll_at": _iso_local(datetime.now().astimezone()),
             "items": stats["items"], "events": stats["events"],
@@ -486,11 +520,11 @@ def start_adapter_threads(service) -> list:
         ("feishu", FeishuWorkHubAdapter,
          getattr(cfg, "feishu_adapter_enabled", False),
          getattr(cfg, "feishu_adapter_super_id", ""), "SUPERAGENT_FEISHU_SUPER_ID",
-         "feishu_adapter_poll_interval_sec", 60.0, 1.0, "_feishu_adapter"),
+         "feishu_adapter_poll_interval_sec", 300.0, 1.0, "_feishu_adapter"),
         ("meegle", MeegleAdapter,
          getattr(cfg, "meegle_adapter_enabled", False),
          getattr(cfg, "meegle_adapter_super_id", ""), "SUPERAGENT_MEEGLE_SUPER_ID",
-         "meegle_adapter_poll_interval_sec", 120.0, 5.0, "_meegle_adapter"),
+         "meegle_adapter_poll_interval_sec", 300.0, 5.0, "_meegle_adapter"),
     ):
         t = _start_loop(name, cls, enabled, configured, env_key, interval_attr,
                         default_interval, min_interval, attr_name)

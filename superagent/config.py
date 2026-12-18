@@ -57,7 +57,7 @@ class Config:
     router_skill: str = "superagent-router"
     superagent_agent: str = "superagent"
     feishu_adapter_enabled: bool = True
-    feishu_adapter_poll_interval_sec: float = 60.0
+    feishu_adapter_poll_interval_sec: float = 300.0
     feishu_adapter_initial_lookback_sec: float = 600.0
     feishu_adapter_overlap_sec: float = 2.0
     feishu_adapter_chat_refresh_sec: float = 600.0
@@ -67,7 +67,7 @@ class Config:
     feishu_adapter_ignore_names: str = "workhub"
     feishu_adapter_max_chats: int = 0
     meegle_adapter_enabled: bool = True
-    meegle_adapter_poll_interval_sec: float = 120.0
+    meegle_adapter_poll_interval_sec: float = 300.0
     meegle_adapter_cli: str = "meegle"
     meegle_adapter_super_id: str = ""
     meegle_adapter_action: str = "todo"
@@ -112,7 +112,7 @@ class Config:
                 "SUPERAGENT_AGENT", "superagent").strip() or "superagent",
             feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", True),
             feishu_adapter_poll_interval_sec=_env_float(
-                "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),
+                "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 300.0),
             feishu_adapter_initial_lookback_sec=_env_float(
                 "SUPERAGENT_FEISHU_INITIAL_LOOKBACK_SEC", 600.0),
             feishu_adapter_overlap_sec=_env_float(
@@ -127,7 +127,7 @@ class Config:
             feishu_adapter_max_chats=_env_int("SUPERAGENT_FEISHU_MAX_CHATS", 0),
             meegle_adapter_enabled=_env_bool("SUPERAGENT_MEEGLE_ADAPTER", True),
             meegle_adapter_poll_interval_sec=_env_float(
-                "SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC", 120.0),
+                "SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC", 300.0),
             meegle_adapter_cli=os.environ.get("SUPERAGENT_MEEGLE_CLI", "meegle"),
             meegle_adapter_super_id=os.environ.get("SUPERAGENT_MEEGLE_SUPER_ID", "").strip(),
             meegle_adapter_action=os.environ.get("SUPERAGENT_MEEGLE_ACTION", "todo").strip() or "todo",

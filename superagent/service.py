@@ -1639,8 +1639,12 @@ class SuperagentService:
                               text: str = "", sender: str = "",
                               external_msg_id: str = "", channel_ref: dict | None = None,
                               ticket_id: str = "", title: str = "",
-                              external_refs=None) -> dict:
-        """适配器入口：幂等入库并按规则路由；needs_routing/手动单会发事件唤醒 Superagent。"""
+                              external_refs=None, emit_events: bool = True) -> dict:
+        """适配器入口：幂等入库并按规则路由；needs_routing/手动单会发事件唤醒 Superagent。
+
+        emit_events=False 供适配器批量聚合时使用：先逐条落库路由，再调用
+        emit_source_events 将整轮消息合并成尽可能少的事件。
+        """
         sup = self._require_super(super_id or None)
         result = self.ingest_thread_message(
             super_id=sup["super_id"], source=source, external_id=external_id,
@@ -1648,38 +1652,140 @@ class SuperagentService:
             external_msg_id=external_msg_id, channel_ref=channel_ref,
             ticket_id=ticket_id, title=title)
         result["super_id"] = sup["super_id"]
-        if result.get("duplicate"):
-            return result
-        if result.get("disposition") == "needs_routing":
-            refs = self._normalize_external_refs(external_refs) if external_refs else []
-            detail_text = (f"来源={source or '-'} 话题={result.get('thread_id') or '-'} "
-                           f"发送者={sender or '-'}: {str(text or '')[:400]}")
-            msg_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
-            stored_msg_id = str(msg_obj.get("external_msg_id") or external_msg_id or "")
-            payload = {
-                "source": source, "thread_id": result.get("thread_id"),
-                "message_seq": result.get("message_seq"),
-                "external_msg_id": stored_msg_id, "sender": sender,
-                "text": str(text or "")[:2000],
-                "candidates": result.get("candidates") or [],
-                "external_refs": refs,
-                "details": detail_text,
-            }
-            self._emit_ticket_event(
-                sup["super_id"], "routing_request",
-                f"来源 {source or '-'} 收到待研判消息（话题 {result.get('thread_id') or '-'}）",
-                payload)
-        elif result.get("disposition") == "routed":
-            ticket = result.get("ticket") or {}
-            if ticket.get("dispatch_policy") == "manual":
-                self._emit_ticket_event(
-                    sup["super_id"], "ticket_input",
-                    f"工单 {ticket.get('ticket_id') or '-'} 收到新输入（手动派发）",
-                    {"ticket_id": ticket.get("ticket_id"), "thread_id": result.get("thread_id"),
-                     "details": f"来自话题 {result.get('thread_id')} 发送者 {sender or '-'}: "
-                                f"{str(text or '')[:400]}"})
+        if emit_events:
+            self._emit_source_events(sup["super_id"], [{
+                "result": result, "source": source, "sender": sender,
+                "text": text, "external_msg_id": external_msg_id,
+                "external_refs": external_refs,
+            }])
+        elif not result.get("duplicate") and result.get("disposition") == "routed":
             self._wake_dispatcher()
         return result
+
+    def emit_source_events(self, super_id: str | None, items: list[dict]) -> None:
+        """将一批 handle_source_message(emit_events=False) 结果合并后发出事件。"""
+        sup = self._require_super(super_id or None)
+        self._emit_source_events(sup["super_id"], items)
+
+    def _emit_source_events(self, super_id: str, items: list) -> None:
+        routing_payloads: list[dict] = []
+        manual_payloads: list[dict] = []
+        routed_any = False
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            result = item.get("result") if isinstance(item.get("result"), dict) else {}
+            if result.get("duplicate"):
+                continue
+            source = str(item.get("source") or "")
+            sender = str(item.get("sender") or "")
+            text = str(item.get("text") or "")
+            external_msg_id = str(item.get("external_msg_id") or "")
+            if result.get("disposition") == "needs_routing":
+                raw_refs = item.get("external_refs")
+                refs = self._normalize_external_refs(raw_refs) if raw_refs else []
+                detail_text = (f"来源={source or '-'} 话题={result.get('thread_id') or '-'} "
+                               f"发送者={sender or '-'}: {text[:400]}")
+                msg_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
+                stored_msg_id = str(msg_obj.get("external_msg_id") or external_msg_id or "")
+                routing_payloads.append({
+                    "source": source, "thread_id": result.get("thread_id"),
+                    "message_seq": result.get("message_seq"),
+                    "external_msg_id": stored_msg_id, "sender": sender,
+                    "text": text[:2000],
+                    "candidates": result.get("candidates") or [],
+                    "external_refs": refs,
+                    "details": detail_text,
+                })
+            elif result.get("disposition") == "routed":
+                routed_any = True
+                ticket = result.get("ticket") or {}
+                if ticket.get("dispatch_policy") == "manual":
+                    manual_payloads.append({
+                        "ticket_id": ticket.get("ticket_id"),
+                        "thread_id": result.get("thread_id"),
+                        "details": f"来自话题 {result.get('thread_id')} 发送者 {sender or '-'}: "
+                                   f"{text[:400]}",
+                    })
+        if routed_any:
+            self._wake_dispatcher()
+        if routing_payloads:
+            self._emit_routing_requests(super_id, routing_payloads)
+        if manual_payloads:
+            self._emit_manual_ticket_inputs(super_id, manual_payloads)
+
+    def _emit_routing_requests(self, super_id: str, payloads: list[dict]) -> None:
+        if len(payloads) == 1:
+            payload = payloads[0]
+            source = payload.get("source") or ""
+            self._emit_ticket_event(
+                super_id, "routing_request",
+                f"来源 {source or '-'} 收到待研判消息（话题 {payload.get('thread_id') or '-'}）",
+                payload)
+            return
+        source = str(payloads[0].get("source") or "")
+        thread_ids: list[str] = []
+        combined_refs: list = []
+        combined_candidates: list = []
+        detail_lines: list[str] = []
+        for idx, payload in enumerate(payloads, 1):
+            thread_id = str(payload.get("thread_id") or "")
+            if thread_id and thread_id not in thread_ids:
+                thread_ids.append(thread_id)
+            for ref in payload.get("external_refs") or []:
+                if ref not in combined_refs:
+                    combined_refs.append(ref)
+            for cand in payload.get("candidates") or []:
+                if cand not in combined_candidates:
+                    combined_candidates.append(cand)
+            msg_seq = payload.get("message_seq")
+            detail_lines.append(
+                f"#{idx} {payload.get('details') or ''} "
+                f"[thread={thread_id or '-'} "
+                f"msg={payload.get('external_msg_id') or '-'} "
+                f"seq={msg_seq if msg_seq is not None else '-'}]")
+        combined_text = "\n".join(
+            f"- [{p.get('thread_id') or '-'}/{p.get('external_msg_id') or '-'}] "
+            f"{p.get('sender') or '-'}: {p.get('text') or ''}"
+            for p in payloads)
+        payload = {
+            "source": source,
+            "count": len(payloads),
+            "thread_ids": thread_ids,
+            "thread_id": thread_ids[0] if len(thread_ids) == 1 else "",
+            "external_msg_ids": [p.get("external_msg_id") or "" for p in payloads],
+            "messages": payloads,
+            "text": combined_text[:4000],
+            "details": "\n".join(detail_lines),
+            "candidates": combined_candidates,
+            "external_refs": combined_refs,
+        }
+        self._emit_ticket_event(
+            super_id, "routing_request",
+            f"来源 {source or '-'} 收到 {len(payloads)} 条待研判消息"
+            f"（话题 {', '.join(thread_ids) or '-'}）",
+            payload)
+
+    def _emit_manual_ticket_inputs(self, super_id: str, payloads: list[dict]) -> None:
+        if len(payloads) == 1:
+            payload = payloads[0]
+            self._emit_ticket_event(
+                super_id, "ticket_input",
+                f"工单 {payload.get('ticket_id') or '-'} 收到新输入（手动派发）",
+                payload)
+            return
+        detail_lines = [f"#{idx} {p.get('details') or ''}"
+                        for idx, p in enumerate(payloads, 1)]
+        payload = {
+            "count": len(payloads),
+            "ticket_ids": [p.get("ticket_id") or "" for p in payloads],
+            "ticket_id": payloads[0].get("ticket_id") or "",
+            "items": payloads,
+            "details": "\n".join(detail_lines),
+        }
+        self._emit_ticket_event(
+            super_id, "ticket_input",
+            f"{len(payloads)} 张手动派发工单收到新输入", payload)
 
     # ------------------------------------------------------------------
     # 启动恢复：daemon 重启后接管 DB 中残留的在途 worker

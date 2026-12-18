@@ -4,6 +4,7 @@
 """
 import json
 import logging
+import os
 import queue
 import subprocess
 import threading
@@ -25,11 +26,18 @@ class AcpClient:
                  on_request: Optional[Callable[[str, dict], Any]] = None,
                  name: str = "acp"):
         self.name = name
-        self._proc = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, cwd=cwd, env=env, bufsize=1,
-            text=True, encoding="utf-8", errors="replace",
-        )
+        popen_kwargs = {
+            "stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE, "cwd": cwd, "env": env, "bufsize": 1,
+            "text": True, "encoding": "utf-8", "errors": "replace",
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+            startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+            popen_kwargs["startupinfo"] = startupinfo
+        self._proc = subprocess.Popen(argv, **popen_kwargs)
         self.pid = self._proc.pid
         self._write_lock = threading.Lock()
         self._pending_lock = threading.Lock()

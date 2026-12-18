@@ -1753,9 +1753,14 @@ def test_feishu_larkbridge_adapter_polls_all_chats_and_routes(tmp_path, monkeypa
         assert th1_full["messages"][0]["sender"] == "alice"
         assert th1_full["messages"][0]["text"] == "第一条需求消息"
         events = [e for e in svc.list_events(sup["super_id"]) if e["type"] == "routing_request"]
-        assert len(events) == 2
-        ev1 = [e for e in events if e["payload"].get("thread_id") == th1["thread_id"]][0]
-        assert "第一条需求消息" in ev1["payload"]["text"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["count"] == 2
+        assert set(payload["thread_ids"]) == {th1["thread_id"],
+                                              threads["c2:t9"]["thread_id"]}
+        assert {m["external_msg_id"] for m in payload["messages"]} == {"m1", "m2"}
+        assert "第一条需求消息" in payload["text"] and "私聊内容" in payload["text"]
+        assert "m1" in payload["details"] and "m2" in payload["details"]
 
         ticket = svc.create_ticket(
             sup["super_id"], title="实现需求", kind="requirement",
@@ -2067,3 +2072,153 @@ def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
         {"ok": True, "data_dir": str(tmp_path / "mcp-data")},
         str(tmp_path / "env-data"), "http://127.0.0.1:8765")
     assert bad["ok"] is False and "another data_dir" in bad["error"]
+
+
+def test_adapter_poll_intervals_default_to_five_minutes(monkeypatch):
+    defaults = Config()
+    assert defaults.feishu_adapter_poll_interval_sec == 300.0
+    assert defaults.meegle_adapter_poll_interval_sec == 300.0
+    for key in ("SUPERAGENT_FEISHU_POLL_INTERVAL_SEC",
+                "SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC"):
+        monkeypatch.delenv(key, raising=False)
+    cfg = Config.from_env()
+    assert cfg.feishu_adapter_poll_interval_sec == 300.0
+    assert cfg.meegle_adapter_poll_interval_sec == 300.0
+    monkeypatch.setenv("SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", "12")
+    monkeypatch.setenv("SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC", "34")
+    cfg2 = Config.from_env()
+    assert cfg2.feishu_adapter_poll_interval_sec == 12.0
+    assert cfg2.meegle_adapter_poll_interval_sec == 34.0
+
+
+def test_feishu_poll_aggregates_messages_and_keeps_per_message_routing(tmp_path, monkeypatch):
+    fake_cli = tmp_path / "fake_larkbridge_agg.py"
+    fixture = tmp_path / "feishu_agg_fixture.json"
+    fake_cli.write_text(
+        "import json, os, sys\n"
+        "d = json.load(open(os.environ['FAKE_FEISHU_AGG_FIXTURE'], encoding='utf-8'))\n"
+        "a = sys.argv[1:]\n"
+        "if a[:1] == ['status']:\n"
+        "    print(json.dumps({'ok': True, 'consentRequired': False,\n"
+        "        'consent': {'accepted': True}, 'logged_in': True, 'selfId': 'ou_self'}))\n"
+        "    sys.exit(0)\n"
+        "if a[:1] == ['events']:\n"
+        "    print(json.dumps({'items': d.get('items', []), 'nextSince': d.get('nextSince', 3000),\n"
+        "        'hasMore': False}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
+        encoding="utf-8")
+    monkeypatch.setenv("FAKE_FEISHU_AGG_FIXTURE", str(fixture))
+    monkeypatch.setenv("MSYS_NO_PATHCONV", "1")
+    cli = json.dumps([sys.executable, str(fake_cli)])
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False)
+
+    def msg(mid, chat_id, chat_name, from_id, from_name, content, thread_id=None):
+        return {"messageId": mid, "chatId": chat_id, "chatName": chat_name,
+                "chatType": 2, "fromId": from_id, "fromName": from_name,
+                "text": content, "textFull": content, "kind": "text",
+                "threadId": thread_id, "replyToId": None, "deleted": False}
+
+    try:
+        items = [
+            msg("m1", "c1", "研发群", "u_alice", "alice", "需求A"),
+            msg("m2", "c1", "研发群", "u_alice", "alice", "需求A补充"),
+            msg("m3", "c2", "私聊", "u_bob", "bob", "需求B", thread_id="t1"),
+        ]
+        fixture.write_text(json.dumps({"nextSince": 3000, "items": items},
+                                      ensure_ascii=False), encoding="utf-8")
+        r1 = svc.poll_feishu_once()
+        assert r1["messages"] == 3 and r1["needs_routing"] == 3 and not r1["errors"], r1
+        threads = {t["external_id"]: t for t in svc.list_threads(sup["super_id"])}
+        assert set(threads) == {"c1", "c2:t1"}
+        th1 = threads["c1"]["thread_id"]
+        assert len(svc.get_thread(th1)["messages"]) == 2
+
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["count"] == 3
+        assert set(payload["thread_ids"]) == {th1, threads["c2:t1"]["thread_id"]}
+        assert {m["external_msg_id"] for m in payload["messages"]} == {"m1", "m2", "m3"}
+        assert all(m.get("thread_id") and m.get("message_seq") is not None
+                   for m in payload["messages"])
+
+        # 聚合事件里的每条消息仍可按 route_thread_message 独立路由
+        ticket = svc.create_ticket(sup["super_id"], title="聚合处理",
+                                   dispatch_policy="manual", thread_id=th1)
+        tid = ticket["ticket_id"]
+        for msg_item in payload["messages"]:
+            routed = svc.route_thread_message(
+                msg_item["thread_id"], msg_item["external_msg_id"], ticket_id=tid)
+            assert routed["disposition"] == "routed"
+            assert routed["target_ticket_id"] == tid
+        t = svc.get_ticket(tid)
+        input_texts = [i["text"] for i in t["inputs"]]
+        assert any("需求A" == x for x in input_texts)
+        assert any("需求A补充" == x for x in input_texts)
+        assert any("需求B" == x for x in input_texts)
+
+        # 同一批消息再次轮询只计重复，不新增 routing_request 事件
+        r2 = svc.poll_feishu_once()
+        assert r2["duplicates"] == 3 and r2["needs_routing"] == 0, r2
+        events2 = [e for e in svc.list_events(sup["super_id"])
+                   if e["type"] == "routing_request"]
+        assert len(events2) == 1
+    finally:
+        svc.close()
+
+
+def test_meegle_poll_aggregates_changed_workitems_into_single_event(tmp_path, monkeypatch):
+    fake_cli = tmp_path / "fake_meegle_agg.py"
+    fixture = tmp_path / "meegle_agg_fixture.json"
+    fake_cli.write_text(
+        "import json, os, sys\n"
+        "d = json.load(open(os.environ['FAKE_MEEGLE_AGG_FIXTURE'], encoding='utf-8'))\n"
+        "a = sys.argv[1:]\n"
+        "if a[:2] == ['mywork', 'todo']:\n"
+        "    page = a[a.index('--page-num') + 1] if '--page-num' in a else '1'\n"
+        "    items = d.get('pages', {}).get(page, [])\n"
+        "    print(json.dumps({'list': items, 'total': len(items)}, ensure_ascii=False)); sys.exit(0)\n"
+        "print(json.dumps({'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
+        encoding="utf-8")
+    monkeypatch.setenv("FAKE_MEEGLE_AGG_FIXTURE", str(fixture))
+    cli = json.dumps([sys.executable, str(fake_cli)])
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False,
+        meegle_adapter_cli=cli, meegle_adapter_enabled=False,
+        meegle_adapter_notify_existing=False)
+
+    def item(wid, name, node_name, node_state):
+        return {
+            "project_key": "p1", "project_name": "Dragon",
+            "node_info": {"node_name": node_name, "node_state_key": node_state},
+            "work_item_info": {"work_item_id": wid, "work_item_name": name,
+                               "work_item_type_key": "story"},
+        }
+
+    try:
+        fixture.write_text(json.dumps({"pages": {"1": [
+            item(1001, "商队活动", "服务器开发", "n1"),
+            item(1002, "每日奖励", "服务器开发", "n1"),
+        ]}}, ensure_ascii=False), encoding="utf-8")
+        r1 = svc.poll_meegle_once()
+        assert r1["baselined"] == 2 and r1["events"] == 0, r1
+
+        fixture.write_text(json.dumps({"pages": {"1": [
+            item(1001, "商队活动", "测试中", "n2"),
+            item(1002, "每日奖励", "测试中", "n2"),
+        ]}}, ensure_ascii=False), encoding="utf-8")
+        r2 = svc.poll_meegle_once()
+        assert r2["events"] == 2 and r2["needs_routing"] == 2, r2
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["count"] == 2
+        assert {m["external_refs"][0]["id"] for m in payload["messages"]} == {"1001", "1002"}
+        assert "商队活动" in payload["details"] and "每日奖励" in payload["details"]
+    finally:
+        svc.close()

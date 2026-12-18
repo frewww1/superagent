@@ -148,7 +148,12 @@ def ensure_service(base_url: str | None = None, timeout: float = 20.0,
             if os.name == "nt":
                 kwargs["creationflags"] = (
                     getattr(subprocess, "DETACHED_PROCESS", 0)
-                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+                startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+                kwargs["startupinfo"] = startupinfo
             else:
                 kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **kwargs)
