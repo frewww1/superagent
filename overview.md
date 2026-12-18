@@ -1,0 +1,275 @@
+# Superagent 项目结构与设计文档
+
+> 本文件是 Superagent 的**设计文档**（比 `AGENTS.md` 深一层）。操作约束看 `AGENTS.md`，
+> 决策脉络看 `doc/技术抉择.md` 索引 → `notes/implemented/decision/` 的 ADR。
+
+## 一、项目概述
+
+Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和一个 Superagent 对话会话交互；服务通过 ACP 协议管理后台 worker 会话，并把 worker 完成/失败、工单待确认/新输入、外部话题待路由等事件汇总后主动注入主 Superagent 会话。
+
+核心闭环：
+
+1. 用户与主 Superagent 对话，提出需求或让主 Superagent 处理外部事件；
+2. 主 Superagent 通过 MCP 工具建工单/派发 worker；Dispatcher 按工单状态确定性派发；
+3. 飞书/Meegle 适配器把外部消息/单据变成话题/事件，经 Topic Agent 分类后交主 Superagent 路由成工单；
+4. Worker 完成后进程确定性回写工单并发事件，主 Superagent 通过工单外发（飞书）回复或继续/关闭；
+5. 服务不保存对话全文，只存关系、状态、结果标量、事件与游标；完整结果按需读 transcript 或 worker 结果字段。
+
+技术栈：Python 3.10+；核心服务仅标准库；MCP 工具依赖 `mcp>=1.0.0`；测试用 `pytest`；存储为 SQLite；外部交互通过 `larkbridge`（飞书取数）、`larkcli-plus`（飞书外发）、`meegle`（飞书项目待办）CLI 与 ACP CLI（默认 `buddycn`）完成。
+
+## 二、目录结构
+
+```
+superagent/
+  __init__.py / __main__.py
+  config.py      Config dataclass + from_env（唯一配置入口）
+  store.py       SQLite schema/迁移/DAO：superagents、workers、tickets、
+                 ticket_history、ticket_inputs、threads、thread_subscriptions、
+                 thread_messages、adapter_state、events、topics、topic_messages、
+                 topic_seen、topic_recent_messages（+ 遗留 runner_jobs）
+  service.py     SuperagentService：协调核心（约 3900 行）
+  acp_runner.py  ACP server 子进程启动、run_turn、permission 交互、超时取消
+  acp_client.py  ACP JSON-RPC 客户端
+  adapters.py    FeishuWorkHubAdapter、MeegleAdapter、outbound 发送、echo/chat_map、
+                 AI 回复前缀、适配器线程启动
+  transcript.py  读取 ~/.codebuddy/projects 会话记录（recovery/结果兜底）
+  promote.py     将当前 IDE 会话升级/绑定为 superagent
+  hook.py        外部 hook stdin → HTTP /api/hooks/event
+  autostart.py   健康检查 + detached 启动协调服务
+  bridge.py      会话桥接辅助
+  http_api.py    ThreadingHTTPServer + 路由分发（health/state/superagents/
+                 tickets/threads/workers/sessions/openspec/hooks/adapters/events）
+  mcp_server.py  FastMCP stdio 工具表（全部经 HTTP API 调服务）
+  cli.py         命令行（serve/state/create-super/promote/spawn/continue/stop/
+                 unbind-*/adopt/workers/worker/events/ack/resolve/recent/session/mcp/hook）
+  dashboard.py   内置只读 HTML Dashboard（工单/待办/话题）
+tests/
+  fake_acp_server.py  假 ACP server（按 prompt 返回 canned 响应）
+  test_superagent.py  全量行为测试（71 项）
+doc/
+  需求.md / 技术抉择.md
+notes/
+  implemented/decision/*.md（ADR）
+  implemented/feature/
+AGENTS.md / overview.md / README.md
+```
+
+工作区侧（`SUPERAGENT_CWD` 下，不属于本 git 仓库）：
+
+- `.codebuddy/agents/superagent.md`：主 Superagent 会话规则（`load_superagent_rules` 读取，缺失回退 `SUPERAGENT_SESSION_RULES`）
+- `.codebuddy/skills/superagent-router/SKILL.md`：事件处理/话题路由/工单操作技能
+
+## 三、架构设计
+
+### 3.1 三个 ACP agent + 进程确定性组件
+
+```
+                    ┌──────────────────────────────┐
+                    │   主 Superagent ACP 会话      │
+                    │  按 superagent-router 技能：   │
+                    │  routing_request → 路由建单/追加│
+                    │  工单/worker 事件 → 外发/关闭/继续│
+                    └───────────────┬──────────────┘
+                                    │ MCP（HTTP API）
+                                    ▼
+  ┌──────────────── SuperagentService（常驻 daemon）────────────────┐
+  │  Coordinator 线程：事件入队 → debounce → digest(id-only) → 唤醒  │
+  │  Dispatcher 线程：工单状态/策略 → spawn/continue worker          │
+  │  Feishu/Meegle 适配器线程：取数 → 过滤 → 批次缓冲 → 话题 → 事件   │
+  │  Outbound 线程：工单 pending 外发 → larkcli-plus 发送 → echo 登记  │
+  │  Recovery 线程：启动扫描孤儿 worker / 轮询 transcript 终态       │
+  └───────┬──────────────────────────────┬─────────────────────────┘
+          │ ACP                          │ SQLite（store.py）
+          ▼                              ▼
+  ┌────────────────┐             ┌──────────────────────────────┐
+  │ Topic Agent    │             │ superagents / workers /       │
+  │ （话题归属判定）│             │ tickets / threads / topics /  │
+  │ Worker（任务）  │             │ events / adapter_state        │
+  └────────────────┘             └──────────────────────────────┘
+```
+
+三种 ACP agent 之外的组件全是确定性进程逻辑，不使用 LLM。**独立 Topic Router agent 与 Runner agent 已于 2026-12-18 收敛移除**（ADR D-001）。
+
+### 3.2 数据模型（SQLite）
+
+| 表 | 承载 |
+|---|---|
+| `superagents` | 主 Superagent：`super_id / name / conversation_id / cwd / acp_cli / auto_wake / prompt_injected_at / last_wake_at` |
+| `workers` | 受管 worker：`worker_id / super_id / ticket_id / conversation_id / status / result / error / backend / cwd / model` |
+| `tickets` | 工单：状态 `open/working/waiting_human/ready/blocked/failed/idle/done/cancelled`；`kind/summary/workflow/instructions/dispatch_policy(auto|confirm|manual)/external_refs/deliverables/origin_thread_id/reply_target/outbound/deliverables/active_worker_id` |
+| `ticket_history` | 工单审计历史（created/dispatched/status/thread_input/worker_started/worker_finished/outbound_queued/outbound_sent/note…） |
+| `ticket_inputs` | 工单补充输入队列（pending/delivered；`continue_worker`/Dispatcher 自动消费并拼进 prompt） |
+| `threads` / `thread_subscriptions` / `thread_messages` | 外部话题（飞书/Meegle）及与工单的 active/context 订阅关系、消息级路由结果（needs_routing/routed） |
+| `topics` / `topic_messages` / `topic_seen` / `topic_recent_messages` | Topic Agent 话题实体、消息归属、去重 seen、回溯上下文 recent（unassigned/assigned） |
+| `events` | 发往主 Superagent 的事件收件箱：`seq/type/worker_id/summary/payload/delivered_at/attempts/last_attempt_at` |
+| `adapter_state` | 适配器/话题/外发/echo/chat_map 等键值状态（`adapter,state_key,value JSON`） |
+| `runner_jobs` | 旧 Runner 遗留表（无活跃代码路径） |
+
+### 3.3 配置与启动
+
+- 配置由 `Config.from_env(**overrides)` 统一生成；环境变量前缀 `SUPERAGENT_`。
+- `python -m superagent serve` 启动 daemon：`SuperagentService.start()` 启动 Coordinator、Dispatcher、adapter threads（Feishu、Meegle、outbound），再启动 HTTP server。
+- `autostart.ensure_service()`：MCP/CLI 在服务不可达时按 `SUPERAGENT_DATA_DIR` / `SUPERAGENT_CWD` detached 拉起 `python -m superagent serve`，并校验运行中 data_dir 一致；健康检查 `/health`。
+- `mcp_server.py` 每个工具经 `_request` 调 HTTP API；不直接操作 Store。
+
+## 四、核心设计模式与机制
+
+### 4.1 三 agent 职责边界
+
+| 角色 | 负责 | 不负责 |
+|---|---|---|
+| 主 Superagent | 事件处理（routing_request 路由、工单事件外发/关闭/继续/批准确认）；使用 MCP 工具 | 不做耗时编码；不直接查 DB；不用它轮询状态（事件驱动） |
+| Topic Agent | 只判定飞书消息归属：`merge` 已有话题 / `new` 新话题 / `ignore`；按会话上下文合并与 backfill | 不建工单、不发外发、不决定回复 |
+| Worker | 执行工单任务（查证/编码/评审/调研），产出一段结果文本 | 不路由工单、不自动外发消息 |
+
+### 4.2 事件摘要与唤醒
+
+- 事件写入 `events`，Coordinator 每 `poll_interval_sec` 扫描 `pending_events`。
+- 过滤 retry 退避（`wake_debounce_sec * 2^attempts`）与整体 debounce 后 `claim_events`，`_build_digest` 生成摘要：
+  ```
+  [Superagent event digest]
+  - event#12 type=routing_request thread=th-xxx
+  - event#13 type=worker_completed worker=w-xxx ticket=t-xxx
+  ```
+  最多带 `ticket/ticket_id`、`worker/worker_id`、`thread/thread_id` 与 `[紧急]` 标记；**不带 summary/details**。
+- 首次唤醒（`prompt_injected_at` 为空）时把工作区 `superagent.md` 规则拼在 digest 前注入，成功后记录 `prompt_injected_at`；promote 已有会话也按此机制首次注入。
+- 唤醒失败 `release_events(seqs)` 释放回队列按 attempts 重试；成功 `last_wake_at` 更新。
+- 事件语义类型：`routing_request`（待路由消息/话题）、`ticket_input`、`ticket_attention`（confirm 待批准/等待确认期间新消息）、`worker_completed/worker_failed/worker_stopped`、`worker_needs_attention`、`interaction_request`、`outbound_dead`、`ticket_completed/ticket_failed`（历史 Runner 遗留事件类型，当前主路径为 worker_* 事件 + 进程写工单）。
+
+### 4.3 Topic 话题管理
+
+飞书适配器每轮 `poll_once`：
+
+1. `larkbridge events --since --limit --json` 分页取事件（游标 `adapter_state feishu/cursor:events`，重叠 `feishu_adapter_overlap_sec` 2s 防漏）。
+2. `_normalize_item` 过滤：删除/系统消息、忽略名字（默认 workhub/系统消息/机器人/bot/robot）、outbound echo；`is_self=true` 保留但 **trigger 清空**（仅当 `ignore_self=false` 才给 dm/self_at）；非 self 按 `dm → at_me → urgent` 赋 trigger；`urgent` 含关键字/发送人/群名配置。
+3. 消息进入 `topic_batch` 缓冲（默认 batch_size=20 或 max_wait=120s，或含紧急立即触发）→ `process_topic_messages`。
+4. `process_topic_messages`：
+   - 去重：`topic_seen`（已处理消息跳过）；
+   - 显式锚点：`thread_id` / `reply_to_id` 命中已有话题直接 merge；
+   - 其余按 `topic_agent_max_batch` 分批交 `_decide_topic_assignments`：Topic Agent（ACP 会话，`adapter_state topic_agent/session`）或 fallback 规则产生 `merge/new/ignore`；
+   - **self 护栏**：`is_self` 消息的 `new` 决策强制降级 `ignore`；其他消息若 merge 到 `pending:<self_id>`，把该消息升为 new 锚点；`_fallback_topic_decisions` 中 self 可 merge 到已有话题但绝不 new；
+   - `new` 合并同批 `pending:` merge 成员与 `backfill_message_ids`（只能从同会话 `topic_recent_messages` unassigned 里选），创建 topic + topic_messages；`merge` 追加到已有话题；其余 `ignore` 标 seen 保留在 recent unassigned 供后续 backfill；
+   - 记录 `_record_recent_messages`（topic_backfill 开启时所有批次消息 unassigned；被 new/merge 的 claim 为 assigned）。
+5. `flush_topic_handoffs`：对每个 topic 取 undispatched 消息；含紧急或静默 ≥ `adapter_aggregate_window_sec`（默认 300s）时打包 `_topic_bundle_from_topic`（topic/messages/channel_ref/reply_target/chat 信息）→ `submit_closed_topics`；消息标 dispatched、topic 标 handed。
+6. `submit_closed_topics`（确定性 ingest + 路由）：
+   - 每条消息调用 `handle_source_message(..., emit_events=False, defer_dispatch=True)` 入库 thread；
+   - 若 thread 订阅的 **未关闭** 单工单 → 路由为该工单 input（defer 窗口）；
+   - 其余 `disposition=needs_routing`；对 routed 工单 `_resume_or_reopen_ticket_for_input`（但 active 订阅已排除关闭工单）并 `_wake_dispatcher`；
+   - `_link_topic_bundle` 记录 topic 的 `thread_ref_id/ticket_id` 并给缺 reply_target 的工单补来源目标；
+   - `_pending_routing_payloads` 汇总本批/线程残留 needs_routing（已出现在 routing_request 事件里的 external_msg_id 去重）→ `_emit_routing_requests` 发 `routing_request` 事件（单话题多消息合并为一个事件，payload 含 thread_id/messages/details）。
+7. `cleanup_topics`：清理已关闭工单对应 topic（`topic_resolved_retention_sec` 默认 24h 且无 pending outbound 才删）、待处理 topic 超 `topic_max_pending` 删最早，剪枝 seen/recent。
+8. `_topic_candidates`：全局候选话题（可跨会话/来源），跳过超过 `topic_candidate_max_age_sec` 的、以及**关联工单已全部关闭**（`_topic_ticket_closed`）的话题。
+
+### 4.4 Thread、订阅与消息路由
+
+- `register_thread(source, external_id, ...)` 幂等登记外部话题（飞书 topic id 或 Meegle workitem id）。
+- `subscribe_thread(thread_id, ticket_id, mode=active|context)`：active 参与消息自动驱动，context 仅上下文。
+- `ingest_thread_message`：幂等查 `thread_messages`；显式 `ticket_id` 或文本中 `t-xxxxxxxxx` 指向 → 订阅并投递；否则统计 active 订阅中**未关闭**工单：
+  - 恰好 1 张 → `_apply_thread_input` 投递该工单（`ticket_inputs` + 状态恢复/延后策略）；
+  - 0 或 ≥2 张 → 记录 `thread_messages(disposition=needs_routing)`，返回 `needs_routing` + 候选工单 brief。
+- `route_thread_message(thread_id, external_msg_id, ticket_id= | new_ticket={...})`：主 Superagent 研判后路由；new_ticket 走 `create_ticket(thread_id=...)` 并订阅；旧消息 disposition 更新为 routed；`_apply_thread_input` 幂等防重复。
+- `_resume_or_reopen_ticket_for_input`：closed → reopen open（但已关闭工单的自动订阅路由已被过滤，见安全护栏）；waiting_human + confirm 保持等待；waiting_human/idle → open 清问题。
+
+### 4.5 工单与 Dispatcher
+
+- `create_ticket`：校验 title/dispatch_policy；`workflow == review_workflow`（默认 `sgr-review`）且 `auto` **强制降级 `confirm`**；`kind=="question"` 且 `workflow==review_workflow` 清 workflow；从 origin thread 的 `channel_ref.reply_target` 继承 `reply_target`；建单后 wake Dispatcher。
+- `update_ticket` / `close_ticket` / `add_ticket_input` / `continue_ticket` / `find_tickets_by_external_ref`（按 external_refs type+id 查重）。
+- `Dispatcher._dispatcher_once`（线程每 2s，可强制）：
+  - 跳过 adapter pending 缓冲中尚未 flush 的工单；
+  - 处理 `dispatch_policy in (auto, confirm)` 且非 `working/blocked/waiting_human` 且无活跃 worker 的工单；
+  - 需要派发：`status == open`，或 `ready/failed` 且存在 pending ticket_inputs；
+  - `confirm`：置 `waiting_human` + `waiting_on=human` + `open_question` → 发 `ticket_attention` 事件（幂等：等待确认期间新消息聚合不再重复 attention）；
+  - `auto`：构造 `[Ticket Dispatch]` prompt（工单/类型/任务/工作流/要求/外部引用），复用最近有 conversation 的 worker `continue_worker`，否则 `spawn_worker`；更新 `dispatch_attempts/last_dispatched_at/history`。
+- Worker 完成：`_finalize_worker`→`_on_worker_finalized` → `_ticket_on_worker_finalized`：completed → 工单 `ready/waiting_on=human` 并追加 worker_result deliverable；failed → `failed` + open_question；stopped → `idle`；然后 `_emit_worker_event` 发 `worker_completed/worker_failed/worker_stopped`。
+- 工单事件流：`_emit_ticket_notification_event` 聚合同工单消息为 `ticket_input` 或 `ticket_attention`；`_emit_ticket_event` 统一写入 events。
+
+### 4.6 外发（Outbound）与回声
+
+- `create_ticket_outbound(ticket_id, kind, text/markdown, target)`：`kind in reply_other/notify_user/ask_user`；解析目标：`reply_target` → origin thread `channel_ref` → `notify_user` 用 owner 配置（`feishu_owner_chat_id/open_id`）覆盖；`ask_user` 把工单置 `waiting_human/waiting_on=user`；动作写入 ticket.outbound，`outbound_pending=1`。
+- `adapters.process_outbound_once`（线程每 2s）：claim due action（lease/retry/backoff）；`_send_outbound_action`：
+  - `larkcli-plus im +messages-send --chat-id/--user-id` 或 `im +messages-reply --message-id`（支持 `--reply-in-thread`），附 `--idempotency-key`；
+  - 正文统一经 `_outbound_content` 加 `【AI回复】` 前缀（已有 `【AI回复】`/`[AI回复]` 不重复）；
+  - chat_open_id 解析：env `SUPERAGENT_FEISHU_CHAT_MAP` → `larkbridge chats` 缓存 `outbound/chat_map` → `larkcli-plus im +chat-list` + 最近消息预览匹配；
+  - 成功 -> `outbound_sent`、记录 echo（原文与加前缀文本都登记，TTL `outbound_echo_ttl_sec`）；失败重试到 `outbound_max_attempts` -> `dead` + `outbound_dead` 事件。
+- 适配器读取时 `is_outbound_echo` 过滤自身近期外发，避免回路。
+
+### 4.7 ACP、恢复与 Hook
+
+- `acp_runner.run_turn`：每轮起 ACP server（`buddycn`/`codebuddy` 或 JSON 命令），按 `session/load` 续会话；处理 permission：`approval_policy=auto` 自动 allow，`ask` 挂起 `_handle_interaction` 写 `interaction_request` 事件并等 `resolve_interaction`，超时按配置；支持 `turn_timeout_sec`（0=不限）。
+- `acp_runner` 也用于 Topic Agent 与主 Superagent 唤醒；所有 turn 可通过 `AcpTurn.cancel()` 取消（service.stop）。
+- `recover_orphaned_workers`：启动扫描 queued/starting/running/needs_attention worker；通过 `session_detail`、transcript 状态、`acp-terminal-state`、pending tool call staleness 判定 completed/failed/running/watch；补终态或起 recovery watch 线程；`_repair_terminal_events` 补缺失终态事件（幂等 since 检查）。
+- `hook_event`：`adopt_session` 接管的外部会话通过 Stop/SessionEnd/Notification hook 上报；服务驱动的活跃 turn 忽略 hook；`SessionEnd` 用于去重/忽略不当完成。
+
+### 4.8 接口面
+
+- HTTP（`http_api.py`）：`GET /health`、`/api/state`、`/api/pending_actions`、`/api/topics`；`/api/superagents` CRUD + promote/auto-wake/unbind；`/api/threads` + messages/route/subscribe/unsubscribe；`/api/tickets` + update/close/inputs/continue/outbound；`/api/workers` + continue/stop/unbind/interactions；`/api/sessions/recent|detail|adopt`；`/api/openspec/changes` + search；`/api/hooks/event`；`/api/adapters` + feishu/meegle poll；`/api/events` + ack；Dashboard。
+- MCP（`mcp_server.py`）：`list_workers/get_worker/spawn_worker/continue_worker/stop_worker`；`create_ticket/list_tickets/get_ticket/update_ticket/add_ticket_input/continue_ticket/close_ticket/find_tickets_by_external_ref`；`register_thread/list_threads/get_thread/subscribe_thread/ingest_thread_message/route_thread_message`；`list_openspec_changes/search_openspec_changes`；`add_ticket_outbound`；`list_recent_sessions/get_session_detail/adopt_session/unbind_worker/unbind_superagent/resolve_interaction`；`list_events/ack_events/noop/promote_superagent/list_pending_actions`。
+- CLI（`cli.py`）：`serve`、`state`、`create-super`、`promote`、`spawn/continue/stop`、`unbind-worker/unbind-super`、`adopt`、`workers/worker/events/ack/resolve/recent/session`、`mcp`、`hook`。
+
+## 五、端到端链路
+
+### 5.1 飞书话题 → 咨询自动问答 → 外发
+
+```
+larkbridge 新消息（DM/群）
+  → FeishuWorkHubAdapter._normalize_item（过滤/trigger/batch）
+  → process_topic_messages（Topic Agent merge/new/ignore；self 护栏）
+  → 静默 5 分钟/紧急 → flush_topic_handoffs → submit_closed_topics
+  → thread + needs_routing → routing_request 事件
+  → Coordinator 唤醒主 Superagent（digest event# id, thread id）
+  → 主 Superagent get_thread → route_thread_message(new_ticket={kind:question, workflow:"", dispatch_policy:"auto"})
+  → Dispatcher 派 worker → Worker 回答
+  → worker_completed 事件 → 主 Superagent get_ticket/worker
+  → add_ticket_outbound(reply_other) → Outbound 发送（正文【AI回复】前缀）
+  → 主 Superagent close_ticket(done) 并 ack_events
+```
+
+### 5.2 sgr-review 评审（人工批准门禁）
+
+```
+routing_request（变更评审类消息）
+  → 主 Superagent list_openspec_changes/search_openspec_changes 匹配变更
+  → route_thread_message(new_ticket={workflow:"sgr-review", dispatch_policy:"confirm", external_refs:[openspec_change]})
+  → Dispatcher: confirm → waiting_human + ticket_attention 事件
+  → 主 Superagent 用 ask_user/notify_user 请用户批准（或拒绝 close cancelled）
+  → 用户批准：update_ticket(dispatch_policy="auto", status="open")
+  → Dispatcher 派 worker（prompt 带 workflow/instructions/inputs）
+  → 完成后 worker_completed → 主 Superagent reply_other/notify_user/close
+```
+
+### 5.3 Meegle 待办变更
+
+```
+MeegleAdapter.poll_once（meegle mywork todo）
+  → 首次只建基线；workitem signature 变化才算事件
+  → 已有未关闭工单按 external_ref 直接 routed 追加 input；否则 needs_routing
+  → emit_source_events → routing_request 事件 → 主 Superagent 建单/追加
+  → Dispatcher 派 worker
+```
+
+### 5.4 主 Superagent 直接派发（用户对话）
+
+```
+用户 → 主 Superagent（promote/create）
+  → spawn_worker/ticket 创建（自动建 ticket）
+  → Worker 执行完成 → worker_completed 事件 → digest 唤醒 → 主 Superagent 决策
+```
+
+## 六、并发与生命周期
+
+- daemon 内线程：Coordinator（事件唤醒）、Dispatcher（工单派发）、Feishu adapter loop、Meegle adapter loop、Outbound loop（凡 enabled）、每 worker turn 线程、recovery watch 线程、每 superagent 唤醒线程、Topic Agent turn 在主线程/适配器调用路径中同步执行（有 `_topic_turn` 可取消）。
+- `SuperagentService.stop()`：置 `_shutting_down/_stop_event`，取消 `_turns/_wake_turns/_topic_turn`，释放挂起 interaction，join 协调/派发/适配器线程，保持 DB 关闭（`close()`）。
+- SQLite 访问全部经 `Store` 内部 `RLock`；schema 初始化含旧库列迁移（`PRAGMA table_info` + 幂等 `ALTER TABLE` 列迁移）。
+- 外发/适配器状态均落 `adapter_state` JSON，重启不丢队列（pending topic_batch、outbound echo/chat_map、topic_agent session、feishu cursor 等）。
+- 主 Superagent 会话历史由 IDE/CLI 保存；服务只记录 `last_wake_at` 与 `prompt_injected_at`。
+
+## 七、验证与当前边界
+
+- 测试：`python -m pytest tests -q`（当前 71 passed）。覆盖 service、store 迁移、HTTP API、MCP tools、CLI、Feishu/Meegle 适配器（fake CLI）、话题/回溯/清理、路由/工单/派发、外发与 echo、ACP fake 流程、恢复/hook、配置/自动拉起。
+- 真实 ACP smoke 可用 `buddycn` 连真实 IDE 窗口验证，但测试套件不依赖真实 ACP/网络。
+- 当前限制/未决：
+  - `ask_user`/`notify_user` 在未配置 `SUPERAGENT_OWNER_FEISHU_*` 时回退来源话题 `reply_target`，审批提示可能发到来源会话；
+  - Topic Agent 规则仍作为 `service.py` 常量维护，未外置为 workspace skill；
+  - `runner_jobs` 表、`tickets.runner_pushes` 字段与 `topic_router` 状态是已废弃兼容遗留；
+  - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
+- 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。

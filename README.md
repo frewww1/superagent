@@ -20,6 +20,13 @@
      └─ Hook 入口：外部/被接管会话的 Stop / SessionEnd / Notification → 事件
 ```
 
+## 项目工件
+
+- [`AGENTS.md`](./AGENTS.md)：Agent 手册（工件管理、命令、分层、核心机制、修改约定、坑位、配置）
+- [`overview.md`](./overview.md)：设计文档（架构、数据模型、链路、并发与边界）
+- [`doc/需求.md`](./doc/需求.md)：需求与验收标准（R1~R11）
+- [`doc/技术抉择.md`](./doc/技术抉择.md)：ADR 索引 → [`notes/implemented/decision/`](./notes/implemented/decision/)
+
 ## 安装与依赖
 
 - Python 3.10+（核心服务仅标准库）
