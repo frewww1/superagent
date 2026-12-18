@@ -1662,12 +1662,14 @@ class SuperagentService:
             self._wake_dispatcher()
         return result
 
-    def emit_source_events(self, super_id: str | None, items: list[dict]) -> None:
+    def emit_source_events(self, super_id: str | None, items: list[dict],
+                           urgent: bool = False) -> None:
         """将一批 handle_source_message(emit_events=False) 结果合并后发出事件。"""
         sup = self._require_super(super_id or None)
-        self._emit_source_events(sup["super_id"], items)
+        self._emit_source_events(sup["super_id"], items, urgent=urgent)
 
-    def _emit_source_events(self, super_id: str, items: list) -> None:
+    def _emit_source_events(self, super_id: str, items: list,
+                            urgent: bool = False) -> None:
         routing_payloads: list[dict] = []
         manual_payloads: list[dict] = []
         routed_any = False
@@ -1710,17 +1712,21 @@ class SuperagentService:
         if routed_any:
             self._wake_dispatcher()
         if routing_payloads:
-            self._emit_routing_requests(super_id, routing_payloads)
+            self._emit_routing_requests(super_id, routing_payloads, urgent=urgent)
         if manual_payloads:
-            self._emit_manual_ticket_inputs(super_id, manual_payloads)
+            self._emit_manual_ticket_inputs(super_id, manual_payloads, urgent=urgent)
 
-    def _emit_routing_requests(self, super_id: str, payloads: list[dict]) -> None:
+    def _emit_routing_requests(self, super_id: str, payloads: list[dict],
+                               urgent: bool = False) -> None:
+        urgent = bool(urgent)
+        prefix = "【紧急】" if urgent else ""
         if len(payloads) == 1:
-            payload = payloads[0]
+            payload = dict(payloads[0])
+            payload["urgent"] = urgent
             source = payload.get("source") or ""
             self._emit_ticket_event(
                 super_id, "routing_request",
-                f"来源 {source or '-'} 收到待研判消息（话题 {payload.get('thread_id') or '-'}）",
+                f"{prefix}来源 {source or '-'} 收到待研判消息（话题 {payload.get('thread_id') or '-'}）",
                 payload)
             return
         source = str(payloads[0].get("source") or "")
@@ -1749,6 +1755,7 @@ class SuperagentService:
             f"{p.get('sender') or '-'}: {p.get('text') or ''}"
             for p in payloads)
         payload = {
+            "urgent": urgent,
             "source": source,
             "count": len(payloads),
             "thread_ids": thread_ids,
@@ -1762,21 +1769,26 @@ class SuperagentService:
         }
         self._emit_ticket_event(
             super_id, "routing_request",
-            f"来源 {source or '-'} 收到 {len(payloads)} 条待研判消息"
+            f"{prefix}来源 {source or '-'} 收到 {len(payloads)} 条待研判消息"
             f"（话题 {', '.join(thread_ids) or '-'}）",
             payload)
 
-    def _emit_manual_ticket_inputs(self, super_id: str, payloads: list[dict]) -> None:
+    def _emit_manual_ticket_inputs(self, super_id: str, payloads: list[dict],
+                                   urgent: bool = False) -> None:
+        urgent = bool(urgent)
+        prefix = "【紧急】" if urgent else ""
         if len(payloads) == 1:
-            payload = payloads[0]
+            payload = dict(payloads[0])
+            payload["urgent"] = urgent
             self._emit_ticket_event(
                 super_id, "ticket_input",
-                f"工单 {payload.get('ticket_id') or '-'} 收到新输入（手动派发）",
+                f"{prefix}工单 {payload.get('ticket_id') or '-'} 收到新输入（手动派发）",
                 payload)
             return
         detail_lines = [f"#{idx} {p.get('details') or ''}"
                         for idx, p in enumerate(payloads, 1)]
         payload = {
+            "urgent": urgent,
             "count": len(payloads),
             "ticket_ids": [p.get("ticket_id") or "" for p in payloads],
             "ticket_id": payloads[0].get("ticket_id") or "",
@@ -1785,7 +1797,7 @@ class SuperagentService:
         }
         self._emit_ticket_event(
             super_id, "ticket_input",
-            f"{len(payloads)} 张手动派发工单收到新输入", payload)
+            f"{prefix}{len(payloads)} 张手动派发工单收到新输入", payload)
 
     # ------------------------------------------------------------------
     # 启动恢复：daemon 重启后接管 DB 中残留的在途 worker
@@ -2326,8 +2338,11 @@ class SuperagentService:
         ]
         for ev in events:
             payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            summary = str(ev.get("summary", ""))
+            urgent = bool(payload.get("urgent")) or summary.startswith("【紧急】")
+            tag = " [紧急]" if urgent else ""
             lines.append(
-                f"- event#{ev['seq']} type={ev['type']} worker={ev.get('worker_id') or '-'} | {ev.get('summary', '')}")
+                f"- event#{ev['seq']} type={ev['type']}{tag} worker={ev.get('worker_id') or '-'} | {summary}")
             details = (payload.get("details") or payload.get("result_excerpt")
                        or payload.get("options") or payload.get("text") or "")
             if details:
@@ -2344,7 +2359,8 @@ class SuperagentService:
                 "list_openspec_changes / search_openspec_changes / find_tickets_by_external_ref）；"
                 "对应已有变更则用 route_thread_message 建/追加 sgr-review 工单（dispatch_policy=auto）；"
                 "没有对应变更或无法确定则建 dispatch_policy=confirm 的人工确认工单；"
-                "不要机械关键词匹配。处理完 ack_events 并简短汇报。")
+                "不要机械关键词匹配。若事件标记【紧急】，请优先处理并尽快汇报，但路由判据不变。"
+                "处理完 ack_events 并简短汇报。")
         lines.append(
             "请用 MCP 工具（list_workers / get_worker / continue_worker / stop_worker / "
             "spawn_worker / get_ticket / list_tickets / update_ticket / get_thread / "

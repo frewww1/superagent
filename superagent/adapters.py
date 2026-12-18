@@ -99,10 +99,21 @@ def _iso_local(dt: datetime) -> str:
     return dt.astimezone().isoformat(timespec="seconds")
 
 
+def _split_matcher_list(raw, lower: bool = False) -> list[str]:
+    out = []
+    for part in str(raw or "").split(","):
+        token = part.strip()
+        if not token:
+            continue
+        out.append(token.lower() if lower else token)
+    return out
+
+
 class FeishuWorkHubAdapter:
     """通过 WorkHub 的 larkbridge（本机只读飞书消息库）拉取所有会话的新消息。"""
 
     name = "feishu"
+    _PENDING_KEY = "pending:routing"
 
     def __init__(self, service, super_id: str, cfg):
         self.service = service
@@ -117,6 +128,19 @@ class FeishuWorkHubAdapter:
         self.ignore_self = bool(getattr(cfg, "feishu_adapter_ignore_self", True))
         ignore_raw = str(getattr(cfg, "feishu_adapter_ignore_names", "workhub") or "")
         self.ignore_names = {x.strip().lower() for x in ignore_raw.split(",") if x.strip()}
+        try:
+            aggregate_window = float(
+                getattr(cfg, "adapter_aggregate_window_sec", 300.0))
+        except (TypeError, ValueError):
+            aggregate_window = 300.0
+        self.aggregate_window = max(0.0, aggregate_window)
+        self.urgent_senders = set(_split_matcher_list(
+            getattr(cfg, "urgent_senders", "Arks平台"), lower=False))
+        self.urgent_chat_patterns = _split_matcher_list(
+            getattr(cfg, "urgent_chat_patterns", "日志告警"), lower=True)
+        self.urgent_text_patterns = _split_matcher_list(
+            getattr(cfg, "urgent_text_patterns",
+                    "P0-,P1-,【紧急】,【P0】,【P1】,紧急求助,线上故障"), lower=True)
         self._self_id = ""
         self._status_cache = {"at": 0.0, "data": {}}
 
@@ -158,6 +182,87 @@ class FeishuWorkHubAdapter:
             "last_poll_at": _iso_local(datetime.now().astimezone()),
         })
 
+    def _is_urgent(self, sender: str, chat_name: str, thread_title: str,
+                   text: str) -> bool:
+        if sender and sender.strip() in self.urgent_senders:
+            return True
+        chat_blob = f"{chat_name or ''}\n{thread_title or ''}".lower()
+        for pattern in self.urgent_chat_patterns:
+            if pattern in chat_blob:
+                return True
+        text_low = (text or "").lower()
+        for pattern in self.urgent_text_patterns:
+            if pattern in text_low:
+                return True
+        return False
+
+    def _load_pending(self) -> dict:
+        state = self.store.get_adapter_state(self.name, self._PENDING_KEY)
+        if not isinstance(state, dict):
+            return {"window_start": 0.0, "items": []}
+        items = state.get("items")
+        if not isinstance(items, list):
+            items = []
+        try:
+            window_start = float(state.get("window_start") or 0.0)
+        except (TypeError, ValueError):
+            window_start = 0.0
+        return {"window_start": window_start,
+                "items": [x for x in items if isinstance(x, dict)]}
+
+    def _save_pending(self, state: dict) -> None:
+        self.store.set_adapter_state(self.name, self._PENDING_KEY, {
+            "window_start": float(state.get("window_start") or 0.0),
+            "items": [x for x in (state.get("items") or [])
+                      if isinstance(x, dict)],
+            "updated_at": _iso_local(datetime.now().astimezone()),
+        })
+
+    @staticmethod
+    def _item_msg_id(item: dict) -> str:
+        result = item.get("result") if isinstance(item.get("result"), dict) else {}
+        msg = result.get("message") if isinstance(result.get("message"), dict) else {}
+        return str(msg.get("external_msg_id") or item.get("external_msg_id") or "")
+
+    def _queue_pending(self, items: list[dict]) -> int:
+        if not items:
+            return 0
+        state = self._load_pending()
+        existing = state["items"]
+        seen = {self._item_msg_id(x) for x in existing if self._item_msg_id(x)}
+        added = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            msg_id = self._item_msg_id(item)
+            if msg_id and msg_id in seen:
+                continue
+            existing.append(item)
+            if msg_id:
+                seen.add(msg_id)
+            added += 1
+        if not added:
+            return 0
+        if not state.get("window_start") or state["window_start"] <= 0:
+            state["window_start"] = time.time()
+        self._save_pending(state)
+        return added
+
+    def _flush_pending(self, stats: dict) -> int:
+        state = self._load_pending()
+        items = state["items"]
+        if not items:
+            return 0
+        now = time.time()
+        window_start = float(state.get("window_start") or 0.0)
+        if (window_start > 0 and self.aggregate_window > 0
+                and now - window_start < self.aggregate_window):
+            return 0
+        self.service.emit_source_events(self.super_id, items)
+        self._save_pending({"window_start": 0.0, "items": []})
+        stats["flushed"] = int(stats.get("flushed") or 0) + len(items)
+        return len(items)
+
     def _ingest_item(self, item: dict, stats: dict,
                      pending_events: list[dict]) -> None:
         if not isinstance(item, dict):
@@ -191,8 +296,9 @@ class FeishuWorkHubAdapter:
         }
         if thread_id:
             channel_ref["thread_id"] = thread_id
+        sender = from_name or from_id or "feishu"
+        urgent = self._is_urgent(sender, chat_name, thread_title, text)
         try:
-            sender = from_name or from_id or "feishu"
             result = self.service.handle_source_message(
                 super_id=self.super_id, source="feishu",
                 external_id=external_id, title=thread_title,
@@ -203,8 +309,10 @@ class FeishuWorkHubAdapter:
                 pending_events.append({
                     "result": result, "source": "feishu", "sender": sender,
                     "text": text, "external_msg_id": message_id,
-                    "external_refs": None,
+                    "external_refs": None, "urgent": urgent,
                 })
+                if urgent:
+                    stats["urgent"] = int(stats.get("urgent") or 0) + 1
             stats["messages"] += 1
             if result.get("duplicate"):
                 stats["duplicates"] += 1
@@ -257,24 +365,57 @@ class FeishuWorkHubAdapter:
                 break
             since = page_next
         if pending_events:
-            self.service.emit_source_events(self.super_id, pending_events)
+            self._dispatch_pending_events(pending_events, stats)
         self._save_cursor(next_since)
         return next_since
 
+    def _dispatch_pending_events(self, pending_events: list[dict],
+                                 stats: dict) -> None:
+        urgent_items: list[dict] = []
+        immediate_items: list[dict] = []
+        normal_routing: list[dict] = []
+        for item in pending_events:
+            if not isinstance(item, dict):
+                continue
+            result = item.get("result") if isinstance(item.get("result"), dict) else {}
+            if result.get("duplicate"):
+                continue
+            if item.get("urgent"):
+                urgent_items.append(item)
+            elif result.get("disposition") == "needs_routing":
+                normal_routing.append(item)
+            else:
+                immediate_items.append(item)
+        if urgent_items:
+            self.service.emit_source_events(self.super_id, urgent_items, urgent=True)
+        if immediate_items:
+            self.service.emit_source_events(self.super_id, immediate_items)
+        if normal_routing:
+            self._queue_pending(normal_routing)
+
     def poll_once(self) -> dict:
         stats = {"mode": "larkbridge", "messages": 0, "routed": 0,
-                 "needs_routing": 0, "duplicates": 0, "errors": []}
+                 "needs_routing": 0, "duplicates": 0, "urgent": 0,
+                 "flushed": 0, "errors": []}
         try:
             self._poll_events(stats)
         except Exception as e:
             stats["errors"].append({"stage": "events", "error": str(e)})
             logger.warning("feishu larkbridge poll failed: %s", e)
+        try:
+            self._flush_pending(stats)
+        except Exception as e:
+            stats["errors"].append({"stage": "flush", "error": str(e)})
+            logger.warning("feishu larkbridge flush pending failed: %s", e)
+        pending_count = len(self._load_pending()["items"])
         self.store.set_adapter_state(self.name, "__status__", {
             "mode": "larkbridge",
             "last_poll_at": _iso_local(datetime.now().astimezone()),
             "messages": stats["messages"], "routed": stats["routed"],
             "needs_routing": stats["needs_routing"],
-            "duplicates": stats["duplicates"], "errors": len(stats["errors"]),
+            "duplicates": stats["duplicates"], "urgent": stats["urgent"],
+            "flushed": stats["flushed"], "pending": pending_count,
+            "errors": len(stats["errors"]),
         })
         return stats
 
@@ -520,7 +661,7 @@ def start_adapter_threads(service) -> list:
         ("feishu", FeishuWorkHubAdapter,
          getattr(cfg, "feishu_adapter_enabled", False),
          getattr(cfg, "feishu_adapter_super_id", ""), "SUPERAGENT_FEISHU_SUPER_ID",
-         "feishu_adapter_poll_interval_sec", 300.0, 1.0, "_feishu_adapter"),
+         "feishu_adapter_poll_interval_sec", 60.0, 1.0, "_feishu_adapter"),
         ("meegle", MeegleAdapter,
          getattr(cfg, "meegle_adapter_enabled", False),
          getattr(cfg, "meegle_adapter_super_id", ""), "SUPERAGENT_MEEGLE_SUPER_ID",

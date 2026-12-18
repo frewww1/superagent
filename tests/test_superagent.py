@@ -1725,7 +1725,7 @@ def test_feishu_larkbridge_adapter_polls_all_chats_and_routes(tmp_path, monkeypa
     svc, log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False,
         feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        feishu_adapter_ignore_self=True)
+        feishu_adapter_ignore_self=True, adapter_aggregate_window_sec=0)
 
     def msg(mid, chat_id, chat_name, from_id, from_name, content, thread_id=None):
         return {"messageId": mid, "chatId": chat_id, "chatName": chat_name,
@@ -2074,21 +2074,46 @@ def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
     assert bad["ok"] is False and "another data_dir" in bad["error"]
 
 
-def test_adapter_poll_intervals_default_to_five_minutes(monkeypatch):
-    defaults = Config()
-    assert defaults.feishu_adapter_poll_interval_sec == 300.0
-    assert defaults.meegle_adapter_poll_interval_sec == 300.0
-    for key in ("SUPERAGENT_FEISHU_POLL_INTERVAL_SEC",
-                "SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC"):
+def test_adapter_poll_and_urgent_config_defaults(monkeypatch):
+    keys = (
+        "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC",
+        "SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC",
+        "SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC",
+        "SUPERAGENT_ADAPTER_URGENT_SENDERS",
+        "SUPERAGENT_ADAPTER_URGENT_CHATS",
+        "SUPERAGENT_ADAPTER_URGENT_KEYWORDS",
+    )
+    for key in keys:
         monkeypatch.delenv(key, raising=False)
+    defaults = Config()
+    assert defaults.feishu_adapter_poll_interval_sec == 60.0
+    assert defaults.meegle_adapter_poll_interval_sec == 300.0
+    assert defaults.adapter_aggregate_window_sec == 300.0
+    assert defaults.urgent_senders == "Arks平台"
+    assert defaults.urgent_chat_patterns == "日志告警"
+    assert defaults.urgent_text_patterns == \
+        "P0-,P1-,【紧急】,【P0】,【P1】,紧急求助,线上故障"
     cfg = Config.from_env()
-    assert cfg.feishu_adapter_poll_interval_sec == 300.0
+    assert cfg.feishu_adapter_poll_interval_sec == 60.0
     assert cfg.meegle_adapter_poll_interval_sec == 300.0
+    assert cfg.adapter_aggregate_window_sec == 300.0
+    assert cfg.urgent_senders == "Arks平台"
+    assert cfg.urgent_chat_patterns == "日志告警"
+    assert cfg.urgent_text_patterns == \
+        "P0-,P1-,【紧急】,【P0】,【P1】,紧急求助,线上故障"
     monkeypatch.setenv("SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", "12")
     monkeypatch.setenv("SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC", "34")
+    monkeypatch.setenv("SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC", "120")
+    monkeypatch.setenv("SUPERAGENT_ADAPTER_URGENT_SENDERS", "Ops,Arks平台")
+    monkeypatch.setenv("SUPERAGENT_ADAPTER_URGENT_CHATS", "告警群,值班")
+    monkeypatch.setenv("SUPERAGENT_ADAPTER_URGENT_KEYWORDS", "P2-,紧急")
     cfg2 = Config.from_env()
     assert cfg2.feishu_adapter_poll_interval_sec == 12.0
     assert cfg2.meegle_adapter_poll_interval_sec == 34.0
+    assert cfg2.adapter_aggregate_window_sec == 120.0
+    assert cfg2.urgent_senders == "Ops,Arks平台"
+    assert cfg2.urgent_chat_patterns == "告警群,值班"
+    assert cfg2.urgent_text_patterns == "P2-,紧急"
 
 
 def test_feishu_poll_aggregates_messages_and_keeps_per_message_routing(tmp_path, monkeypatch):
@@ -2113,7 +2138,8 @@ def test_feishu_poll_aggregates_messages_and_keeps_per_message_routing(tmp_path,
     cli = json.dumps([sys.executable, str(fake_cli)])
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False)
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        adapter_aggregate_window_sec=0)
 
     def msg(mid, chat_id, chat_name, from_id, from_name, content, thread_id=None):
         return {"messageId": mid, "chatId": chat_id, "chatName": chat_name,
@@ -2220,5 +2246,232 @@ def test_meegle_poll_aggregates_changed_workitems_into_single_event(tmp_path, mo
         assert payload["count"] == 2
         assert {m["external_refs"][0]["id"] for m in payload["messages"]} == {"1001", "1002"}
         assert "商队活动" in payload["details"] and "每日奖励" in payload["details"]
+    finally:
+        svc.close()
+
+
+def _write_larkbridge_test_cli(tmp_path, monkeypatch):
+    fake_cli = tmp_path / "fake_larkbridge_urgent.py"
+    fixture = tmp_path / "feishu_urgent_fixture.json"
+    fake_cli.write_text(
+        "import json, os, sys\n"
+        "d = json.load(open(os.environ['FAKE_FEISHU_URGENT_FIXTURE'], encoding='utf-8'))\n"
+        "a = sys.argv[1:]\n"
+        "if a[:1] == ['status']:\n"
+        "    print(json.dumps({'ok': True, 'consentRequired': False,\n"
+        "        'consent': {'accepted': True}, 'logged_in': True, 'selfId': 'ou_self'}))\n"
+        "    sys.exit(0)\n"
+        "if a[:1] == ['events']:\n"
+        "    print(json.dumps({'items': d.get('items', []), 'nextSince': d.get('nextSince', 4000),\n"
+        "        'hasMore': False}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
+        encoding="utf-8")
+    monkeypatch.setenv("FAKE_FEISHU_URGENT_FIXTURE", str(fixture))
+    monkeypatch.setenv("MSYS_NO_PATHCONV", "1")
+    return json.dumps([sys.executable, str(fake_cli)]), fixture
+
+
+def _feishu_msg(mid, chat_id, chat_name, from_id, from_name, content, thread_id=None):
+    return {"messageId": mid, "chatId": chat_id, "chatName": chat_name,
+            "chatType": 2, "fromId": from_id, "fromName": from_name,
+            "text": content, "textFull": content, "kind": "text",
+            "threadId": thread_id, "replyToId": None, "deleted": False}
+
+
+def test_feishu_normal_messages_wait_for_aggregate_window(tmp_path, monkeypatch):
+    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        adapter_aggregate_window_sec=300.0)
+    try:
+        fixture.write_text(json.dumps({"nextSince": 4000, "items": [
+            _feishu_msg("m1", "c1", "研发群", "u_alice", "alice", "需求A"),
+            _feishu_msg("m2", "c1", "研发群", "u_bob", "bob", "需求B"),
+        ]}, ensure_ascii=False), encoding="utf-8")
+        r1 = svc.poll_feishu_once()
+        assert r1["messages"] == 2 and r1["needs_routing"] == 2 and not r1["errors"], r1
+        assert not [e for e in svc.list_events(sup["super_id"])
+                    if e["type"] == "routing_request"]
+        state = svc.store.get_adapter_state("feishu", "pending:routing")
+        assert isinstance(state, dict) and len(state["items"]) == 2
+        assert state["window_start"] > 0
+
+        r2 = svc.poll_feishu_once()
+        assert r2["duplicates"] == 2 and not r2["errors"], r2
+        assert not [e for e in svc.list_events(sup["super_id"])
+                    if e["type"] == "routing_request"]
+        state = svc.store.get_adapter_state("feishu", "pending:routing")
+        assert len(state["items"]) == 2
+
+        state["window_start"] = time.time() - 301
+        svc.store.set_adapter_state("feishu", "pending:routing", state)
+        r3 = svc.poll_feishu_once()
+        assert r3["flushed"] == 2 and not r3["errors"], r3
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["urgent"] is False
+        assert payload["count"] == 2
+        assert {m["external_msg_id"] for m in payload["messages"]} == {"m1", "m2"}
+        assert "【紧急】" not in events[0]["summary"]
+        state_after = svc.store.get_adapter_state("feishu", "pending:routing")
+        assert state_after["items"] == []
+        svc.poll_feishu_once()
+        assert len([e for e in svc.list_events(sup["super_id"])
+                    if e["type"] == "routing_request"]) == 1
+    finally:
+        svc.close()
+
+
+def test_feishu_urgent_messages_deliver_immediately_and_stay_separate(tmp_path, monkeypatch):
+    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        adapter_aggregate_window_sec=300.0)
+    try:
+        fixture.write_text(json.dumps({"nextSince": 4000, "items": [
+            _feishu_msg("m_norm", "c1", "研发群", "u_alice", "alice", "普通需求"),
+            _feishu_msg("m_sender", "c1", "研发群", "u_arks", "Arks平台", "请尽快看下"),
+            _feishu_msg("m_chat", "c2", "日志告警群", "u_bob", "bob", "磁盘要满了"),
+            _feishu_msg("m_kw", "c3", "研发群", "u_carol", "carol", "p0-登录失败"),
+        ]}, ensure_ascii=False), encoding="utf-8")
+        r1 = svc.poll_feishu_once()
+        assert r1["messages"] == 4 and r1["needs_routing"] == 4, r1
+        assert r1["urgent"] == 3 and not r1["errors"], r1
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1
+        urgent_ev = events[0]
+        payload = urgent_ev["payload"]
+        assert payload["urgent"] is True
+        assert urgent_ev["summary"].startswith("【紧急】")
+        assert payload["count"] == 3
+        assert {m["external_msg_id"] for m in payload["messages"]} == \
+            {"m_sender", "m_chat", "m_kw"}
+        state = svc.store.get_adapter_state("feishu", "pending:routing")
+        assert [x["external_msg_id"] for x in state["items"]] == ["m_norm"]
+        digest = svc._build_digest(sup, events)
+        urgent_line = [ln for ln in digest.splitlines()
+                       if f"event#{urgent_ev['seq']}" in ln][0]
+        assert "紧急" in urgent_line
+
+        state["window_start"] = time.time() - 301
+        svc.store.set_adapter_state("feishu", "pending:routing", state)
+        r2 = svc.poll_feishu_once()
+        assert r2["flushed"] == 1 and not r2["errors"], r2
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 2
+        normal_ev = [e for e in events if not e["payload"].get("urgent")][0]
+        assert normal_ev["payload"]["urgent"] is False
+        assert normal_ev["payload"]["external_msg_id"] == "m_norm"
+        assert "普通需求" in normal_ev["payload"]["text"]
+        assert not normal_ev["payload"].get("messages")
+        assert "【紧急】" not in normal_ev["summary"]
+        digest2 = svc._build_digest(sup, events)
+        normal_line = [ln for ln in digest2.splitlines()
+                       if f"event#{normal_ev['seq']}" in ln][0]
+        assert "紧急" not in normal_line
+    finally:
+        svc.close()
+
+
+def test_feishu_pending_buffer_persists_across_restart(tmp_path, monkeypatch):
+    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
+    fixture.write_text(json.dumps({"nextSince": 4000, "items": [
+        _feishu_msg("m_persist", "c1", "研发群", "u_alice", "alice", "重启前普通消息"),
+    ]}, ensure_ascii=False), encoding="utf-8")
+    svc1, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        adapter_aggregate_window_sec=300.0)
+    try:
+        r1 = svc1.poll_feishu_once()
+        assert r1["messages"] == 1 and not r1["errors"], r1
+        assert not [e for e in svc1.list_events(sup["super_id"])
+                    if e["type"] == "routing_request"]
+        state = svc1.store.get_adapter_state("feishu", "pending:routing")
+        assert [x["external_msg_id"] for x in state["items"]] == ["m_persist"]
+    finally:
+        svc1.close()
+
+    svc2, _log_path2 = _make_service(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        adapter_aggregate_window_sec=300.0)
+    try:
+        sup2 = svc2.store.list_supers()[0]
+        assert sup2["super_id"] == sup["super_id"]
+        svc2.poll_feishu_once(sup["super_id"])
+        assert not [e for e in svc2.list_events(sup["super_id"])
+                    if e["type"] == "routing_request"]
+        state2 = svc2.store.get_adapter_state("feishu", "pending:routing")
+        assert [x["external_msg_id"] for x in state2["items"]] == ["m_persist"]
+        state2["window_start"] = time.time() - 301
+        svc2.store.set_adapter_state("feishu", "pending:routing", state2)
+        svc2.poll_feishu_once(sup["super_id"])
+        events = [e for e in svc2.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["urgent"] is False
+        assert payload["external_msg_id"] == "m_persist"
+        assert "重启前普通消息" in payload["text"]
+    finally:
+        svc2.close()
+
+
+def test_urgent_rules_are_configurable(tmp_path, monkeypatch):
+    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        adapter_aggregate_window_sec=300.0,
+        urgent_senders="值班小助手", urgent_chat_patterns="值班群",
+        urgent_text_patterns="火警")
+    try:
+        fixture.write_text(json.dumps({"nextSince": 4000, "items": [
+            _feishu_msg("m_custom_sender", "c1", "研发群", "u1", "值班小助手", "看下"),
+            _feishu_msg("m_custom_chat", "c2", "值班群", "u2", "bob", "有人吗"),
+            _feishu_msg("m_custom_kw", "c3", "研发群", "u3", "carol", "火警演练"),
+            _feishu_msg("m_default", "c4", "日志告警群", "u4", "Arks平台", "P0-登录失败"),
+        ]}, ensure_ascii=False), encoding="utf-8")
+        r = svc.poll_feishu_once()
+        assert r["urgent"] == 3 and r["messages"] == 4, r
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "routing_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["urgent"] is True
+        assert {m["external_msg_id"] for m in payload["messages"]} == \
+            {"m_custom_sender", "m_custom_chat", "m_custom_kw"}
+        state = svc.store.get_adapter_state("feishu", "pending:routing")
+        assert [x["external_msg_id"] for x in state["items"]] == ["m_default"]
+    finally:
+        svc.close()
+
+
+def test_build_digest_marks_urgent_events(tmp_path, monkeypatch):
+    svc, _log_path = _make_service(tmp_path, monkeypatch, auto_wake=False)
+    try:
+        events = [
+            {"seq": 1, "type": "routing_request", "worker_id": None,
+             "summary": "【紧急】来源 feishu 收到待研判消息（话题 th1）",
+             "payload": {"urgent": True, "details": "urgent-detail"}},
+            {"seq": 2, "type": "routing_request", "worker_id": None,
+             "summary": "来源 feishu 收到待研判消息（话题 th2）",
+             "payload": {"urgent": False, "details": "normal-detail"}},
+        ]
+        digest = svc._build_digest({}, events)
+        lines = digest.splitlines()
+        urgent_line = [ln for ln in lines if "event#1" in ln][0]
+        normal_line = [ln for ln in lines if "event#2" in ln][0]
+        assert "[紧急]" in urgent_line and "【紧急】" in urgent_line
+        assert "[紧急]" not in normal_line and "【紧急】" not in normal_line
+        assert "优先处理" in digest
     finally:
         svc.close()
