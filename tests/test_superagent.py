@@ -2761,6 +2761,10 @@ def test_topic_router_new_topic_uses_independent_agent_session(tmp_path, monkeyp
         router_prompts = [r for r in logs if r.get("type") == "prompt"
                           and "[Topic Router Task]" in (r.get("text") or "")]
         assert len(router_prompts) == 1
+        fallback_tickets = [t for t in svc.list_tickets(sup["super_id"])
+                            if t.get("dispatch_policy") == "confirm"
+                            and str(t.get("title") or "").startswith("[待确认]")]
+        assert len(fallback_tickets) == 1
         p1 = router_prompts[0]
         assert "c9:m_new1" in p1["text"] and "新话题一" in p1["text"]
         assert "Superagent Router" in p1["text"]
@@ -2827,5 +2831,70 @@ def test_topic_agent_output_parsing(tmp_path, monkeypatch):
         assert "m3" not in decisions and "x" not in decisions
         with pytest.raises(ValueError):
             svc._parse_topic_agent_decisions("not a json output", ["m1"])
+    finally:
+        svc.close()
+
+
+def test_list_pending_actions_and_router_tick(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        router_agent_enabled=False, router_tick_interval_sec=1800.0)
+    try:
+        sid = sup["super_id"]
+        ticket = svc.create_ticket(sid, title="等确认工单", dispatch_policy="confirm")
+        svc.update_ticket(ticket["ticket_id"], status="waiting_human",
+                          waiting_on="human", open_question="确认执行？")
+        svc.store.create_worker("w-attn", sid, "待审批任务", "prompt", "fake",
+                                str(tmp_path), conversation_id="conv-a",
+                                status="needs_attention")
+        svc.store.create_worker("w-fail", sid, "失败任务", "prompt", "fake",
+                                str(tmp_path), status="failed")
+        pending = svc.list_pending_actions(sid)
+        assert pending["count"] == 2, pending
+        assert pending["tickets"][0]["ticket_id"] == ticket["ticket_id"]
+        assert pending["tickets"][0]["open_question"] == "确认执行？"
+        assert [w["worker_id"] for w in pending["workers"]] == ["w-attn"]
+        assert [w["worker_id"] for w in pending["failed_workers"]] == ["w-fail"]
+
+        assert svc._maybe_enqueue_router_tick() == 1
+        assert svc._maybe_enqueue_router_tick() == 0
+        assert _router_queue(svc)[0]["kind"] == "router_tick"
+        prompts = []
+
+        def fake_turn(sup_obj, prompt, session, conversation_id):
+            prompts.append(prompt)
+            return {"result": '{"notify": true, "summary": "有 1 张待确认工单：等确认工单"}',
+                    "session_id": "conv-router-a"}
+
+        monkeypatch.setattr(svc, "_invoke_router_turn", fake_turn)
+        res = svc.process_topic_router_once()
+        assert res["processed"] and res["notify"] is True, res
+        assert "定时巡检（Router Tick）" in prompts[0]
+        assert "[Topic Router Tick Task]" in prompts[0]
+        events = svc.list_events(sid)
+        assert len(events) == 1 and events[0]["type"] == "router_tick"
+        assert "等确认工单" in events[0]["summary"]
+
+        svc.store.set_adapter_state("topic_router", "tick", {"last_tick_at": 0})
+        assert svc._maybe_enqueue_router_tick() == 1
+        monkeypatch.setattr(
+            svc, "_invoke_router_turn",
+            lambda *a, **k: {"result": '{"notify": false, "summary": ""}',
+                             "session_id": "conv-router-a"})
+        res2 = svc.process_topic_router_once()
+        assert res2["processed"] and res2["notify"] is False, res2
+        assert len(svc.list_events(sid)) == 1
+
+        svc.store.set_adapter_state("topic_router", "tick", {"last_tick_at": 0})
+        assert svc._maybe_enqueue_router_tick() == 1
+
+        def boom(*a, **k):
+            raise RuntimeError("acp down")
+
+        monkeypatch.setattr(svc, "_invoke_router_turn", boom)
+        res3 = svc.process_topic_router_once()
+        assert res3["processed"] and res3["notify"] is True, res3
+        assert res3.get("fallback") is True
+        assert len(svc.list_events(sid)) == 2
     finally:
         svc.close()

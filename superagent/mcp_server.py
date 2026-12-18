@@ -465,6 +465,16 @@ def promote_superagent(conversation_id: str = "", name: str = "") -> str:
 
 
 @mcp.tool()
+def list_pending_actions(super_id: str = "") -> str:
+    """列出需要用户处理的事项：待确认(waiting_human)工单、待审批(needs_attention)worker、失败 worker。"""
+    path = "/api/pending_actions"
+    sid = _sid(super_id)
+    if sid:
+        path += "?" + urlencode({"super_id": sid})
+    return json.dumps(_request("GET", path), ensure_ascii=False)
+
+
+@mcp.tool()
 def noop(reason: str = "") -> str:
     """声明本次事件无需动作（显式结束本次决策）。"""
     return json.dumps({"ok": True, "noop": True, "reason": reason}, ensure_ascii=False)

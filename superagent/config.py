@@ -60,6 +60,7 @@ class Config:
     router_agent_acp_cli: str = ""
     router_agent_poll_interval_sec: float = 1.0
     router_agent_max_attempts: int = 3
+    router_tick_interval_sec: float = 1800.0
     topic_agent_enabled: bool = True
     topic_agent_acp_cli: str = ""
     topic_agent_max_batch: int = 30
@@ -132,6 +133,8 @@ class Config:
             router_agent_poll_interval_sec=_env_float(
                 "SUPERAGENT_ROUTER_AGENT_POLL_INTERVAL_SEC", 1.0),
             router_agent_max_attempts=_env_int("SUPERAGENT_ROUTER_AGENT_MAX_ATTEMPTS", 3),
+            router_tick_interval_sec=_env_float(
+                "SUPERAGENT_ROUTER_TICK_INTERVAL_SEC", 1800.0),
             topic_agent_enabled=_env_bool("SUPERAGENT_TOPIC_AGENT", True),
             topic_agent_acp_cli=os.environ.get(
                 "SUPERAGENT_TOPIC_AGENT_ACP_CLI", "").strip(),

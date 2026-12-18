@@ -89,6 +89,9 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                          "pid": __import__("os").getpid(), "data_dir": svc.cfg.data_dir}
         if method == "GET" and parts == ["api", "state"]:
             return 200, {"ok": True, **svc.get_state()}
+        if method == "GET" and parts == ["api", "pending_actions"]:
+            return 200, {"ok": True, **svc.list_pending_actions(
+                query.get("super_id") or None)}
 
         if len(parts) >= 2 and parts[:2] == ["api", "superagents"]:
             if method == "GET" and len(parts) == 2:

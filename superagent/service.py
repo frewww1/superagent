@@ -2370,6 +2370,10 @@ class SuperagentService:
         while not self._stop_event.is_set():
             self._router_wakeup.clear()
             try:
+                self._maybe_enqueue_router_tick()
+            except Exception:
+                logger.exception("router tick schedule failed")
+            try:
                 self.process_topic_router_once()
             except Exception:
                 logger.exception("topic router tick failed")
@@ -2391,6 +2395,17 @@ class SuperagentService:
             next_retry = 0.0
         if next_retry > time.time():
             return {"processed": False, "reason": "backoff", "bundle_id": bundle_id}
+        if str(bundle.get("kind") or "") == "router_tick":
+            try:
+                outcome = self._process_router_tick(bundle)
+            except Exception as e:
+                logger.warning("router tick failed: %s", e)
+                outcome = {"processed": False, "error": str(e)}
+            with self._lock:
+                cur = [x for x in self._load_router_queue()
+                       if str(x.get("bundle_id") or "") != bundle_id]
+                self._save_router_queue(cur)
+            return {"processed": bool(outcome.get("processed")), **outcome}
         try:
             outcome = self._process_closed_topic(bundle)
         except Exception as e:
@@ -2525,6 +2540,18 @@ class SuperagentService:
         agent_res = self._run_topic_router_agent(
             sup, bundle, thread_id, needs, results, routed_ticket_ids)
         self._link_topic_bundle(bundle, thread_id, routed_ticket_ids)
+        unresolved: list[dict] = []
+        if thread_id:
+            unresolved = [m for m in self.store.list_thread_messages(thread_id, limit=200)
+                          if m.get("disposition") == "needs_routing"]
+        if unresolved:
+            # Router agent 未对全部消息完成归类：兜底建 [待确认] 工单，不静默丢弃
+            try:
+                self._router_fallback_confirm_ticket(
+                    bundle, "router agent 未能对全部消息完成路由")
+                self._link_topic_bundle(bundle, thread_id, routed_ticket_ids)
+            except Exception as fe:
+                logger.warning("router unresolved fallback failed: %s", fe)
         return {"mode": "router_agent", "thread_id": thread_id,
                 "routed_tickets": routed_ticket_ids, "agent_called": True,
                 "agent_result": str(agent_res.get("result") or "")[:500]}
@@ -2570,23 +2597,20 @@ class SuperagentService:
             "dispatch_policy=confirm 的人工确认工单。处理完用一两句话给出路由结论即可。")
         return "\n".join(lines)
 
-    def _run_topic_router_agent(self, sup: dict, bundle: dict, thread_id: str,
-                                needs: list[dict], results: list[dict],
-                                routed_ticket_ids: list[str]) -> dict:
-        cwd = os.path.abspath(sup.get("cwd") or self.default_cwd)
-        acp_cli = (str(getattr(self.cfg, "router_agent_acp_cli", "") or "").strip()
-                   or str(getattr(self.cfg, "acp_cli", "buddycn") or "buddycn"))
+    def _router_session_info(self) -> tuple[dict, str, bool]:
         session = self.store.get_adapter_state(
             self._ROUTER_ADAPTER, self._ROUTER_SESSION_KEY)
         if not isinstance(session, dict):
             session = {}
         conversation_id = str(session.get("conversation_id") or "").strip()
         inject_rules = not (conversation_id and session.get("prompt_injected_at"))
-        router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
-                           or "superagent-router")
-        prompt = self._build_topic_router_prompt(
-            sup, bundle, thread_id, needs,
-            load_router_skill_rules(cwd, router_skill), inject_rules)
+        return session, conversation_id, inject_rules
+
+    def _invoke_router_turn(self, sup: dict, prompt: str, session: dict,
+                            conversation_id: str) -> dict:
+        cwd = os.path.abspath(sup.get("cwd") or self.default_cwd)
+        acp_cli = (str(getattr(self.cfg, "router_agent_acp_cli", "") or "").strip()
+                   or str(getattr(self.cfg, "acp_cli", "buddycn") or "buddycn"))
         turn = AcpTurn()
         self._router_turn = turn
         try:
@@ -2609,9 +2633,137 @@ class SuperagentService:
             "conversation_id": new_sid,
             "prompt_injected_at": session.get("prompt_injected_at") or _now(),
             "last_used_at": _now(),
-            "last_topic": str(bundle.get("external_id") or ""),
         })
         return res
+
+    def _run_topic_router_agent(self, sup: dict, bundle: dict, thread_id: str,
+                                needs: list[dict], results: list[dict],
+                                routed_ticket_ids: list[str]) -> dict:
+        cwd = os.path.abspath(sup.get("cwd") or self.default_cwd)
+        session, conversation_id, inject_rules = self._router_session_info()
+        router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
+                           or "superagent-router")
+        prompt = self._build_topic_router_prompt(
+            sup, bundle, thread_id, needs,
+            load_router_skill_rules(cwd, router_skill), inject_rules)
+        return self._invoke_router_turn(sup, prompt, session, conversation_id)
+
+    def _router_tick_super_id(self) -> str:
+        configured = (str(getattr(self.cfg, "feishu_adapter_super_id", "") or "")
+                      or os.environ.get("SUPERAGENT_ADAPTER_SUPER_ID", "").strip()
+                      or os.environ.get("SUPERAGENT_FEISHU_SUPER_ID", "").strip())
+        if configured:
+            try:
+                return self._require_super(configured)["super_id"]
+            except Exception:
+                pass
+        try:
+            return self._require_super(None)["super_id"]
+        except Exception:
+            supers = self.store.list_supers()
+            return supers[-1]["super_id"] if supers else ""
+
+    def _maybe_enqueue_router_tick(self) -> int:
+        interval = float(getattr(self.cfg, "router_tick_interval_sec", 1800.0) or 0.0)
+        if interval <= 0:
+            return 0
+        now = time.time()
+        state = self.store.get_adapter_state(self._ROUTER_ADAPTER, "tick")
+        last = 0.0
+        if isinstance(state, dict):
+            try:
+                last = float(state.get("last_tick_at") or 0.0)
+            except (TypeError, ValueError):
+                last = 0.0
+        if last > 0 and now - last < interval:
+            return 0
+        sid = self._router_tick_super_id()
+        if not sid:
+            return 0
+        with self._lock:
+            items = self._load_router_queue()
+            if any(isinstance(x, dict) and x.get("kind") == "router_tick"
+                   for x in items):
+                self.store.set_adapter_state(
+                    self._ROUTER_ADAPTER, "tick", {"last_tick_at": now})
+                return 0
+            items.append({
+                "bundle_id": f"router_tick:{int(now * 1000)}",
+                "kind": "router_tick", "super_id": sid,
+                "created_at": now, "attempts": 0,
+            })
+            self._save_router_queue(items)
+        self.store.set_adapter_state(
+            self._ROUTER_ADAPTER, "tick", {"last_tick_at": now})
+        self._router_wakeup.set()
+        return 1
+
+    def _tick_fallback_pending(self, super_id: str) -> tuple[bool, str]:
+        try:
+            pending = self.list_pending_actions(super_id)
+        except Exception:
+            return False, ""
+        count = int(pending.get("count") or 0)
+        if count <= 0:
+            return False, ""
+        parts: list[str] = []
+        tickets = pending.get("tickets") or []
+        if tickets:
+            parts.append("待确认工单 %d 张：%s" % (
+                len(tickets),
+                "；".join(f"{t.get('ticket_id')} {t.get('title') or ''}".strip()
+                          for t in tickets[:5])))
+        workers = pending.get("workers") or []
+        if workers:
+            parts.append("待审批 worker %d 个：%s" % (
+                len(workers), ", ".join(str(w.get("worker_id") or "")
+                                       for w in workers[:5])))
+        summary = f"后台巡检：有 {count} 项待你处理。"
+        if parts:
+            summary += " " + "；".join(parts)
+        return True, summary
+
+    def _process_router_tick(self, item: dict) -> dict:
+        sid = str(item.get("super_id") or "")
+        sup = self._require_super(sid)
+        cwd = os.path.abspath(sup.get("cwd") or self.default_cwd)
+        router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
+                           or "superagent-router")
+        rules_text = load_router_skill_rules(cwd, router_skill)
+        prompt = (
+            "[Topic Router 定时巡检 / Router Tick]\n" + rules_text + "\n\n"
+            "[Topic Router Tick Task]\n"
+            "这是后台 Topic Router 的定时巡检事件，不是新话题消息，不需要做话题消息归类。\n"
+            "请按 Router 技能中的「定时巡检（Router Tick）」章节执行：检查需要用户处理的事项"
+            "（待确认工单/待审批 worker 等），有需要用户处理/决策的内容时合并成简短中文摘要；"
+            "没有需要处理的事项则 notify=false。\n"
+            "只输出严格 JSON（不要 markdown 代码块、不要额外说明）："
+            '{"notify": true|false, "summary": "..."}\n'
+            "不要调用 ack_events 或创建新工单。")
+        session, conversation_id, _inject = self._router_session_info()
+        fallback = False
+        try:
+            res = self._invoke_router_turn(sup, prompt, session, conversation_id)
+            payload = self._extract_json_object(str(res.get("result") or ""))
+            if not isinstance(payload, dict):
+                raise ValueError("router tick output is not JSON object")
+            notify = bool(payload.get("notify"))
+            summary = str(payload.get("summary") or "").strip()
+        except Exception as e:
+            logger.warning("router tick agent failed, fallback: %s", e)
+            fallback = True
+            notify, summary = self._tick_fallback_pending(sid)
+            if not notify:
+                return {"processed": True, "notify": False, "fallback": True,
+                        "error": str(e)}
+        if notify and summary:
+            self.store.add_event(sid, None, "router_tick", summary[:2000], {
+                "summary": summary, "source": "topic_router_tick"})
+            result = {"processed": True, "notify": True, "summary": summary[:500]}
+            if fallback:
+                result["fallback"] = True
+            return result
+        return {"processed": True, "notify": False}
 
     def _router_fallback_confirm_ticket(self, bundle: dict, error: str) -> None:
         super_id = str(bundle.get("super_id") or "")
@@ -3431,6 +3583,61 @@ class SuperagentService:
             out.append(item)
         return out
 
+    def list_pending_actions(self, super_id: str | None = None) -> dict:
+        """汇总需要用户处理的事项：待确认工单、待审批 worker、失败 worker。"""
+        supers = [self._require_super(super_id)] if super_id else self.store.list_supers()
+        tickets_out: list[dict] = []
+        workers_out: list[dict] = []
+        failed_out: list[dict] = []
+        for sup in supers:
+            sid = sup["super_id"]
+            for ticket in self.store.list_tickets(
+                    super_id=sid, include_closed=False, limit=500):
+                if str(ticket.get("status") or "") != "waiting_human":
+                    continue
+                inputs = self.store.list_ticket_inputs(
+                    ticket["ticket_id"], pending_only=True, limit=20)
+                tickets_out.append({
+                    "ticket_id": ticket["ticket_id"],
+                    "title": ticket.get("title") or "",
+                    "kind": ticket.get("kind") or "",
+                    "status": ticket.get("status") or "",
+                    "dispatch_policy": ticket.get("dispatch_policy") or "",
+                    "open_question": ticket.get("open_question") or "",
+                    "source": ticket.get("source") or "",
+                    "requester": ticket.get("requester") or "",
+                    "origin_thread_id": ticket.get("origin_thread_id") or "",
+                    "pending_inputs": len(inputs),
+                    "updated_at": ticket.get("updated_at") or "",
+                    "created_at": ticket.get("created_at") or "",
+                })
+            for worker in self.list_workers(sid):
+                status = str(worker.get("status") or "").strip()
+                if status == "needs_attention":
+                    full = self.get_worker(worker["worker_id"])
+                    workers_out.append({
+                        "worker_id": worker["worker_id"],
+                        "title": worker.get("title") or "",
+                        "ticket_id": worker.get("ticket_id") or "",
+                        "status": status,
+                        "pending_interactions": full.get("pending_interactions") or [],
+                    })
+                elif status == "failed":
+                    failed_out.append({
+                        "worker_id": worker["worker_id"],
+                        "title": worker.get("title") or "",
+                        "ticket_id": worker.get("ticket_id") or "",
+                        "error": str(worker.get("error") or "")[:300],
+                        "updated_at": worker.get("updated_at") or "",
+                    })
+        tickets_out.sort(key=lambda x: str(x.get("updated_at") or ""))
+        return {
+            "tickets": tickets_out,
+            "workers": workers_out,
+            "failed_workers": failed_out,
+            "count": len(tickets_out) + len(workers_out),
+        }
+
     def get_state(self) -> dict:
         supers = self.list_superagents()
         workers = self.store.list_workers()
@@ -3517,6 +3724,11 @@ class SuperagentService:
                 if len(text) > 1200:
                     text = text[:1200] + "…"
                 lines.append(f"  details: {text}")
+        if any(ev.get("type") == "router_tick" for ev in events):
+            lines.append(
+                "【router_tick】这是后台 Topic Router 的定时巡检汇总：若 summary 中有需要用户处理的"
+                "事项，请向用户清晰汇报（可用 list_pending_actions 查看完整待处理清单）；"
+                "不需要做话题路由或派发 worker，处理完 ack_events 并简短汇报或 noop。")
         if any(ev.get("type") == "routing_request" for ev in events):
             router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
                                or "superagent-router")
