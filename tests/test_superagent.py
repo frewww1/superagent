@@ -1727,24 +1727,26 @@ def test_feishu_larkbridge_adapter_polls_and_manages_topics(tmp_path, monkeypatc
                         "我跟别人说的话", chat_type=1),
         ]}, ensure_ascii=False), encoding="utf-8")
         r1 = svc.poll_feishu_once()
-        assert r1["messages"] == 3 and r1["created"] == 2 and r1["merged"] == 1, r1
+        assert r1["messages"] == 6 and r1["created"] == 2 and r1["merged"] == 4, r1
         assert not r1["errors"]
         topics = _all_topics(svc, sup["super_id"])
         assert len(topics) == 2
         by_chat = {t["chat_id"]: t for t in topics}
         assert [m["message_id"] for m in
-                svc.store.list_topic_messages(by_chat["c1"]["topic_id"])] == ["m1", "m2"]
+                svc.store.list_topic_messages(by_chat["c1"]["topic_id"])] == [
+                    "m1", "m2", "m_self", "m_self_at"]
         assert [m["message_id"] for m in
-                svc.store.list_topic_messages(by_chat["c2"]["topic_id"])] == ["m3"]
+                svc.store.list_topic_messages(by_chat["c2"]["topic_id"])] == [
+                    "m3", "m_self_dm"]
         assert by_chat["c2"]["trigger"] == "dm"
         assert svc.list_threads(sup["super_id"]) == []
 
         r2 = svc.poll_feishu_once()
-        assert r2["duplicates"] == 3 and r2["messages"] == 0, r2
+        assert r2["duplicates"] == 6 and r2["messages"] == 0, r2
         for topic in topics:
             svc.store.update_topic(topic["topic_id"], last_active_at="2000-01-01T00:00:00")
         r3 = svc.poll_feishu_once()
-        assert r3["handed"] == 3, r3
+        assert r3["handed"] == 6, r3
         threads = svc.list_threads(sup["super_id"])
         assert len(threads) == 2
         assert {t["source"] for t in threads} == {"feishu"}
@@ -1757,7 +1759,8 @@ def test_feishu_larkbridge_adapter_polls_and_manages_topics(tmp_path, monkeypatc
                              if (t.get("channel_ref") or {}).get("chat_id") == "c1")
         msgs = svc.get_thread(thread_for_c1["thread_id"])["messages"]
         assert {m["disposition"] for m in msgs} == {"needs_routing"}
-        assert {m["external_msg_id"] for m in msgs} == {"m1", "m2"}
+        assert {m["external_msg_id"] for m in msgs} == {
+            "m1", "m2", "m_self", "m_self_at"}
     finally:
         svc.close()
 
@@ -2630,16 +2633,86 @@ def test_feishu_topic_triggers_and_same_topic_aggregation(tmp_path, monkeypatch)
              "is_self": True},
         ]
         res = svc.process_topic_messages(sid, msgs, now=time.time())
-        assert res["created"] == 1 and res["merged"] == 0 and res["ignored"] == 3, res
-        assert res["self_ignored"] == 2, res
+        assert res["created"] == 1 and res["merged"] == 1 and res["ignored"] == 4, res
+        assert res["self_messages"] == 2, res
         topics = {t["chat_id"]: t for t in _all_topics(svc, sid)}
         assert set(topics) == {"dm1"}
         assert topics["dm1"]["trigger"] == "dm"
         assert [m["message_id"] for m in
-                svc.store.list_topic_messages(topics["dm1"]["topic_id"])] == ["d1"]
+                svc.store.list_topic_messages(topics["dm1"]["topic_id"])] == ["d1", "d2"]
     finally:
         svc.close()
 
+
+
+def test_self_message_cannot_anchor_new_topic_but_kept_as_context(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=True)
+    try:
+        sid = sup["super_id"]
+        msg = {"message_id": "self-dm-1", "chat_id": "dm-zhu", "chat_name": "朱毅坤",
+               "chat_type": 1, "sender": "刘伟傑", "from_id": "ou_self",
+               "text": "你说，工具到底要mcp化还是skill化呢", "trigger": "dm",
+               "is_self": True, "create_time": int(time.time())}
+
+        def fake_agent(super_id, messages, candidates):
+            return {str(m.get("message_id")): {
+                "action": "new", "title": "不应建话题", "summary": "x"}
+                for m in messages}
+
+        monkeypatch.setattr(svc, "_run_topic_agent", fake_agent)
+        res = svc.process_topic_messages(sid, [msg], now=time.time())
+        assert res["created"] == 0 and res["ignored"] == 1, res
+        assert res["self_messages"] == 1, res
+        assert _all_topics(svc, sid) == []
+        recent = svc.store.list_recent_messages(sid, "dm-zhu", status="unassigned")
+        assert any(r["message_id"] == "self-dm-1" and r["text"] == msg["text"]
+                   for r in recent)
+    finally:
+        svc.close()
+
+
+def test_self_message_can_be_backfill_context_for_later_topic(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=True)
+    try:
+        sid = sup["super_id"]
+        base = int(time.time())
+        self_msg = {"message_id": "self-ctx-1", "chat_id": "dm-zhu",
+                    "chat_name": "朱毅坤", "chat_type": 1, "sender": "刘伟傑",
+                    "from_id": "ou_self", "text": "我这边已经在看 MCP 和 skill 的差别了",
+                    "trigger": "", "is_self": True, "create_time": base}
+
+        def fake_ignore(super_id, messages, candidates):
+            return {str(m.get("message_id")): {"action": "ignore"} for m in messages}
+
+        monkeypatch.setattr(svc, "_run_topic_agent", fake_ignore)
+        svc.process_topic_messages(sid, [self_msg], now=base)
+
+        seen_prompts = []
+
+        def fake_topic(super_id, messages, candidates):
+            for m in messages:
+                seen_prompts.append(("batch", m))
+            return {str(m.get("message_id")): {
+                "action": "new", "title": "工具选型讨论", "summary": "上下文含我之前的说明",
+                "backfill_message_ids": ["self-ctx-1"]}
+                for m in messages if not m.get("is_self")}
+
+        monkeypatch.setattr(svc, "_run_topic_agent", fake_topic)
+        colleague = {"message_id": "colleague-1", "chat_id": "dm-zhu",
+                     "chat_name": "朱毅坤", "chat_type": 1, "sender": "朱毅坤",
+                     "from_id": "u_zhu", "text": "那你觉得 MCP 难分发怎么办",
+                     "trigger": "dm", "is_self": False, "create_time": base + 60}
+        res = svc.process_topic_messages(sid, [colleague], now=base + 60)
+        assert res["created"] == 1, res
+        topic = _all_topics(svc, sid)[0]
+        msgs = svc.store.list_topic_messages(topic["topic_id"])
+        assert [m["message_id"] for m in msgs] == ["self-ctx-1", "colleague-1"]
+    finally:
+        svc.close()
 
 
 def test_topic_cleanup_deletes_closed_ticket_and_overflow_oldest(tmp_path, monkeypatch):

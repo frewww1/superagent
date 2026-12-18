@@ -1881,12 +1881,12 @@ class SuperagentService:
     _TOPIC_AGENT_ADAPTER = "topic_agent"
     _TOPIC_AGENT_SESSION_KEY = "session"
     _TOPIC_AGENT_CLEANUP_KEY = "last_cleanup_at"
-    _TOPIC_AGENT_RULES_VERSION = 6
+    _TOPIC_AGENT_RULES_VERSION = 7
 
     _TOPIC_AGENT_RULES = """你是后台独立的 Topic Agent，负责飞书消息的话题归属判定。输入是一批飞书消息，已按会话整理为 conversation_contexts（每个会话包含本批 messages 和同会话更早的 earlier_unassigned_messages），并给出全局 candidate_topics（可跨会话的已有话题）。
 核心原则：是否新话题要判断「消息所在的上下文合起来是否构成一个值得跟进的新话题」，不能逐条看，也不能只凭是否私聊、@我、我@别人或紧急。
 话题定义：上下文里明确出现一个需要我（或我的助手）了解、跟进、处理或答复的诉求/问题/任务/事项，并具备可理解的前因后果；或是对某个已有候选话题的延续。只是别人之间讨论某个业务事项、同步工作信息或通知，不是需要我答复/处理的诉求。
-最重要红线：is_self=true 的消息是账号本人发给别人的话（包括私聊里我向对方提问/安排工作、群里我 @ 别人），不是别人向我提出的诉求，绝不能作为新话题锚点，也不能因此触发回复；一律 ignore。
+最重要红线：is_self=true 的消息是账号本人发给别人的话（包括私聊里我向对方提问/安排工作、群里我 @ 别人），不是别人向我提出的诉求，绝不能作为新话题锚点，也不能单独触发回复；但它可以是重要参考上下文：若与已有话题或同批新话题相关，应 merge 进该话题，或放进 new 的 backfill_message_ids 作为上下文；与任何话题无关时才 ignore（ignore 的消息会保留为后续话题的回填上下文）。
 判定规则：
 1. merge：属于某个已有候选话题（可跨私聊/群/来源，只要内容确实是同一件事）；topic_id 只能选 candidate_topics 中已有 topic_id，或本批 action=new 锚点的 "pending:<锚点 message_id>"（同一件事跨会话也可合并，但不要跨会话硬并无关消息）。
 2. new：该会话的上下文合起来确实构成一个新话题。
@@ -1913,7 +1913,7 @@ class SuperagentService:
         sid = sup["super_id"]
         now_ts = float(now if now is not None else time.time())
         stats = {"received": 0, "duplicates": 0, "merged": 0, "created": 0,
-                 "ignored": 0, "self_ignored": 0, "handed": 0, "errors": []}
+                 "ignored": 0, "self_messages": 0, "handed": 0, "errors": []}
         msgs: list[dict] = []
         seen_now: set[str] = set()
         for raw in messages or []:
@@ -1925,13 +1925,11 @@ class SuperagentService:
             if self.store.is_message_seen(mid):
                 stats["duplicates"] += 1
                 continue
-            if raw.get("is_self"):
-                self.store.mark_message_seen(mid, sid, "", "self_ignored")
-                stats["self_ignored"] += 1
-                continue
             seen_now.add(mid)
             msgs.append(raw)
         stats["received"] = len(msgs)
+        self_ids = {str(m.get("message_id") or "") for m in msgs if m.get("is_self")}
+        stats["self_messages"] = len(self_ids)
         stats["backfilled"] = 0
         explicit_map: dict[str, dict] = {}
         pending: list[dict] = []
@@ -1958,6 +1956,26 @@ class SuperagentService:
                 decisions = self._fallback_topic_decisions(chunk, {}, now_ts)
             if isinstance(decisions, dict):
                 decisions_all.update(decisions)
+        for mid in list(decisions_all.keys()):
+            decision = decisions_all.get(mid)
+            if mid in self_ids and isinstance(decision, dict):
+                if str(decision.get("action") or "").strip().lower() == "new":
+                    decisions_all[mid] = {"action": "ignore"}
+        for mid, decision in list(decisions_all.items()):
+            if mid in self_ids or not isinstance(decision, dict):
+                continue
+            if str(decision.get("action") or "").strip().lower() != "merge":
+                continue
+            topic_id = str(decision.get("topic_id") or "")
+            if not topic_id.startswith("pending:"):
+                continue
+            if topic_id.split(":", 1)[1] not in self_ids:
+                continue
+            text = next((str(m.get("text") or "") for m in msgs
+                         if str(m.get("message_id") or "") == mid), "").strip()
+            decisions_all[mid] = {"action": "new",
+                                  "title": (text[:40] or "话题"),
+                                  "summary": text[:300]}
         self._coalesce_topic_new_decisions(msgs, decisions_all)
         self._record_recent_messages(sid, msgs)
         batch_ids = {str(m.get("message_id") or "") for m in msgs}
@@ -2355,22 +2373,19 @@ class SuperagentService:
                     text_topics.setdefault(key, tid)
         for msg in messages:
             mid = str(msg.get("message_id") or "")
-            if msg.get("is_self"):
-                decisions[mid] = {"action": "ignore"}
-                continue
             cid = str(msg.get("chat_id") or "")
-            trigger = str(msg.get("trigger") or "") or ("urgent" if msg.get("urgent") else "")
+            is_self = bool(msg.get("is_self"))
+            trigger = "" if is_self else (
+                str(msg.get("trigger") or "") or ("urgent" if msg.get("urgent") else ""))
             sender = str(msg.get("sender") or msg.get("from_id") or "")
             text_key = self._norm_topic_text(str(msg.get("text") or ""))
             matched = text_topics.get((sender, text_key)) if text_key else None
-            if not matched and not trigger:
-                matched = recent_by_chat.get(cid) or None
-            if not matched and trigger:
+            if not matched:
                 matched = recent_by_chat.get(cid) or None
             if matched:
                 decisions[mid] = {"action": "merge", "topic_id": matched}
                 continue
-            if trigger:
+            if trigger and not is_self:
                 text = str(msg.get("text") or "")
                 decisions[mid] = {
                     "action": "new",

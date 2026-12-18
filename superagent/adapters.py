@@ -544,9 +544,6 @@ class FeishuWorkHubAdapter:
         if is_self and is_outbound_echo(self.service, text):
             return None
         has_mention = self._has_mention(item, text)
-        if is_self and self.ignore_self:
-            # 账号本人发给别人的消息（含私聊/群内 @ 别人）不是向助手的诉求，不能触发话题或自动回复
-            return None
         thread_id = str(item.get("threadId") or "").strip()
         reply_to_id = str(item.get("replyToId") or "").strip()
         is_at_me = bool(item.get("isAtMe"))
@@ -555,12 +552,17 @@ class FeishuWorkHubAdapter:
         urgent = (not is_self) and self._is_urgent(
             sender, chat_name, thread_title, text)
         trigger = ""
-        if is_dm:
+        if is_self:
+            # 账号本人发给别人的消息只作为上下文，不作为触发触发诉求的 trigger
+            if not self.ignore_self:
+                if is_dm:
+                    trigger = "dm"
+                elif has_mention:
+                    trigger = "self_at"
+        elif is_dm:
             trigger = "dm"
         elif is_at_me:
             trigger = "at_me"
-        elif is_self and has_mention:
-            trigger = "self_at"
         elif urgent:
             trigger = "urgent"
         try:
