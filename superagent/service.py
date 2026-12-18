@@ -1,4 +1,5 @@
 """Superagent 协调服务：会话注册、worker 生命周期、事件收件箱、合并唤醒与审批挂起。"""
+import json
 import logging
 import os
 import re
@@ -56,6 +57,10 @@ PROMOTE_INSTRUCTIONS = """[Superagent 已激活]
 
 def _now() -> str:
     return datetime.now().isoformat()
+
+
+def _iso_ts(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts)).isoformat()
 
 
 def _parse_iso(value: str) -> float:
@@ -179,6 +184,7 @@ class SuperagentService:
         self._router_thread: threading.Thread | None = None
         self._router_wakeup = threading.Event()
         self._router_turn: AcpTurn | None = None
+        self._topic_turn: AcpTurn | None = None
 
     def _turn_timeout(self) -> float | None:
         value = float(getattr(self.cfg, "turn_timeout_sec", 0.0) or 0.0)
@@ -223,6 +229,8 @@ class SuperagentService:
             turns = list(self._turns.values()) + list(self._wake_turns.values())
             if self._router_turn is not None:
                 turns.append(self._router_turn)
+            if self._topic_turn is not None:
+                turns.append(self._topic_turn)
             keys = list(self._interactions.keys())
             threads = (list(self._wake_threads.values())
                        + list(self._worker_threads.values())
@@ -1789,6 +1797,525 @@ class SuperagentService:
         self._emit_source_events(sup["super_id"], items, urgent=urgent)
 
     # ------------------------------------------------------------------
+    # Topic Agent 层：飞书话题持久化管理（LLM 归属判定/新建/忽略 + 5分钟静默交 Router + 清理）
+    # ------------------------------------------------------------------
+    _TOPIC_AGENT_ADAPTER = "topic_agent"
+    _TOPIC_AGENT_SESSION_KEY = "session"
+    _TOPIC_AGENT_CLEANUP_KEY = "last_cleanup_at"
+
+    _TOPIC_AGENT_RULES = """你是后台独立的 Topic Agent，负责飞书消息的话题归属管理。对输入中的每条消息给出三选一判定：
+1. merge：属于某个已有候选话题（只能选同一 chat_id 候选里的 topic_id）；
+2. new：不属于已有话题，但确实开启了一个新话题（私聊、@我、我@别人、紧急消息，或明确提出新需求/新问题；普通群闲聊/通知/刷屏不要新建）；
+3. ignore：无意义闲聊、通知、刷屏或与已有话题无关且不构成新话题。
+要求：同一话题的追问/补充必须 merge；不要把两条无关话题硬并；不确定时 ignore 或 merge 最相关候选。
+不要调用任何工具，只输出严格 JSON（不要 markdown 代码块、不要额外说明）：
+{"decisions":[{"message_id":"...","action":"merge","topic_id":"..."},{"message_id":"...","action":"new","title":"...","summary":"..."},{"message_id":"...","action":"ignore"}]}
+每条输入消息都必须有且仅有一条 decision。"""
+
+    def process_topic_messages(self, super_id: str | None, messages: list[dict],
+                               now: float | None = None) -> dict:
+        """飞书适配器每轮 poll 的入口：LLM 判定话题归属 -> 持久化话题 -> 静默交 Router -> 清理。"""
+        sup = self._require_super(super_id)
+        sid = sup["super_id"]
+        now_ts = float(now if now is not None else time.time())
+        stats = {"received": 0, "duplicates": 0, "merged": 0, "created": 0,
+                 "ignored": 0, "handed": 0, "errors": []}
+        msgs: list[dict] = []
+        seen_now: set[str] = set()
+        for raw in messages or []:
+            if not isinstance(raw, dict):
+                continue
+            mid = str(raw.get("message_id") or "").strip()
+            if not mid or mid in seen_now:
+                continue
+            if self.store.is_message_seen(mid):
+                stats["duplicates"] += 1
+                continue
+            seen_now.add(mid)
+            msgs.append(raw)
+        stats["received"] = len(msgs)
+        explicit_map: dict[str, dict] = {}
+        pending: list[dict] = []
+        for msg in msgs:
+            mid = str(msg.get("message_id") or "")
+            try:
+                topic = self._find_explicit_topic(sid, msg)
+                if topic is not None:
+                    explicit_map[mid] = topic
+                    continue
+                pending.append(msg)
+            except Exception as e:
+                stats["errors"].append({"message_id": mid, "stage": "explicit", "error": str(e)})
+                logger.warning("topic explicit merge failed (%s): %s", mid, e)
+        decisions_all: dict[str, dict] = {}
+        max_batch = max(1, int(getattr(self.cfg, "topic_agent_max_batch", 30) or 30))
+        for start in range(0, len(pending), max_batch):
+            chunk = pending[start:start + max_batch]
+            try:
+                decisions = self._decide_topic_assignments(sid, chunk, now_ts)
+            except Exception as e:
+                stats["errors"].append({"stage": "topic_agent", "error": str(e)})
+                logger.warning("topic agent decide failed: %s", e)
+                decisions = self._fallback_topic_decisions(chunk, {}, now_ts)
+            if isinstance(decisions, dict):
+                decisions_all.update(decisions)
+        pending_new_topics: dict[str, str] = {}
+        for msg in msgs:
+            mid = str(msg.get("message_id") or "")
+            try:
+                if mid in explicit_map:
+                    topic = explicit_map[mid]
+                    self._merge_message_into_topic(topic, msg, now_ts)
+                    self.store.mark_message_seen(mid, sid, topic["topic_id"], "merge")
+                    stats["merged"] += 1
+                    continue
+                decision = decisions_all.get(mid)
+                if not isinstance(decision, dict):
+                    decision = {"action": "ignore"}
+                action = str(decision.get("action") or "ignore").strip().lower()
+                if action == "merge":
+                    topic_id = str(decision.get("topic_id") or "")
+                    if topic_id.startswith("pending:"):
+                        topic_id = pending_new_topics.get(topic_id.split(":", 1)[1], "")
+                    topic = self.store.get_topic(topic_id) if topic_id else None
+                    if (topic and topic.get("super_id") == sid
+                            and str(topic.get("chat_id")) == str(msg.get("chat_id"))):
+                        self._merge_message_into_topic(
+                            topic, msg, now_ts, summary=decision.get("summary"))
+                        self.store.mark_message_seen(mid, sid, topic_id, "merge")
+                        stats["merged"] += 1
+                        continue
+                    action = "ignore"
+                if action == "new":
+                    topic = self._create_topic_from_message(sid, msg, decision, now_ts)
+                    pending_new_topics[mid] = str(topic["topic_id"])
+                    self.store.mark_message_seen(mid, sid, topic["topic_id"], "new")
+                    stats["created"] += 1
+                    continue
+                self.store.mark_message_seen(mid, sid, "", "ignore")
+                stats["ignored"] += 1
+            except Exception as e:
+                stats["errors"].append({"message_id": mid, "stage": "apply", "error": str(e)})
+                logger.warning("topic apply failed (%s): %s", mid, e)
+        try:
+            flush = self.flush_topic_handoffs(sid, now_ts)
+            stats["handed"] = int(flush.get("handed") or 0)
+        except Exception as e:
+            stats["errors"].append({"stage": "flush_topics", "error": str(e)})
+            logger.warning("flush topic handoffs failed: %s", e)
+        try:
+            cleanup = self._maybe_cleanup_topics(sid, now_ts)
+            if cleanup is not None:
+                stats["cleanup"] = cleanup
+        except Exception as e:
+            stats["errors"].append({"stage": "cleanup_topics", "error": str(e)})
+            logger.warning("cleanup topics failed: %s", e)
+        return stats
+
+    def _find_explicit_topic(self, super_id: str, msg: dict) -> dict | None:
+        chat_id = str(msg.get("chat_id") or "")
+        thread_id = str(msg.get("thread_id") or "")
+        if thread_id:
+            topic = self.store.find_topic_by_thread_id(super_id, chat_id, thread_id)
+            if topic:
+                return topic
+            topic = self.store.find_topic_by_message_id(super_id, thread_id)
+            if topic and str(topic.get("chat_id")) == chat_id:
+                return topic
+        reply_to = str(msg.get("reply_to_id") or "")
+        if reply_to:
+            topic = self.store.find_topic_by_message_id(super_id, reply_to)
+            if topic and str(topic.get("chat_id")) == chat_id:
+                return topic
+        return None
+
+    def _merge_message_into_topic(self, topic: dict, msg: dict, now_ts: float,
+                                  summary=None) -> None:
+        tid = str(topic["topic_id"])
+        self.store.add_topic_message(
+            tid, str(msg.get("message_id") or ""),
+            sender=str(msg.get("sender") or ""),
+            text=str(msg.get("text") or ""),
+            trigger=str(msg.get("trigger") or ""),
+            thread_id=str(msg.get("thread_id") or ""),
+            reply_to_id=str(msg.get("reply_to_id") or ""),
+            is_at_me=bool(msg.get("is_at_me")),
+            is_urgent=bool(msg.get("urgent")),
+            create_time=int(msg.get("create_time") or 0),
+            dispatched=False)
+        update = {"status": "active", "last_active_at": _iso_ts(now_ts)}
+        if summary:
+            update["summary"] = str(summary)[:500]
+        if not topic.get("trigger") and msg.get("trigger"):
+            update["trigger"] = str(msg.get("trigger"))
+        self.store.update_topic(tid, **update)
+
+    def _create_topic_from_message(self, super_id: str, msg: dict,
+                                   decision: dict, now_ts: float) -> dict:
+        topic_id = "tp-" + uuid.uuid4().hex[:9]
+        text = str(msg.get("text") or "")
+        chat_name = str(msg.get("chat_name") or "")
+        title = str(decision.get("title") or "").strip() or             f"{chat_name or '话题'}：{text[:30]}"
+        summary = str(decision.get("summary") or "").strip() or text[:300]
+        topic = self.store.create_topic(
+            topic_id=topic_id, super_id=super_id, source="feishu",
+            chat_id=str(msg.get("chat_id") or ""), chat_name=chat_name,
+            chat_type=int(msg.get("chat_type") or 0),
+            title=title[:120], summary=summary[:500], status="active",
+            trigger=str(msg.get("trigger") or ""),
+            created_at=_iso_ts(now_ts), last_active_at=_iso_ts(now_ts))
+        self.store.add_topic_message(
+            topic_id, str(msg.get("message_id") or ""),
+            sender=str(msg.get("sender") or ""), text=text,
+            trigger=str(msg.get("trigger") or ""),
+            thread_id=str(msg.get("thread_id") or ""),
+            reply_to_id=str(msg.get("reply_to_id") or ""),
+            is_at_me=bool(msg.get("is_at_me")),
+            is_urgent=bool(msg.get("urgent")),
+            create_time=int(msg.get("create_time") or 0),
+            dispatched=False)
+        return topic
+
+    def _topic_candidates_by_chat(self, super_id: str, messages: list[dict],
+                                  now_ts: float) -> dict:
+        chats = {str(m.get("chat_id") or "") for m in messages}
+        max_age = float(getattr(self.cfg, "topic_candidate_max_age_sec", 86400.0) or 0.0)
+        limit = max(1, int(getattr(self.cfg, "topic_candidate_limit_per_chat", 20) or 20))
+        out: dict[str, list[dict]] = {}
+        for topic in self.store.list_topics(super_id=super_id, limit=5000):
+            cid = str(topic.get("chat_id") or "")
+            if cid not in chats:
+                continue
+            last_ts = _parse_iso(str(topic.get("last_active_at") or ""))
+            if max_age > 0 and last_ts and now_ts - last_ts > max_age:
+                continue
+            bucket = out.setdefault(cid, [])
+            if len(bucket) >= limit:
+                continue
+            recent = self.store.list_topic_messages(topic["topic_id"], limit=5)
+            bucket.append({
+                "topic_id": topic["topic_id"],
+                "title": topic.get("title") or "",
+                "summary": topic.get("summary") or "",
+                "status": topic.get("status") or "",
+                "last_active_at": topic.get("last_active_at") or "",
+                "recent_messages": [
+                    {"sender": m.get("sender") or "",
+                     "text": str(m.get("text") or "")[:300]}
+                    for m in recent],
+            })
+        return out
+
+    def _decide_topic_assignments(self, super_id: str, messages: list[dict],
+                                  now_ts: float) -> dict:
+        candidates = self._topic_candidates_by_chat(super_id, messages, now_ts)
+        if not getattr(self.cfg, "topic_agent_enabled", True):
+            return self._fallback_topic_decisions(messages, candidates, now_ts)
+        try:
+            return self._run_topic_agent(super_id, messages, candidates)
+        except Exception as e:
+            logger.warning("topic agent failed, fallback to rules: %s", e)
+            return self._fallback_topic_decisions(messages, candidates, now_ts)
+
+    def _fallback_topic_decisions(self, messages: list[dict], candidates: dict,
+                                  now_ts: float) -> dict:
+        decisions: dict[str, dict] = {}
+        idle_sec = float(getattr(self.cfg, "adapter_aggregate_window_sec", 300.0) or 300.0)
+        recent_by_chat: dict[str, str] = {}
+        for cid, cands in (candidates or {}).items():
+            for cand in cands or []:
+                ts = _parse_iso(str(cand.get("last_active_at") or ""))
+                if ts and now_ts - ts <= idle_sec:
+                    recent_by_chat[cid] = str(cand.get("topic_id") or "")
+                    break
+        for msg in messages:
+            mid = str(msg.get("message_id") or "")
+            cid = str(msg.get("chat_id") or "")
+            trigger = str(msg.get("trigger") or "") or ("urgent" if msg.get("urgent") else "")
+            recent = recent_by_chat.get(cid) or ""
+            if trigger:
+                if recent:
+                    decisions[mid] = {"action": "merge", "topic_id": recent}
+                else:
+                    text = str(msg.get("text") or "")
+                    decisions[mid] = {
+                        "action": "new",
+                        "title": f"{msg.get('chat_name') or '话题'}：{text[:30]}",
+                        "summary": text[:300]}
+                    recent_by_chat[cid] = "pending:" + mid
+            elif recent:
+                decisions[mid] = {"action": "merge", "topic_id": recent}
+            else:
+                decisions[mid] = {"action": "ignore"}
+        return decisions
+
+    @staticmethod
+    def _extract_json_object(text: str) -> dict | None:
+        raw = str(text or "")
+        idx = raw.find("{")
+        while idx >= 0:
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(raw[idx:])
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+            idx = raw.find("{", idx + 1)
+        return None
+
+    def _parse_topic_agent_decisions(self, text: str,
+                                     expected_ids: list[str]) -> dict:
+        payload = self._extract_json_object(text)
+        if not isinstance(payload, dict):
+            raise ValueError("topic agent output is not a JSON object")
+        decisions_raw = payload.get("decisions")
+        if not isinstance(decisions_raw, list):
+            raise ValueError("topic agent output missing decisions list")
+        valid_ids = set(expected_ids)
+        out: dict[str, dict] = {}
+        for item in decisions_raw:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("message_id") or "")
+            if mid not in valid_ids:
+                continue
+            action = str(item.get("action") or "ignore").strip().lower()
+            if action not in ("merge", "new", "ignore"):
+                action = "ignore"
+            decision = {"action": action}
+            if action == "merge":
+                decision["topic_id"] = str(item.get("topic_id") or "")
+            elif action == "new":
+                decision["title"] = str(item.get("title") or "")
+                decision["summary"] = str(item.get("summary") or "")
+            out[mid] = decision
+        if not out:
+            raise ValueError("topic agent output has no valid decisions")
+        return out
+
+    def _build_topic_agent_prompt(self, messages: list[dict], candidates: dict,
+                                  rules_text: str, inject_rules: bool) -> str:
+        compact_msgs = []
+        for msg in messages:
+            compact_msgs.append({
+                "message_id": str(msg.get("message_id") or ""),
+                "chat_id": str(msg.get("chat_id") or ""),
+                "chat_name": str(msg.get("chat_name") or ""),
+                "sender": str(msg.get("sender") or ""),
+                "text": str(msg.get("text") or "")[:1000],
+                "is_at_me": bool(msg.get("is_at_me")),
+                "has_mention": bool(msg.get("has_mention")),
+                "is_self": bool(msg.get("is_self")),
+                "trigger": str(msg.get("trigger") or ""),
+                "urgent": bool(msg.get("urgent")),
+                "thread_id": str(msg.get("thread_id") or ""),
+                "reply_to_id": str(msg.get("reply_to_id") or ""),
+                "create_time": msg.get("create_time") or 0,
+            })
+        payload = {"messages": compact_msgs, "candidates_by_chat": candidates}
+        if inject_rules:
+            return ("[Topic Agent 会话规则 / 飞书话题归属判定]\n" + rules_text + "\n\n"
+                    "[Topic Agent Task]\n" + json.dumps(payload, ensure_ascii=False))
+        return ("[Topic Agent 规则提醒] 继续严格按飞书话题归属判定规则输出严格 JSON。\n"
+                "[Topic Agent Task]\n" + json.dumps(payload, ensure_ascii=False))
+
+    def _run_topic_agent(self, super_id: str, messages: list[dict],
+                         candidates: dict) -> dict:
+        sup = self._require_super(super_id)
+        cwd = os.path.abspath(sup.get("cwd") or self.default_cwd)
+        acp_cli = (str(getattr(self.cfg, "topic_agent_acp_cli", "") or "").strip()
+                   or str(getattr(self.cfg, "acp_cli", "buddycn") or "buddycn"))
+        session = self.store.get_adapter_state(
+            self._TOPIC_AGENT_ADAPTER, self._TOPIC_AGENT_SESSION_KEY)
+        if not isinstance(session, dict):
+            session = {}
+        conversation_id = str(session.get("conversation_id") or "").strip()
+        inject_rules = not (conversation_id and session.get("prompt_injected_at"))
+        prompt = self._build_topic_agent_prompt(
+            messages, candidates, self._TOPIC_AGENT_RULES, inject_rules)
+        turn = AcpTurn()
+        self._topic_turn = turn
+        try:
+            res = run_turn(
+                prompt=prompt,
+                conversation_id=conversation_id or None,
+                cwd=cwd,
+                acp_cli=acp_cli,
+                turn=turn,
+                timeout=self._turn_timeout(),
+            )
+        finally:
+            if self._topic_turn is turn:
+                self._topic_turn = None
+        if res.get("cancelled") or res.get("is_error"):
+            raise RuntimeError(str(
+                res.get("error") or res.get("stop_reason") or "topic agent turn failed"))
+        decisions = self._parse_topic_agent_decisions(
+            str(res.get("result") or ""),
+            [str(m.get("message_id") or "") for m in messages])
+        new_sid = str(res.get("session_id") or conversation_id or "").strip()
+        self.store.set_adapter_state(self._TOPIC_AGENT_ADAPTER, self._TOPIC_AGENT_SESSION_KEY, {
+            "conversation_id": new_sid,
+            "prompt_injected_at": session.get("prompt_injected_at") or _now(),
+            "last_used_at": _now(),
+        })
+        return decisions
+
+    def _topic_bundle_from_topic(self, super_id: str, topic: dict,
+                                 msgs: list[dict], now_ts: float,
+                                 urgent_any: bool) -> dict:
+        tid = str(topic["topic_id"])
+        channel_ref = {
+            "type": "feishu",
+            "topic_key": tid,
+            "chat_id": str(topic.get("chat_id") or ""),
+            "chat_name": str(topic.get("chat_name") or ""),
+            "trigger": str(topic.get("trigger") or "followup"),
+        }
+        return {
+            "bundle_id": f"{tid}:{int(now_ts * 1000)}",
+            "super_id": super_id,
+            "source": "feishu",
+            "topic_id": tid,
+            "topic_key": tid,
+            "external_id": tid,
+            "title": str(topic.get("title") or ""),
+            "chat_id": str(topic.get("chat_id") or ""),
+            "chat_name": str(topic.get("chat_name") or ""),
+            "chat_type": int(topic.get("chat_type") or 0),
+            "trigger": str(topic.get("trigger") or "followup"),
+            "urgent": bool(urgent_any),
+            "channel_ref": channel_ref,
+            "messages": [{
+                "message_id": str(m.get("message_id") or ""),
+                "sender": str(m.get("sender") or ""),
+                "text": str(m.get("text") or ""),
+                "thread_id": str(m.get("thread_id") or ""),
+                "reply_to_id": str(m.get("reply_to_id") or ""),
+                "create_time": int(m.get("create_time") or 0),
+                "urgent": bool(m.get("is_urgent")),
+                "trigger": str(m.get("trigger") or ""),
+            } for m in msgs],
+        }
+
+    def flush_topic_handoffs(self, super_id: str, now: float | None = None) -> dict:
+        """把静默满 5 分钟（或含紧急消息）的话题未派发消息打包交给 Topic Router 层。"""
+        self._require_super(super_id)
+        now_ts = float(now if now is not None else time.time())
+        idle_sec = float(getattr(self.cfg, "adapter_aggregate_window_sec", 300.0) or 300.0)
+        stats = {"handed": 0, "topics": 0}
+        topics = self.store.list_topics(super_id=super_id, limit=5000)
+        bundles: list[dict] = []
+        updates: list[tuple[str, list[dict]]] = []
+        for topic in topics:
+            tid = str(topic["topic_id"])
+            msgs = self.store.list_topic_messages(
+                tid, limit=2000, undispatched_only=True)
+            if not msgs:
+                continue
+            urgent_any = any(bool(m.get("is_urgent")) for m in msgs)
+            last_ts = _parse_iso(str(topic.get("last_active_at") or "")) or 0.0
+            if not urgent_any and idle_sec > 0 and now_ts - last_ts < idle_sec:
+                continue
+            bundles.append(self._topic_bundle_from_topic(
+                super_id, topic, msgs, now_ts, urgent_any))
+            updates.append((tid, msgs))
+        if not bundles:
+            return stats
+        self.submit_closed_topics(super_id, bundles)
+        handed = 0
+        for tid, msgs in updates:
+            self.store.mark_topic_messages_dispatched(tid)
+            self.store.update_topic(tid, status="handed", handed_at=_now())
+            handed += len(msgs)
+            stats["topics"] += 1
+        stats["handed"] = handed
+        return stats
+
+    def _topic_ticket_closed(self, topic: dict) -> bool:
+        ticket_ids: set[str] = set()
+        tid = str(topic.get("ticket_id") or "")
+        if tid:
+            ticket_ids.add(tid)
+        thread_ref = str(topic.get("thread_ref_id") or "")
+        if thread_ref:
+            for x in self.store.list_ticket_ids_for_thread(thread_ref):
+                ticket_ids.add(x)
+        if not ticket_ids:
+            return False
+        for ticket_id in ticket_ids:
+            ticket = self.store.get_ticket(ticket_id)
+            if not ticket:
+                return False
+            if str(ticket.get("status") or "") not in _TICKET_CLOSED_STATUSES:
+                return False
+        return True
+
+    def cleanup_topics(self, super_id: str | None = None,
+                       max_pending: int | None = None) -> dict:
+        """清理话题：已处理完工单(done/cancelled)的话题直接删；待处理话题超上限删最早。"""
+        if super_id:
+            self._require_super(super_id)
+        topics = self.store.list_topics(super_id=super_id, limit=10000)
+        remaining: list[dict] = []
+        deleted_closed = 0
+        for topic in topics:
+            if self._topic_ticket_closed(topic):
+                self.store.delete_topic(topic["topic_id"])
+                deleted_closed += 1
+            else:
+                remaining.append(topic)
+        cap = int(max_pending if max_pending is not None
+                  else getattr(self.cfg, "topic_max_pending", 500) or 500)
+        overflow = 0
+        if cap >= 0 and len(remaining) > cap:
+            remaining.sort(key=lambda t: (
+                str(t.get("last_active_at") or ""), str(t.get("created_at") or "")))
+            drop_count = len(remaining) - cap
+            for topic in remaining[:drop_count]:
+                self.store.delete_topic(topic["topic_id"])
+                overflow += 1
+            remaining = remaining[drop_count:]
+        self.store.prune_topic_seen(20000)
+        return {"closed_ticket": deleted_closed, "overflow": overflow,
+                "remaining": len(remaining)}
+
+    def _maybe_cleanup_topics(self, super_id: str, now_ts: float) -> dict | None:
+        interval = float(getattr(self.cfg, "topic_cleanup_interval_sec", 3600.0) or 0.0)
+        state = self.store.get_adapter_state(
+            self._TOPIC_AGENT_ADAPTER, self._TOPIC_AGENT_CLEANUP_KEY)
+        last = 0.0
+        if isinstance(state, dict):
+            try:
+                last = float(state.get("at") or 0.0)
+            except (TypeError, ValueError):
+                last = 0.0
+        if interval > 0 and last > 0 and now_ts - last < interval:
+            return None
+        res = self.cleanup_topics(super_id)
+        self.store.set_adapter_state(
+            self._TOPIC_AGENT_ADAPTER, self._TOPIC_AGENT_CLEANUP_KEY, {"at": now_ts})
+        return res
+
+    def _link_topic_bundle(self, bundle: dict, thread_id: str,
+                           routed_ticket_ids: list[str]) -> None:
+        topic_id = str(bundle.get("topic_id") or "")
+        if not topic_id or not self.store.get_topic(topic_id):
+            return
+        ticket_ids = [str(x) for x in (routed_ticket_ids or []) if x]
+        if thread_id:
+            for x in self.store.list_ticket_ids_for_thread(thread_id):
+                if x not in ticket_ids:
+                    ticket_ids.append(x)
+        update: dict = {}
+        if thread_id:
+            update["thread_ref_id"] = thread_id
+        if ticket_ids:
+            update["ticket_id"] = ticket_ids[0]
+        if update:
+            self.store.update_topic(topic_id, **update)
+
+    # ------------------------------------------------------------------
     # Topic Router 层（独立后台）：消费适配器关闭的话题包，按 Router 规则分发
     # ------------------------------------------------------------------
     _ROUTER_ADAPTER = "topic_router"
@@ -1992,10 +2519,12 @@ class SuperagentService:
                         "text": dbm.get("text") or ""}
                     needs.append(need)
         if not needs:
+            self._link_topic_bundle(bundle, thread_id, routed_ticket_ids)
             return {"mode": "deterministic", "thread_id": thread_id,
                     "routed_tickets": routed_ticket_ids, "agent_called": False}
         agent_res = self._run_topic_router_agent(
             sup, bundle, thread_id, needs, results, routed_ticket_ids)
+        self._link_topic_bundle(bundle, thread_id, routed_ticket_ids)
         return {"mode": "router_agent", "thread_id": thread_id,
                 "routed_tickets": routed_ticket_ids, "agent_called": True,
                 "agent_result": str(agent_res.get("result") or "")[:500]}

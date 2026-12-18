@@ -111,16 +111,13 @@ def _split_matcher_list(raw, lower: bool = False) -> list[str]:
 
 
 class FeishuWorkHubAdapter:
-    """飞书适配器：只负责话题聚合管理（触发识别、同话题归并、5 分钟静默关闭、移交）。
+    """飞书适配器（取数/过滤/协议解析）：把新消息交给 Topic 层做话题归属管理。
 
-    路由规则属于另一层（Topic Router 层，通过 service.submit_closed_topics 移交）；
-    适配器不创建工单、不判定 routing_request/ticket_input，也不向主 superagent 发事件。
+    话题聚合、LLM 归属判定、持久化、5 分钟静默交 Router、清理都在 Topic 层完成；
+    适配器不持有话题状态，也不产生工单/事件。
     """
 
     name = "feishu"
-    _PENDING_KEY = "pending:routing"
-    _KNOWN_TOPIC_LIMIT = 500
-    _MESSAGE_TOPIC_LIMIT = 5000
 
     def __init__(self, service, super_id: str, cfg):
         self.service = service
@@ -135,20 +132,6 @@ class FeishuWorkHubAdapter:
         self.ignore_self = bool(getattr(cfg, "feishu_adapter_ignore_self", True))
         ignore_raw = str(getattr(cfg, "feishu_adapter_ignore_names", "workhub") or "")
         self.ignore_names = {x.strip().lower() for x in ignore_raw.split(",") if x.strip()}
-        try:
-            aggregate_window = float(
-                getattr(cfg, "adapter_aggregate_window_sec", 300.0))
-        except (TypeError, ValueError):
-            aggregate_window = 300.0
-        self.aggregate_window = max(0.0, aggregate_window)
-        # 话题静默关闭窗口复用 adapter_aggregate_window_sec（默认 5 分钟）
-        self.topic_idle_sec = self.aggregate_window
-        try:
-            dm_idle = float(
-                getattr(cfg, "feishu_adapter_dm_session_idle_sec", 1800.0))
-        except (TypeError, ValueError):
-            dm_idle = 1800.0
-        self.dm_session_idle_sec = max(0.0, dm_idle)
         self.urgent_senders = set(_split_matcher_list(
             getattr(cfg, "urgent_senders", ""), lower=False))
         self.urgent_chat_patterns = _split_matcher_list(
@@ -208,169 +191,6 @@ class FeishuWorkHubAdapter:
                 return True
         return False
 
-    # ------------------------------------------------------------------
-    # 话题聚合状态（持久化在 adapter_state）
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _empty_state() -> dict:
-        return {"version": 3, "topics": {}, "chat_topics": {},
-                "dm_sessions": {}, "known_topics": {}, "message_topics": {}}
-
-    @staticmethod
-    def _migrate_topic_messages(topic: dict) -> list[dict]:
-        messages: list[dict] = []
-        for item in topic.get("items") or []:
-            if not isinstance(item, dict):
-                continue
-            result = item.get("result") if isinstance(item.get("result"), dict) else {}
-            result = dict(result)
-            msg_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
-            msg_id = str(msg_obj.get("external_msg_id")
-                         or item.get("external_msg_id") or "").strip()
-            text = str(item.get("text") or msg_obj.get("text") or "").strip()
-            if not msg_id or not text:
-                continue
-            messages.append({
-                "message_id": msg_id,
-                "sender": str(item.get("sender") or msg_obj.get("sender") or "feishu"),
-                "text": text,
-                "thread_id": "",
-                "reply_to_id": "",
-                "create_time": "",
-                "urgent": bool(item.get("urgent")),
-                "is_self": False,
-                "trigger": "",
-            })
-        return messages
-
-    def _load_state(self) -> dict:
-        raw = self.store.get_adapter_state(self.name, self._PENDING_KEY)
-        if not isinstance(raw, dict):
-            return self._empty_state()
-        if not isinstance(raw.get("topics"), dict):
-            state = self._empty_state()
-            try:
-                window_start = float(raw.get("window_start") or 0.0)
-            except (TypeError, ValueError):
-                window_start = 0.0
-            if window_start <= 0:
-                window_start = time.time()
-            for item in raw.get("items") or []:
-                if not isinstance(item, dict):
-                    continue
-                result = item.get("result") if isinstance(item.get("result"), dict) else {}
-                msg_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
-                msg_id = str(msg_obj.get("external_msg_id")
-                             or item.get("external_msg_id") or "").strip()
-                text = str(item.get("text") or msg_obj.get("text") or "").strip()
-                if not msg_id or not text:
-                    continue
-                key = str(result.get("thread_id") or "") or f"legacy:{msg_id}"
-                topic = state["topics"].get(key)
-                if topic is None:
-                    topic = {
-                        "topic_key": key, "external_id": key, "chat_id": "",
-                        "chat_name": "", "chat_type": 0, "thread_id": "",
-                        "title": "", "trigger": "legacy",
-                        "first_at": window_start, "last_active_at": window_start,
-                        "urgent": bool(item.get("urgent")), "messages": [],
-                    }
-                    state["topics"][key] = topic
-                topic["messages"].append({
-                    "message_id": msg_id,
-                    "sender": str(item.get("sender") or msg_obj.get("sender") or "feishu"),
-                    "text": text, "thread_id": "", "reply_to_id": "",
-                    "create_time": "", "urgent": bool(item.get("urgent")),
-                    "is_self": False, "trigger": "",
-                })
-                state["message_topics"][msg_id] = {
-                    "topic_key": key, "chat_id": "", "at": window_start}
-                topic["urgent"] = bool(topic.get("urgent") or item.get("urgent"))
-            return state
-        state = dict(raw)
-        for key in ("topics", "chat_topics", "dm_sessions", "known_topics",
-                    "message_topics"):
-            if not isinstance(state.get(key), dict):
-                state[key] = {}
-        for topic_key, topic in list(state["topics"].items()):
-            if not isinstance(topic, dict):
-                state["topics"].pop(topic_key, None)
-                continue
-            if not isinstance(topic.get("messages"), list):
-                topic["messages"] = self._migrate_topic_messages(topic)
-                topic.pop("items", None)
-                for msg in topic["messages"]:
-                    mid = str(msg.get("message_id") or "")
-                    if mid and mid not in state["message_topics"]:
-                        state["message_topics"][mid] = {
-                            "topic_key": topic_key,
-                            "chat_id": str(topic.get("chat_id") or ""),
-                            "at": float(topic.get("last_active_at") or 0.0),
-                        }
-        state["version"] = 3
-        return state
-
-    def _save_state(self, state: dict) -> None:
-        self.store.set_adapter_state(self.name, self._PENDING_KEY, {
-            "version": 3,
-            "topics": state.get("topics") or {},
-            "chat_topics": state.get("chat_topics") or {},
-            "dm_sessions": state.get("dm_sessions") or {},
-            "known_topics": state.get("known_topics") or {},
-            "message_topics": state.get("message_topics") or {},
-            "updated_at": _iso_local(datetime.now().astimezone()),
-        })
-
-    @staticmethod
-    def _is_topic_known(state: dict, topic_key: str) -> bool:
-        if not topic_key:
-            return False
-        return (topic_key in (state.get("topics") or {})
-                or topic_key in (state.get("known_topics") or {}))
-
-    @staticmethod
-    def _remember_topic(state: dict, topic_key: str, chat_id: str,
-                        title: str, trigger: str) -> None:
-        known = state.setdefault("known_topics", {})
-        now = time.time()
-        old = known.get(topic_key) if isinstance(known.get(topic_key), dict) else {}
-        known[topic_key] = {
-            "chat_id": chat_id,
-            "title": title,
-            "trigger": trigger or old.get("trigger") or "",
-            "opened_at": old.get("opened_at") or now,
-            "last_seen_at": now,
-        }
-        if len(known) > FeishuWorkHubAdapter._KNOWN_TOPIC_LIMIT:
-            ordered = sorted(
-                known.items(),
-                key=lambda kv: float((kv[1] or {}).get("last_seen_at") or 0))
-            overflow = len(known) - FeishuWorkHubAdapter._KNOWN_TOPIC_LIMIT
-            for key, _value in ordered[:overflow]:
-                known.pop(key, None)
-
-    def _remember_message_topic(self, state: dict, message_id: str,
-                                topic_key: str, chat_id: str, ts: float) -> None:
-        mapping = state.setdefault("message_topics", {})
-        mapping[message_id] = {"topic_key": topic_key, "chat_id": chat_id, "at": ts}
-        if len(mapping) > self._MESSAGE_TOPIC_LIMIT:
-            ordered = sorted(
-                mapping.items(),
-                key=lambda kv: float((kv[1] or {}).get("at") or 0))
-            overflow = len(mapping) - self._MESSAGE_TOPIC_LIMIT
-            for key, _value in ordered[:overflow]:
-                mapping.pop(key, None)
-
-    @staticmethod
-    def _message_topic(state: dict, message_id: str, chat_id: str) -> str:
-        entry = (state.get("message_topics") or {}).get(message_id)
-        if not isinstance(entry, dict):
-            return ""
-        ref_chat = str(entry.get("chat_id") or "")
-        if chat_id and ref_chat and ref_chat != chat_id:
-            return ""
-        return str(entry.get("topic_key") or "")
-
     @staticmethod
     def _has_mention(item: dict, text: str) -> bool:
         texts = item.get("texts")
@@ -381,118 +201,37 @@ class FeishuWorkHubAdapter:
             return False
         return "@" in str(text or "")
 
-    def _build_topic_bundle(self, topic_key: str, topic: dict, now: float) -> dict:
-        messages = [dict(m) for m in (topic.get("messages") or [])
-                    if isinstance(m, dict)]
-        channel_ref = {
-            "type": "feishu",
-            "topic_key": topic_key,
-            "chat_id": str(topic.get("chat_id") or ""),
-            "chat_name": str(topic.get("chat_name") or ""),
-            "trigger": str(topic.get("trigger") or "followup"),
-        }
-        if topic.get("thread_id"):
-            channel_ref["thread_id"] = str(topic.get("thread_id"))
-        return {
-            "bundle_id": f"{topic_key}:{int(float(topic.get('first_at') or 0) * 1000)}",
-            "super_id": self.super_id,
-            "source": "feishu",
-            "topic_key": topic_key,
-            "external_id": topic_key,
-            "title": str(topic.get("title") or ""),
-            "chat_id": str(topic.get("chat_id") or ""),
-            "chat_name": str(topic.get("chat_name") or ""),
-            "chat_type": int(topic.get("chat_type") or 0),
-            "thread_id": str(topic.get("thread_id") or ""),
-            "trigger": str(topic.get("trigger") or "followup"),
-            "urgent": bool(topic.get("urgent")),
-            "first_at": float(topic.get("first_at") or 0.0),
-            "last_active_at": float(topic.get("last_active_at") or 0.0),
-            "closed_at": now,
-            "channel_ref": channel_ref,
-            "messages": messages,
-        }
-
-    def _flush_topics(self, stats: dict, state: dict) -> int:
-        now = time.time()
-        ready: list[tuple[str, dict]] = []
-        for key, topic in list((state.get("topics") or {}).items()):
-            if not isinstance(topic, dict):
-                state["topics"].pop(key, None)
-                continue
-            messages = [x for x in (topic.get("messages") or []) if isinstance(x, dict)]
-            if not messages:
-                state["topics"].pop(key, None)
-                continue
-            try:
-                last = float(topic.get("last_active_at") or 0.0)
-            except (TypeError, ValueError):
-                last = 0.0
-            is_urgent = bool(topic.get("urgent"))
-            if (not is_urgent and self.topic_idle_sec > 0
-                    and now - last < self.topic_idle_sec):
-                continue
-            ready.append((key, topic))
-        if not ready:
-            return 0
-        bundles = [self._build_topic_bundle(key, topic, now) for key, topic in ready]
-        self.service.submit_closed_topics(self.super_id, bundles)
-        closed_keys = {key for key, _ in ready}
-        handed_messages = 0
-        for key, topic in ready:
-            state["topics"].pop(key, None)
-            handed_messages += len(topic.get("messages") or [])
-        for cid, ck in list((state.get("chat_topics") or {}).items()):
-            if ck in closed_keys and ck not in state["topics"]:
-                state["chat_topics"].pop(cid, None)
-        self._save_state(state)
-        stats["flushed"] = int(stats.get("flushed") or 0) + handed_messages
-        return len(ready)
-
-    # ------------------------------------------------------------------
-    # 消息 -> 话题规整
-    # ------------------------------------------------------------------
-    def _ingest_item(self, item: dict, stats: dict, state: dict) -> None:
+    def _normalize_item(self, item: dict) -> dict | None:
         if not isinstance(item, dict):
-            return
-        if item.get("deleted"):
-            return
-        if str(item.get("kind") or "") == "system":
-            return
+            return None
+        if item.get("deleted") or str(item.get("kind") or "") == "system":
+            return None
         message_id = str(item.get("messageId") or item.get("message_id") or "").strip()
         chat_id = str(item.get("chatId") or item.get("chat_id") or "").strip()
         text = str(item.get("textFull") or item.get("text") or "").strip()
         if not message_id or not chat_id or not text:
-            return
+            return None
         from_id = str(item.get("fromId") or "")
         from_name = str(item.get("fromName") or "")
         chat_name = str(item.get("chatName") or chat_id)
-        is_self = bool(self._self_id and from_id == self._self_id)
         if self._is_ignored_sender(from_id, from_name):
-            return
+            return None
         if chat_name.strip().lower() in self.ignore_names:
-            return
+            return None
         try:
             chat_type = int(item.get("chatType") or 2)
         except (TypeError, ValueError):
             chat_type = 2
         is_dm = chat_type == 1
+        is_self = bool(self._self_id and from_id == self._self_id)
+        has_mention = self._has_mention(item, text)
+        if is_self and not is_dm and not has_mention and self.ignore_self:
+            return None
         thread_id = str(item.get("threadId") or "").strip()
         reply_to_id = str(item.get("replyToId") or "").strip()
         is_at_me = bool(item.get("isAtMe"))
-        has_mention = self._has_mention(item, text)
-        if is_self and not is_dm and not has_mention and self.ignore_self:
-            return
-        existing_entry = (state.get("message_topics") or {}).get(message_id)
-        if isinstance(existing_entry, dict):
-            stats["messages"] = int(stats.get("messages") or 0) + 1
-            stats["duplicates"] = int(stats.get("duplicates") or 0) + 1
-            return
         sender = from_name or from_id or "feishu"
-        if thread_id and not is_dm:
-            thread_title = f"{chat_name} · {thread_id}"
-        else:
-            thread_title = chat_name
+        thread_title = chat_name
         urgent = (not is_self) and self._is_urgent(
             sender, chat_name, thread_title, text)
         trigger = ""
@@ -504,98 +243,30 @@ class FeishuWorkHubAdapter:
             trigger = "self_at"
         elif urgent:
             trigger = "urgent"
-
-        explicit_key = ""
-        if thread_id:
-            explicit_key = f"{chat_id}:{thread_id}"
-        elif reply_to_id:
-            candidate = self._message_topic(state, reply_to_id, chat_id)
-            if candidate:
-                explicit_key = candidate
-        explicit_bound = bool(thread_id or reply_to_id)
-        now = time.time()
-        topic_key = ""
-        if is_dm:
-            session = state["dm_sessions"].get(chat_id)
-            session_key = ""
-            if isinstance(session, dict):
-                try:
-                    session_last = float(session.get("last_active_at") or 0.0)
-                except (TypeError, ValueError):
-                    session_last = 0.0
-                if (self.dm_session_idle_sec <= 0
-                        or now - session_last <= self.dm_session_idle_sec):
-                    session_key = str(session.get("topic_key") or "")
-            if explicit_key and not session_key:
-                if self._is_topic_known(state, explicit_key) or trigger:
-                    topic_key = explicit_key
-            elif session_key and (not explicit_key or explicit_key == session_key):
-                topic_key = session_key
-            elif explicit_key and (self._is_topic_known(state, explicit_key) or trigger):
-                topic_key = explicit_key
-            elif trigger:
-                topic_key = f"{chat_id}:{message_id}"
-        else:
-            if explicit_key and (self._is_topic_known(state, explicit_key) or trigger):
-                topic_key = explicit_key
-            elif explicit_key and not trigger:
-                topic_key = ""
-            else:
-                open_key = str(state["chat_topics"].get(chat_id) or "")
-                open_topic = state["topics"].get(open_key) if open_key else None
-                if trigger:
-                    if open_topic is not None:
-                        topic_key = open_key
-                    else:
-                        topic_key = f"{chat_id}:{message_id}"
-                elif not explicit_bound and open_topic is not None:
-                    topic_key = open_key
-        if not topic_key:
-            stats["ignored"] = int(stats.get("ignored") or 0) + 1
-            return
-
-        topic = state["topics"].get(topic_key)
-        if topic is None:
-            topic = {
-                "topic_key": topic_key, "external_id": topic_key,
-                "chat_id": chat_id, "chat_name": chat_name,
-                "chat_type": chat_type, "thread_id": thread_id,
-                "title": thread_title, "trigger": trigger or "followup",
-                "first_at": now, "last_active_at": now,
-                "urgent": bool(urgent), "messages": [],
-            }
-            state["topics"][topic_key] = topic
-        else:
-            topic["last_active_at"] = now
-            topic["urgent"] = bool(topic.get("urgent") or urgent)
-            if trigger and not topic.get("trigger"):
-                topic["trigger"] = trigger
-        topic["messages"].append({
+        try:
+            create_time = int(item.get("createTime") or 0)
+        except (TypeError, ValueError):
+            create_time = 0
+        return {
             "message_id": message_id,
-            "sender": sender,
+            "chat_id": chat_id,
+            "chat_name": chat_name,
+            "chat_type": chat_type,
             "from_id": from_id,
             "from_name": from_name,
+            "sender": sender,
             "text": text,
             "thread_id": thread_id,
             "reply_to_id": reply_to_id,
-            "create_time": item.get("createTime") or "",
-            "urgent": urgent,
+            "is_at_me": is_at_me,
+            "has_mention": has_mention,
             "is_self": is_self,
             "trigger": trigger,
-        })
-        state["chat_topics"][chat_id] = topic_key
-        if is_dm:
-            state["dm_sessions"][chat_id] = {
-                "topic_key": topic_key, "last_active_at": now}
-        if trigger or topic_key in (state.get("known_topics") or {}):
-            self._remember_topic(state, topic_key, chat_id, thread_title,
-                                 trigger or topic.get("trigger") or "followup")
-        self._remember_message_topic(state, message_id, topic_key, chat_id, now)
-        stats["messages"] = int(stats.get("messages") or 0) + 1
-        if urgent:
-            stats["urgent"] = int(stats.get("urgent") or 0) + 1
+            "urgent": urgent,
+            "create_time": create_time,
+        }
 
-    def _poll_events(self, stats: dict, state: dict) -> int:
+    def _fetch_events(self, stats: dict) -> tuple[int, list[dict]]:
         status = self._get_status()
         consent = status.get("consent") if isinstance(status.get("consent"), dict) else {}
         if status.get("consentRequired") or not consent.get("accepted", False):
@@ -611,6 +282,7 @@ class FeishuWorkHubAdapter:
         else:
             since = max(0, int(saved) - int(self.overlap))
         next_since = since
+        messages: list[dict] = []
         for _ in range(100):
             res = _run_cli(self.cli, [
                 "events", "--since", str(int(since)), "--limit", "200", "--json",
@@ -626,50 +298,50 @@ class FeishuWorkHubAdapter:
             except Exception:
                 page_next = int(next_since)
             for item in items:
-                self._ingest_item(item, stats, state)
+                msg = self._normalize_item(item)
+                if msg is not None:
+                    messages.append(msg)
             if page_next > next_since:
                 next_since = page_next
             if not has_more or not items or page_next <= since:
                 break
             since = page_next
-        self._save_cursor(next_since)
-        return next_since
+        return next_since, messages
 
     def poll_once(self) -> dict:
         stats = {"mode": "larkbridge", "messages": 0, "duplicates": 0,
-                 "ignored": 0, "urgent": 0, "flushed": 0, "topics": 0,
+                 "merged": 0, "created": 0, "ignored": 0, "handed": 0,
                  "errors": []}
-        state = self._load_state()
+        next_since = None
+        messages: list[dict] = []
+        fetched = False
         try:
-            self._poll_events(stats, state)
+            next_since, messages = self._fetch_events(stats)
+            fetched = True
         except Exception as e:
             stats["errors"].append({"stage": "events", "error": str(e)})
             logger.warning("feishu larkbridge poll failed: %s", e)
         try:
-            self._flush_topics(stats, state)
+            res = self.service.process_topic_messages(self.super_id, messages)
+            for key in ("messages", "duplicates", "merged", "created", "ignored", "handed"):
+                src_key = "received" if key == "messages" else key
+                stats[key] = int(res.get(src_key) or 0)
+            for err in res.get("errors") or []:
+                stats["errors"].append(err)
+            if fetched and next_since is not None:
+                self._save_cursor(next_since)
         except Exception as e:
-            stats["errors"].append({"stage": "flush", "error": str(e)})
-            logger.warning("feishu larkbridge flush failed: %s", e)
-        try:
-            self._save_state(state)
-        except Exception as e:
-            stats["errors"].append({"stage": "save", "error": str(e)})
-            logger.warning("feishu larkbridge save state failed: %s", e)
-        pending_count = sum(
-            len(t.get("messages") or [])
-            for t in (state.get("topics") or {}).values()
-            if isinstance(t, dict))
-        stats["topics"] = len(state.get("topics") or {})
+            stats["errors"].append({"stage": "topics", "error": str(e)})
+            logger.warning("feishu adapter process_topic_messages failed: %s", e)
         self.store.set_adapter_state(self.name, "__status__", {
             "mode": "larkbridge",
             "last_poll_at": _iso_local(datetime.now().astimezone()),
             "messages": stats["messages"],
             "duplicates": stats["duplicates"],
+            "merged": stats["merged"],
+            "created": stats["created"],
             "ignored": stats["ignored"],
-            "urgent": stats["urgent"],
-            "flushed": stats["flushed"],
-            "pending": pending_count,
-            "topics_open": stats["topics"],
+            "handed": stats["handed"],
             "errors": len(stats["errors"]),
         })
         return stats

@@ -60,6 +60,13 @@ class Config:
     router_agent_acp_cli: str = ""
     router_agent_poll_interval_sec: float = 1.0
     router_agent_max_attempts: int = 3
+    topic_agent_enabled: bool = True
+    topic_agent_acp_cli: str = ""
+    topic_agent_max_batch: int = 30
+    topic_candidate_limit_per_chat: int = 20
+    topic_candidate_max_age_sec: float = 86400.0
+    topic_max_pending: int = 500
+    topic_cleanup_interval_sec: float = 3600.0
     feishu_adapter_enabled: bool = True
     feishu_adapter_poll_interval_sec: float = 60.0
     adapter_aggregate_window_sec: float = 300.0
@@ -125,6 +132,17 @@ class Config:
             router_agent_poll_interval_sec=_env_float(
                 "SUPERAGENT_ROUTER_AGENT_POLL_INTERVAL_SEC", 1.0),
             router_agent_max_attempts=_env_int("SUPERAGENT_ROUTER_AGENT_MAX_ATTEMPTS", 3),
+            topic_agent_enabled=_env_bool("SUPERAGENT_TOPIC_AGENT", True),
+            topic_agent_acp_cli=os.environ.get(
+                "SUPERAGENT_TOPIC_AGENT_ACP_CLI", "").strip(),
+            topic_agent_max_batch=_env_int("SUPERAGENT_TOPIC_AGENT_MAX_BATCH", 30),
+            topic_candidate_limit_per_chat=_env_int(
+                "SUPERAGENT_TOPIC_CANDIDATE_LIMIT", 20),
+            topic_candidate_max_age_sec=_env_float(
+                "SUPERAGENT_TOPIC_CANDIDATE_MAX_AGE_SEC", 86400.0),
+            topic_max_pending=_env_int("SUPERAGENT_TOPIC_MAX_PENDING", 500),
+            topic_cleanup_interval_sec=_env_float(
+                "SUPERAGENT_TOPIC_CLEANUP_INTERVAL_SEC", 3600.0),
             feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", True),
             feishu_adapter_poll_interval_sec=_env_float(
                 "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),

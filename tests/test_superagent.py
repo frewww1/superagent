@@ -66,6 +66,7 @@ def _make_service(tmp_path, monkeypatch, **overrides):
         meegle_adapter_enabled=False,
         dispatcher_enabled=False,
         router_agent_enabled=False,
+        topic_agent_enabled=False,
     )
     kwargs.update(overrides)
     cfg = Config.from_env(**kwargs)
@@ -1707,41 +1708,40 @@ def test_feishu_larkbridge_adapter_polls_and_manages_topics(tmp_path, monkeypatc
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
         feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0)
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0)
     try:
-        items = [
-            _feishu_msg("m1", "c1", "研发群", "u_alice", "alice", "第一条需求消息",
+        fixture.write_text(json.dumps({"nextSince": 4000, "items": [
+            _feishu_msg("m1", "c1", "研发群", "u_alice", "alice", "新需求A",
                         is_at_me=True),
-            _feishu_msg("m_self", "c1", "研发群", "ou_self", "me", "我自己发的"),
+            _feishu_msg("m2", "c1", "研发群", "u_bob", "bob", "补充A"),
+            _feishu_msg("m3", "c2", "私聊", "u_bob", "bob", "私聊问题", chat_type=1),
             _feishu_msg("m_bot", "c1", "研发群", "u_bot", "SGRA_Bot", "机器人消息"),
-            _feishu_msg("m_wh", "c1", "研发群", "u_wh", "WorkHub", "Agent 任务完成卡片"),
-            _feishu_msg("m2", "c2", "私聊", "u_bob", "bob", "私聊内容", thread_id="t9",
-                        chat_type=1),
-        ]
-        fixture.write_text(json.dumps({"nextSince": 2000, "items": items},
-                                      ensure_ascii=False), encoding="utf-8")
+            _feishu_msg("m_self", "c1", "研发群", "ou_self", "me", "我自己发的"),
+        ]}, ensure_ascii=False), encoding="utf-8")
         r1 = svc.poll_feishu_once()
-        assert r1["mode"] == "larkbridge" and not r1["errors"], r1
-        assert r1["messages"] == 2, r1
-        topics = _pending_topics(svc)
-        assert set(topics) == {"c1:m1", "c2:t9"}
-        assert topics["c1:m1"]["messages"][0]["text"] == "第一条需求消息"
-        assert topics["c2:t9"]["messages"][0]["text"] == "私聊内容"
+        assert r1["messages"] == 3 and r1["created"] == 2 and r1["merged"] == 1, r1
+        assert not r1["errors"]
+        topics = _all_topics(svc, sup["super_id"])
+        assert len(topics) == 2
+        by_chat = {t["chat_id"]: t for t in topics}
+        assert [m["message_id"] for m in
+                svc.store.list_topic_messages(by_chat["c1"]["topic_id"])] == ["m1", "m2"]
+        assert [m["message_id"] for m in
+                svc.store.list_topic_messages(by_chat["c2"]["topic_id"])] == ["m3"]
+        assert by_chat["c2"]["trigger"] == "dm"
         assert svc.list_threads(sup["super_id"]) == []
-        assert not svc.list_events(sup["super_id"])
         assert _router_queue(svc) == []
 
-        _age_pending_topics(svc)
         r2 = svc.poll_feishu_once()
-        assert r2["duplicates"] == 2 and r2["flushed"] == 2 and not r2["errors"], r2
-        assert _pending_topics(svc) == {}
+        assert r2["duplicates"] == 3 and r2["messages"] == 0, r2
+        for topic in topics:
+            svc.store.update_topic(topic["topic_id"], last_active_at="2000-01-01T00:00:00")
+        r3 = svc.poll_feishu_once()
+        assert r3["handed"] == 3, r3
         queue = _router_queue(svc)
-        assert {b["external_id"] for b in queue} == {"c1:m1", "c2:t9"}
-        by_key = {b["external_id"]: b for b in queue}
-        assert [m["message_id"] for m in by_key["c1:m1"]["messages"]] == ["m1"]
-        assert [m["message_id"] for m in by_key["c2:t9"]["messages"]] == ["m2"]
-        assert by_key["c2:t9"]["trigger"] == "dm"
-        assert svc.list_threads(sup["super_id"]) == []
+        assert len(queue) == 2
+        assert {b["topic_id"] for b in queue} == {t["topic_id"] for t in topics}
+        assert {len(b["messages"]) for b in queue} == {1, 2}
     finally:
         svc.close()
 
@@ -2069,39 +2069,47 @@ def test_adapter_poll_and_urgent_config_defaults(monkeypatch):
     assert cfg2.urgent_text_patterns == "P2-,紧急"
 
 
-def test_feishu_poll_aggregates_same_topic_messages_into_bundle(tmp_path, monkeypatch):
-    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
+def test_feishu_poll_llm_decisions_and_explicit_thread_merge(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0)
+        topic_agent_enabled=True)
     try:
-        items = [
-            _feishu_msg("m1", "c1", "研发群", "u_alice", "alice", "需求A",
-                        is_at_me=True),
-            _feishu_msg("m2", "c1", "研发群", "u_alice", "alice", "需求A补充",
-                        thread_id="m1", reply_to_id="m1"),
-            _feishu_msg("m3", "c2", "私聊", "u_bob", "bob", "需求B", thread_id="t1",
-                        chat_type=1),
-        ]
-        fixture.write_text(json.dumps({"nextSince": 3000, "items": items},
-                                      ensure_ascii=False), encoding="utf-8")
-        r1 = svc.poll_feishu_once()
-        assert r1["messages"] == 3 and not r1["errors"], r1
-        topics = _pending_topics(svc)
-        assert set(topics) == {"c1:m1", "c2:t1"}
-        assert [m["message_id"] for m in topics["c1:m1"]["messages"]] == ["m1", "m2"]
-        assert [m["message_id"] for m in topics["c2:t1"]["messages"]] == ["m3"]
-        assert _router_queue(svc) == []
-        assert not svc.list_events(sup["super_id"])
+        sid = sup["super_id"]
+        svc.store.create_topic(
+            "tp-old", sid, chat_id="g1", chat_name="研发群", chat_type=2,
+            title="旧话题", summary="旧摘要")
+        svc.store.add_topic_message("tp-old", "old1", sender="alice", text="历史消息")
+        calls = []
 
-        _age_pending_topics(svc)
-        r2 = svc.poll_feishu_once()
-        assert r2["duplicates"] == 3 and r2["flushed"] == 3 and not r2["errors"], r2
-        queue = {b["external_id"]: b for b in _router_queue(svc)}
-        assert set(queue) == {"c1:m1", "c2:t1"}
-        assert [m["message_id"] for m in queue["c1:m1"]["messages"]] == ["m1", "m2"]
-        assert [m["message_id"] for m in queue["c2:t1"]["messages"]] == ["m3"]
+        def fake_agent(super_id, messages, candidates):
+            calls.append(([m["message_id"] for m in messages], candidates))
+            return {
+                "m1": {"action": "merge", "topic_id": "tp-old"},
+                "m2": {"action": "new", "title": "新话题", "summary": "新摘要"},
+                "m3": {"action": "ignore"},
+            }
+
+        monkeypatch.setattr(svc, "_run_topic_agent", fake_agent)
+        msgs = [
+            {"message_id": "m1", "chat_id": "g1", "chat_name": "研发群",
+             "sender": "bob", "text": "继续旧话题", "trigger": ""},
+            {"message_id": "m2", "chat_id": "g1", "chat_name": "研发群",
+             "sender": "carol", "text": "开个新需求", "trigger": ""},
+            {"message_id": "m3", "chat_id": "g1", "chat_name": "研发群",
+             "sender": "dave", "text": "随便聊聊", "trigger": ""},
+            {"message_id": "m4", "chat_id": "g1", "chat_name": "研发群",
+             "sender": "erin", "text": "线程回复", "thread_id": "old1", "trigger": ""},
+        ]
+        res = svc.process_topic_messages(sid, msgs, now=time.time())
+        assert res["merged"] == 2 and res["created"] == 1 and res["ignored"] == 1, res
+        assert calls and calls[0][0] == ["m1", "m2", "m3"]
+        assert any(c["topic_id"] == "tp-old" for c in calls[0][1]["g1"])
+        old_msgs = svc.store.list_topic_messages("tp-old")
+        assert [m["message_id"] for m in old_msgs] == ["old1", "m1", "m4"]
+        new_topics = [t for t in _all_topics(svc, sid) if t["title"] == "新话题"]
+        assert len(new_topics) == 1 and new_topics[0]["summary"] == "新摘要"
+        assert [m["message_id"] for m in
+                svc.store.list_topic_messages(new_topics[0]["topic_id"])] == ["m2"]
     finally:
         svc.close()
 
@@ -2211,6 +2219,10 @@ def _router_queue(svc):
     return list(state.get("items") or [])
 
 
+def _all_topics(svc, super_id):
+    return svc.store.list_topics(super_id=super_id, limit=5000)
+
+
 def _topic_bundle(super_id, topic_key, messages, *, chat_name="", chat_id="c1",
                   trigger="at_me", urgent=False, title=None, thread_id=""):
     msgs = []
@@ -2246,41 +2258,20 @@ def _age_pending_topics(svc, seconds=301):
 
 
 def test_feishu_normal_messages_wait_for_aggregate_window(tmp_path, monkeypatch):
-    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0)
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0)
     try:
-        fixture.write_text(json.dumps({"nextSince": 4000, "items": [
-            _feishu_msg("m1", "c1", "研发群", "u_alice", "alice", "需求A",
-                        is_at_me=True),
-            _feishu_msg("m2", "c1", "研发群", "u_bob", "bob", "需求B"),
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r1 = svc.poll_feishu_once()
-        assert r1["messages"] == 2 and not r1["errors"], r1
-        topics = _pending_topics(svc)
-        assert set(topics) == {"c1:m1"}
-        assert len(topics["c1:m1"]["messages"]) == 2
-        assert topics["c1:m1"]["last_active_at"] > 0
+        sid = sup["super_id"]
+        base = time.time() - 1000.0
+        m1 = {"message_id": "m1", "chat_id": "c1", "chat_name": "研发群",
+              "sender": "alice", "text": "需求A", "trigger": "at_me"}
+        res1 = svc.process_topic_messages(sid, [m1], now=base)
+        assert res1["created"] == 1 and res1["handed"] == 0, res1
         assert _router_queue(svc) == []
-
-        r2 = svc.poll_feishu_once()
-        assert r2["duplicates"] == 2 and not r2["errors"], r2
-        assert len(_pending_topics(svc)["c1:m1"]["messages"]) == 2
-        assert _router_queue(svc) == []
-
-        _age_pending_topics(svc)
-        r3 = svc.poll_feishu_once()
-        assert r3["flushed"] == 2 and not r3["errors"], r3
-        queue = _router_queue(svc)
-        assert len(queue) == 1
-        assert queue[0]["external_id"] == "c1:m1"
-        assert [m["message_id"] for m in queue[0]["messages"]] == ["m1", "m2"]
-        assert _pending_topics(svc) == {}
-
-        r4 = svc.poll_feishu_once()
-        assert r4["duplicates"] == 2, r4
+        assert svc.flush_topic_handoffs(sid, now=base + 200.0)["handed"] == 0
+        assert len(_router_queue(svc)) == 0
+        assert svc.flush_topic_handoffs(sid, now=base + 300.0)["handed"] == 1
         assert len(_router_queue(svc)) == 1
     finally:
         svc.close()
@@ -2292,7 +2283,7 @@ def test_feishu_urgent_messages_close_immediately_and_stay_separate(tmp_path, mo
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
         feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0)
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0)
     try:
         fixture.write_text(json.dumps({"nextSince": 4000, "items": [
             _feishu_msg("m_norm", "c1", "研发群", "u_alice", "alice", "普通需求",
@@ -2302,62 +2293,45 @@ def test_feishu_urgent_messages_close_immediately_and_stay_separate(tmp_path, mo
             _feishu_msg("m_kw", "c4", "研发群", "u_carol", "carol", "P0-登录失败"),
         ]}, ensure_ascii=False), encoding="utf-8")
         r1 = svc.poll_feishu_once()
-        assert r1["messages"] == 2 and not r1["errors"], r1
-        assert r1["urgent"] == 1 and r1["ignored"] == 2 and r1["flushed"] == 1, r1
+        assert r1["messages"] == 4 and r1["created"] == 2 and r1["ignored"] == 2, r1
+        assert r1["handed"] == 1 and not r1["errors"], r1
         queue = _router_queue(svc)
         assert len(queue) == 1
-        assert queue[0]["external_id"] == "c4:m_kw"
         assert queue[0]["urgent"] is True
         assert [m["message_id"] for m in queue[0]["messages"]] == ["m_kw"]
-        assert set(_pending_topics(svc)) == {"c1:m_norm"}
-        assert not svc.list_events(sup["super_id"])
-
-        _age_pending_topics(svc)
-        r2 = svc.poll_feishu_once()
-        assert r2["duplicates"] == 2 and r2["flushed"] == 1 and not r2["errors"], r2
-        queue = _router_queue(svc)
-        assert len(queue) == 2
-        normal_bundle = [b for b in queue if not b["urgent"]][0]
-        assert normal_bundle["external_id"] == "c1:m_norm"
-        assert [m["message_id"] for m in normal_bundle["messages"]] == ["m_norm"]
-        assert not svc.list_events(sup["super_id"])
+        topics = _all_topics(svc, sup["super_id"])
+        assert {t["chat_id"] for t in topics} == {"c1", "c4"}
     finally:
         svc.close()
 
 
 
 def test_feishu_pending_buffer_persists_across_restart(tmp_path, monkeypatch):
-    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
-    fixture.write_text(json.dumps({"nextSince": 4000, "items": [
-        _feishu_msg("m_persist", "c1", "研发群", "u_alice", "alice", "重启前普通消息",
-                    is_at_me=True),
-    ]}, ensure_ascii=False), encoding="utf-8")
     svc1, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0)
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0)
     try:
-        r1 = svc1.poll_feishu_once()
-        assert r1["messages"] == 1 and not r1["errors"], r1
-        assert set(_pending_topics(svc1)) == {"c1:m_persist"}
-        assert len(_pending_messages(svc1)) == 1
-        assert _router_queue(svc1) == []
+        sid = sup["super_id"]
+        base = time.time() - 1000.0
+        m1 = {"message_id": "m_persist", "chat_id": "c1", "chat_name": "研发群",
+              "sender": "alice", "text": "重启前普通消息", "trigger": "at_me"}
+        svc1.process_topic_messages(sid, [m1], now=base)
+        assert len(_all_topics(svc1, sid)) == 1
     finally:
         svc1.close()
 
     svc2, _log_path2 = _make_service(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0)
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0)
     try:
-        sup2 = svc2.store.list_supers()[0]
-        assert sup2["super_id"] == sup["super_id"]
-        r2 = svc2.poll_feishu_once(sup["super_id"])
-        assert r2["duplicates"] == 1 and not r2["errors"], r2
-        assert set(_pending_topics(svc2)) == {"c1:m_persist"}
-        assert _router_queue(svc2) == []
-        _age_pending_topics(svc2)
-        svc2.poll_feishu_once(sup["super_id"])
+        sid = sup["super_id"]
+        topics = _all_topics(svc2, sid)
+        assert len(topics) == 1 and topics[0]["title"].startswith("研发群")
+        dup = svc2.process_topic_messages(sid, [{
+            "message_id": "m_persist", "chat_id": "c1", "chat_name": "研发群",
+            "sender": "alice", "text": "重启前普通消息", "trigger": "at_me"}], now=base + 50.0)
+        assert dup["duplicates"] == 1, dup
+        assert svc2.flush_topic_handoffs(sid, base + 320.0)["handed"] == 1
         queue = _router_queue(svc2)
         assert len(queue) == 1
         assert queue[0]["messages"][0]["text"] == "重启前普通消息"
@@ -2371,7 +2345,7 @@ def test_urgent_rules_are_configurable(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
         feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0,
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0,
         urgent_senders="值班小助手", urgent_chat_patterns="值班群",
         urgent_text_patterns="火警")
     try:
@@ -2383,13 +2357,13 @@ def test_urgent_rules_are_configurable(tmp_path, monkeypatch):
                         is_at_me=True),
         ]}, ensure_ascii=False), encoding="utf-8")
         r = svc.poll_feishu_once()
-        assert r["urgent"] == 3 and r["messages"] == 4 and r["flushed"] == 3, r
+        assert r["messages"] == 4 and r["created"] == 4 and r["handed"] == 3, r
         queue = _router_queue(svc)
         assert len(queue) == 3
-        assert {b["external_id"] for b in queue} == {
-            "c1:m_custom_sender", "c2:m_custom_chat", "c3:m_custom_kw"}
         assert all(b["urgent"] for b in queue)
-        assert set(_pending_topics(svc)) == {"c4:m_default"}
+        assert {m["message_id"] for b in queue for m in b["messages"]} == {
+            "m_custom_sender", "m_custom_chat", "m_custom_kw"}
+        assert len(_all_topics(svc, sup["super_id"])) == 4
     finally:
         svc.close()
 
@@ -2636,146 +2610,129 @@ def test_topic_router_auto_ticket_inputs_wait_for_close_before_dispatch(tmp_path
 
 
 def test_feishu_topic_triggers_and_same_topic_aggregation(tmp_path, monkeypatch):
-    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0)
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0)
     try:
-        fixture.write_text(json.dumps({"nextSince": 5000, "items": [
-            _feishu_msg("n1", "g1", "研发群", "u_a", "alice", "普通闲聊"),
-            _feishu_msg("s1", "g1", "研发群", "ou_self", "me", "@bob 看下这个需求",
-                        texts=["@bob", " 看下这个需求"]),
-            _feishu_msg("s2", "g1", "研发群", "u_b", "bob", "好的，我看下"),
-            _feishu_msg("s3", "g1", "研发群", "u_c", "carol", "我补充一点",
-                        thread_id="s1", reply_to_id="s1"),
-            _feishu_msg("n2", "g2", "运维通知群", "u_d", "dave", "在线 group1"),
-            _feishu_msg("d1", "dm1", "张三", "u_zhang", "张三", "帮我看个问题",
-                        chat_type=1),
-            _feishu_msg("d2", "dm1", "张三", "ou_self", "me", "发我看看",
-                        chat_type=1),
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r1 = svc.poll_feishu_once()
-        assert r1["messages"] == 5 and r1["ignored"] == 2 and not r1["errors"], r1
-        topics = _pending_topics(svc)
-        assert set(topics) == {"g1:s1", "dm1:d1"}
-        assert topics["g1:s1"]["trigger"] == "self_at"
-        assert [m["message_id"] for m in topics["g1:s1"]["messages"]] ==             ["s1", "s2", "s3"]
-        assert [m["message_id"] for m in topics["dm1:d1"]["messages"]] ==             ["d1", "d2"]
-        assert _router_queue(svc) == []
-        assert svc.list_threads(sup["super_id"]) == []
-
-        _age_pending_topics(svc)
-        fixture.write_text(json.dumps({"nextSince": 5010, "items": [
-            _feishu_msg("s1", "g1", "研发群", "ou_self", "me", "@bob 看下这个需求",
-                        texts=["@bob", " 看下这个需求"]),
-            _feishu_msg("s2", "g1", "研发群", "u_b", "bob", "好的，我看下"),
-            _feishu_msg("s3", "g1", "研发群", "u_c", "carol", "我补充一点",
-                        thread_id="s1", reply_to_id="s1"),
-            _feishu_msg("d1", "dm1", "张三", "u_zhang", "张三", "帮我看个问题",
-                        chat_type=1),
-            _feishu_msg("d2", "dm1", "张三", "ou_self", "me", "发我看看",
-                        chat_type=1),
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r2 = svc.poll_feishu_once()
-        assert r2["duplicates"] == 5 and r2["flushed"] == 5 and not r2["errors"], r2
-        queue = {b["external_id"]: b for b in _router_queue(svc)}
-        assert set(queue) == {"g1:s1", "dm1:d1"}
-        assert [m["message_id"] for m in queue["g1:s1"]["messages"]] ==             ["s1", "s2", "s3"]
-        assert [m["message_id"] for m in queue["dm1:d1"]["messages"]] ==             ["d1", "d2"]
+        sid = sup["super_id"]
+        msgs = [
+            {"message_id": "n1", "chat_id": "g1", "chat_name": "研发群",
+             "sender": "alice", "text": "普通闲聊", "trigger": ""},
+            {"message_id": "s1", "chat_id": "g1", "chat_name": "研发群",
+             "sender": "me", "text": "@bob 看下这个需求", "trigger": "self_at",
+             "has_mention": True, "is_self": True},
+            {"message_id": "s2", "chat_id": "g1", "chat_name": "研发群",
+             "sender": "bob", "text": "好的，我看下", "trigger": ""},
+            {"message_id": "s3", "chat_id": "g1", "chat_name": "研发群",
+             "sender": "carol", "text": "我补充一点", "thread_id": "s1", "trigger": ""},
+            {"message_id": "d1", "chat_id": "dm1", "chat_name": "张三",
+             "sender": "zhang", "text": "帮我看个问题", "trigger": "dm", "chat_type": 1},
+            {"message_id": "d2", "chat_id": "dm1", "chat_name": "张三",
+             "sender": "me", "text": "发我看看", "trigger": "dm", "chat_type": 1},
+        ]
+        res = svc.process_topic_messages(sid, msgs, now=time.time())
+        assert res["created"] == 2 and res["merged"] == 3 and res["ignored"] == 1, res
+        topics = {t["chat_id"]: t for t in _all_topics(svc, sid)}
+        assert set(topics) == {"g1", "dm1"}
+        assert topics["g1"]["trigger"] == "self_at"
+        assert [m["message_id"] for m in
+                svc.store.list_topic_messages(topics["g1"]["topic_id"])] == ["s1", "s2", "s3"]
+        assert [m["message_id"] for m in
+                svc.store.list_topic_messages(topics["dm1"]["topic_id"])] == ["d1", "d2"]
     finally:
         svc.close()
 
 
 
-def test_feishu_dm_session_continues_appending_then_resets(tmp_path, monkeypatch):
-    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
+def test_topic_cleanup_deletes_closed_ticket_and_overflow_oldest(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0,
-        feishu_adapter_dm_session_idle_sec=1800.0)
+        topic_agent_enabled=False)
     try:
-        fixture.write_text(json.dumps({"nextSince": 5000, "items": [
-            _feishu_msg("d1", "dm1", "张三", "u_zhang", "张三", "问题描述",
-                        chat_type=1),
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r1 = svc.poll_feishu_once()
-        assert r1["messages"] == 1 and not r1["errors"], r1
-        assert set(_pending_topics(svc)) == {"dm1:d1"}
-        _age_pending_topics(svc)
-        svc.poll_feishu_once()
-        queue = _router_queue(svc)
-        assert len(queue) == 1 and queue[0]["external_id"] == "dm1:d1"
-        assert [m["message_id"] for m in queue[0]["messages"]] == ["d1"]
+        sid = sup["super_id"]
+        done_ticket = svc.create_ticket(sid, title="已完成", dispatch_policy="manual")
+        open_ticket = svc.create_ticket(sid, title="进行中", dispatch_policy="manual")
+        svc.update_ticket(done_ticket["ticket_id"], status="done")
+        svc.store.create_topic(
+            "tp-done", sid, chat_id="c1", title="完成话题",
+            last_active_at="2026-01-01T00:00:00", created_at="2026-01-01T00:00:00")
+        svc.store.update_topic("tp-done", ticket_id=done_ticket["ticket_id"])
+        svc.store.add_topic_message("tp-done", "dm1", sender="alice", text="已完成消息")
+        svc.store.create_topic(
+            "tp-open", sid, chat_id="c1", title="进行中话题",
+            last_active_at="2026-01-05T00:00:00", created_at="2026-01-05T00:00:00")
+        svc.store.update_topic("tp-open", ticket_id=open_ticket["ticket_id"])
+        svc.store.create_topic(
+            "tp-old", sid, chat_id="c2", title="最早待处理",
+            last_active_at="2026-01-03T00:00:00", created_at="2026-01-01T00:00:00")
+        svc.store.create_topic(
+            "tp-new", sid, chat_id="c2", title="最新待处理",
+            last_active_at="2026-01-04T00:00:00", created_at="2026-01-04T00:00:00")
+        res = svc.cleanup_topics(sid, max_pending=2)
+        assert res["closed_ticket"] == 1 and res["overflow"] == 1, res
+        assert res["remaining"] == 2
+        assert svc.store.get_topic("tp-done") is None
+        assert svc.store.get_topic("tp-old") is None
+        assert svc.store.list_topic_messages("tp-done") == []
+        assert svc.store.get_topic("tp-open") is not None
+        assert svc.store.get_topic("tp-new") is not None
 
-        fixture.write_text(json.dumps({"nextSince": 5010, "items": [
-            _feishu_msg("d2", "dm1", "张三", "u_zhang", "张三", "补充说明",
-                        chat_type=1),
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r2 = svc.poll_feishu_once()
-        assert r2["messages"] == 1 and not r2["errors"], r2
-        assert set(_pending_topics(svc)) == {"dm1:d1"}
-        assert [m["message_id"] for m in _pending_topics(svc)["dm1:d1"]["messages"]] == ["d2"]
-        _age_pending_topics(svc)
-        svc.poll_feishu_once()
-        queue = _router_queue(svc)
-        assert len(queue) == 2
-        assert [b["external_id"] for b in queue] == ["dm1:d1", "dm1:d1"]
-        assert [m["message_id"] for m in queue[1]["messages"]] == ["d2"]
-
-        state = _pending_state(svc)
-        state["dm_sessions"]["dm1"]["last_active_at"] = time.time() - 2000
-        svc.store.set_adapter_state("feishu", "pending:routing", state)
-        fixture.write_text(json.dumps({"nextSince": 5020, "items": [
-            _feishu_msg("d3", "dm1", "张三", "u_zhang", "张三", "新话题",
-                        chat_type=1),
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r3 = svc.poll_feishu_once()
-        assert r3["messages"] == 1 and not r3["errors"], r3
-        assert set(_pending_topics(svc)) == {"dm1:d3"}
-        assert len(_router_queue(svc)) == 2
+        th = svc.register_thread(sid, "feishu", "tp-linked", title="待路由")
+        ticket = svc.create_ticket(
+            sid, title="路由工单", dispatch_policy="manual",
+            thread_id=th["thread_id"])
+        svc.store.create_topic("tp-linked", sid, source="feishu",
+                               chat_id="c9", chat_name="群", title="待路由")
+        svc.store.add_topic_message("tp-linked", "mt", sender="alice", text="消息mt")
+        svc.submit_closed_topics(sid, [{
+            "bundle_id": "tp-linked:1", "super_id": sid, "source": "feishu",
+            "topic_id": "tp-linked", "topic_key": "tp-linked",
+            "external_id": "tp-linked", "title": "待路由",
+            "chat_id": "c9", "chat_name": "群", "trigger": "at_me", "urgent": False,
+            "channel_ref": {"type": "feishu", "topic_key": "tp-linked", "chat_id": "c9"},
+            "messages": [{"message_id": "mt", "sender": "alice", "text": "消息mt",
+                          "urgent": False, "trigger": "at_me"}],
+        }])
+        proc = svc.process_topic_router_once()
+        assert proc["processed"] and proc["mode"] == "deterministic", proc
+        linked = svc.store.get_topic("tp-linked")
+        assert linked["ticket_id"] == ticket["ticket_id"]
+        assert linked["thread_ref_id"] == th["thread_id"]
+        svc.update_ticket(ticket["ticket_id"], status="cancelled")
+        res2 = svc.cleanup_topics(sid, max_pending=10)
+        assert res2["closed_ticket"] == 1, res2
+        assert svc.store.get_topic("tp-linked") is None
     finally:
         svc.close()
 
 
 
 def test_feishu_topic_idle_resets_on_new_message(tmp_path, monkeypatch):
-    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
-        adapter_aggregate_window_sec=300.0)
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0)
     try:
-        fixture.write_text(json.dumps({"nextSince": 6000, "items": [
-            _feishu_msg("m1", "c1", "研发群", "u_alice", "alice", "开个话题",
-                        is_at_me=True),
-        ]}, ensure_ascii=False), encoding="utf-8")
-        svc.poll_feishu_once()
-        state = _pending_state(svc)
-        state["topics"]["c1:m1"]["last_active_at"] = time.time() - 200
-        svc.store.set_adapter_state("feishu", "pending:routing", state)
-
-        fixture.write_text(json.dumps({"nextSince": 6010, "items": [
-            _feishu_msg("m2", "c1", "研发群", "u_bob", "bob", "继续补充"),
-        ]}, ensure_ascii=False), encoding="utf-8")
-        r2 = svc.poll_feishu_once()
-        assert r2["messages"] == 1 and not r2["errors"], r2
-        assert _router_queue(svc) == []
-        topic = _pending_topics(svc)["c1:m1"]
-        assert [m["message_id"] for m in topic["messages"]] == ["m1", "m2"]
-        assert time.time() - topic["last_active_at"] < 10
-
-        _age_pending_topics(svc)
-        r3 = svc.poll_feishu_once()
-        assert r3["duplicates"] == 1 and r3["flushed"] == 2 and not r3["errors"], r3
+        sid = sup["super_id"]
+        base = time.time() - 1000.0
+        m1 = {"message_id": "m1", "chat_id": "c1", "chat_name": "研发群",
+              "sender": "alice", "text": "开个话题", "trigger": "at_me"}
+        res1 = svc.process_topic_messages(sid, [m1], now=base)
+        assert res1["created"] == 1 and res1["handed"] == 0, res1
+        topic = _all_topics(svc, sid)[0]
+        tid = topic["topic_id"]
+        m2 = {"message_id": "m2", "chat_id": "c1", "chat_name": "研发群",
+              "sender": "bob", "text": "继续补充", "trigger": ""}
+        res2 = svc.process_topic_messages(sid, [m2], now=base + 200.0)
+        assert res2["merged"] == 1 and res2["handed"] == 0, res2
+        assert [m["message_id"] for m in svc.store.list_topic_messages(tid)] == ["m1", "m2"]
+        assert svc.flush_topic_handoffs(sid, now=base + 499.0)["handed"] == 0
+        flush = svc.flush_topic_handoffs(sid, now=base + 510.0)
+        assert flush["handed"] == 2, flush
         queue = _router_queue(svc)
         assert len(queue) == 1
-        assert queue[0]["external_id"] == "c1:m1"
         assert [m["message_id"] for m in queue[0]["messages"]] == ["m1", "m2"]
     finally:
         svc.close()
-
 
 
 
@@ -2851,5 +2808,24 @@ def test_topic_router_agent_failure_retries_then_falls_back_confirm(tmp_path, mo
         assert ticket["dispatch_policy"] == "confirm"
         detail = svc.get_ticket(ticket["ticket_id"])
         assert any("无法自动路由" in (i["text"] or "") for i in detail["inputs"])
+    finally:
+        svc.close()
+
+
+def test_topic_agent_output_parsing(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
+    try:
+        text = ('```json\n{"decisions":['
+                '{"message_id":"m1","action":"merge","topic_id":"tp1"},'
+                '{"message_id":"m2","action":"new","title":"T","summary":"S"},'
+                '{"message_id":"x","action":"ignore"}]}\n```')
+        decisions = svc._parse_topic_agent_decisions(text, ["m1", "m2", "m3"])
+        assert decisions["m1"]["action"] == "merge"
+        assert decisions["m1"]["topic_id"] == "tp1"
+        assert decisions["m2"]["title"] == "T" and decisions["m2"]["summary"] == "S"
+        assert "m3" not in decisions and "x" not in decisions
+        with pytest.raises(ValueError):
+            svc._parse_topic_agent_decisions("not a json output", ["m1"])
     finally:
         svc.close()

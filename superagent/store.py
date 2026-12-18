@@ -154,6 +154,50 @@ CREATE TABLE IF NOT EXISTS events (
     seen_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_super ON events(super_id, delivered_at);
+CREATE TABLE IF NOT EXISTS topics (
+    topic_id TEXT PRIMARY KEY,
+    super_id TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'feishu',
+    chat_id TEXT NOT NULL DEFAULT '',
+    chat_name TEXT NOT NULL DEFAULT '',
+    chat_type INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    trigger TEXT NOT NULL DEFAULT '',
+    ticket_id TEXT NOT NULL DEFAULT '',
+    thread_ref_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_active_at TEXT NOT NULL,
+    handed_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_topics_super ON topics(super_id, status);
+CREATE INDEX IF NOT EXISTS idx_topics_chat ON topics(super_id, chat_id, last_active_at);
+CREATE TABLE IF NOT EXISTS topic_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    sender TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    trigger TEXT NOT NULL DEFAULT '',
+    thread_id TEXT NOT NULL DEFAULT '',
+    reply_to_id TEXT NOT NULL DEFAULT '',
+    is_at_me INTEGER NOT NULL DEFAULT 0,
+    is_urgent INTEGER NOT NULL DEFAULT 0,
+    create_time INTEGER NOT NULL DEFAULT 0,
+    dispatched INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_messages_msg ON topic_messages(message_id);
+CREATE INDEX IF NOT EXISTS idx_topic_messages_topic ON topic_messages(topic_id, seq);
+CREATE TABLE IF NOT EXISTS topic_seen (
+    message_id TEXT PRIMARY KEY,
+    super_id TEXT NOT NULL DEFAULT '',
+    topic_id TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -788,6 +832,205 @@ class Store:
                     "WHERE ticket_id=? AND status='pending' AND seq<=?",
                     (now, ticket_id, int(up_to_seq)))
             return cur.rowcount
+
+    # ---------------- persistent topics（话题生命周期） ----------------
+    def create_topic(self, topic_id: str, super_id: str, source: str = "feishu",
+                     chat_id: str = "", chat_name: str = "", chat_type: int = 0,
+                     title: str = "", summary: str = "", status: str = "active",
+                     trigger: str = "", ticket_id: str = "", thread_ref_id: str = "",
+                     created_at: str | None = None,
+                     last_active_at: str | None = None) -> dict:
+        now = _now()
+        created_at = created_at or now
+        last_active_at = last_active_at or created_at
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO topics (topic_id,super_id,source,chat_id,chat_name,chat_type,"
+                "title,summary,status,trigger,ticket_id,thread_ref_id,created_at,"
+                "last_active_at,handed_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?)",
+                (topic_id, super_id, source or "feishu", chat_id or "", chat_name or "",
+                 int(chat_type or 0), title or "", summary or "", status or "active",
+                 trigger or "", ticket_id or "", thread_ref_id or "", created_at,
+                 last_active_at, now))
+        return self.get_topic(topic_id) or {}
+
+    def get_topic(self, topic_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM topics WHERE topic_id=?", (str(topic_id or ""),)).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_topics(self, super_id: str | None = None, status: str | None = None,
+                    chat_id: str | None = None, limit: int = 5000) -> list[dict]:
+        limit = max(1, min(int(limit or 5000), 10000))
+        clauses, vals = [], []
+        if super_id:
+            clauses.append("super_id=?")
+            vals.append(super_id)
+        if status:
+            clauses.append("status=?")
+            vals.append(status)
+        if chat_id:
+            clauses.append("chat_id=?")
+            vals.append(chat_id)
+        sql = "SELECT * FROM topics"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY last_active_at DESC LIMIT ?"
+        vals.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, vals).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_topic(self, topic_id: str, **fields) -> None:
+        allowed = {"title", "summary", "status", "trigger", "ticket_id",
+                   "thread_ref_id", "last_active_at", "handed_at", "chat_name",
+                   "chat_type", "source"}
+        sets, vals = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            sets.append(f"{k}=?")
+            vals.append(v)
+        if not sets:
+            return
+        sets.append("updated_at=?")
+        vals.append(_now())
+        vals.append(str(topic_id or ""))
+        with self._lock, self._conn:
+            self._conn.execute(f"UPDATE topics SET {', '.join(sets)} WHERE topic_id=?", vals)
+
+    def delete_topic(self, topic_id: str) -> None:
+        tid = str(topic_id or "")
+        if not tid:
+            return
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM topic_messages WHERE topic_id=?", (tid,))
+            self._conn.execute("DELETE FROM topics WHERE topic_id=?", (tid,))
+
+    def add_topic_message(self, topic_id: str, message_id: str, sender: str = "",
+                          text: str = "", trigger: str = "", thread_id: str = "",
+                          reply_to_id: str = "", is_at_me: bool = False,
+                          is_urgent: bool = False, create_time: int = 0,
+                          dispatched: bool = False) -> dict:
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO topic_messages (topic_id,message_id,sender,text,"
+                "trigger,thread_id,reply_to_id,is_at_me,is_urgent,create_time,dispatched,"
+                "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (str(topic_id), str(message_id), sender or "", text or "",
+                 trigger or "", thread_id or "", reply_to_id or "",
+                 1 if is_at_me else 0, 1 if is_urgent else 0,
+                 int(create_time or 0), 1 if dispatched else 0, now))
+            row = self._conn.execute(
+                "SELECT * FROM topic_messages WHERE message_id=?",
+                (str(message_id),)).fetchone()
+        return dict(row) if row is not None else {}
+
+    def get_topic_message(self, message_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM topic_messages WHERE message_id=?",
+                (str(message_id or ""),)).fetchone()
+        return dict(row) if row is not None else None
+
+    def find_topic_by_message_id(self, super_id: str, message_id: str) -> Optional[dict]:
+        if not message_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT t.* FROM topics t JOIN topic_messages m ON m.topic_id=t.topic_id "
+                "WHERE t.super_id=? AND m.message_id=? LIMIT 1",
+                (super_id, str(message_id))).fetchone()
+        return dict(row) if row is not None else None
+
+    def find_topic_by_thread_id(self, super_id: str, chat_id: str,
+                                thread_id: str) -> Optional[dict]:
+        if not thread_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT t.* FROM topics t JOIN topic_messages m ON m.topic_id=t.topic_id "
+                "WHERE t.super_id=? AND t.chat_id=? AND m.thread_id=? "
+                "ORDER BY m.seq DESC LIMIT 1",
+                (super_id, chat_id or "", str(thread_id))).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_topic_messages(self, topic_id: str, limit: int = 500,
+                            undispatched_only: bool = False) -> list[dict]:
+        limit = max(1, min(int(limit or 500), 2000))
+        sql = "SELECT * FROM topic_messages WHERE topic_id=?"
+        if undispatched_only:
+            sql += " AND dispatched=0"
+        sql += " ORDER BY seq DESC LIMIT ?"
+        vals = [str(topic_id or ""), limit]
+        with self._lock:
+            rows = self._conn.execute(sql, vals).fetchall()
+        out = [dict(r) for r in rows]
+        out.reverse()
+        return out
+
+    def mark_topic_messages_dispatched(self, topic_id: str,
+                                       up_to_seq: int | None = None) -> int:
+        tid = str(topic_id or "")
+        with self._lock, self._conn:
+            if up_to_seq is None:
+                cur = self._conn.execute(
+                    "UPDATE topic_messages SET dispatched=1 "
+                    "WHERE topic_id=? AND dispatched=0", (tid,))
+            else:
+                cur = self._conn.execute(
+                    "UPDATE topic_messages SET dispatched=1 "
+                    "WHERE topic_id=? AND dispatched=0 AND seq<=?",
+                    (tid, int(up_to_seq)))
+            return cur.rowcount
+
+    def is_message_seen(self, message_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM topic_seen WHERE message_id=?",
+                (str(message_id or ""),)).fetchone()
+        return row is not None
+
+    def mark_message_seen(self, message_id: str, super_id: str = "",
+                          topic_id: str = "", action: str = "") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO topic_seen (message_id,super_id,topic_id,action,"
+                "created_at) VALUES (?,?,?,?,?)",
+                (str(message_id or ""), super_id or "", topic_id or "",
+                 action or "", _now()))
+
+    def prune_topic_seen(self, keep: int = 20000) -> int:
+        keep = max(100, int(keep or 20000))
+        with self._lock, self._conn:
+            count = int(self._conn.execute(
+                "SELECT COUNT(*) FROM topic_seen").fetchone()[0])
+            if count <= keep:
+                return 0
+            cur = self._conn.execute(
+                "DELETE FROM topic_seen WHERE message_id IN ("
+                "SELECT message_id FROM topic_seen ORDER BY created_at ASC LIMIT ?)",
+                (count - keep,))
+            return cur.rowcount
+
+    def list_ticket_ids_for_thread(self, thread_id: str) -> list[str]:
+        if not thread_id:
+            return []
+        with self._lock:
+            subs = self._conn.execute(
+                "SELECT ticket_id FROM thread_subscriptions WHERE thread_id=?",
+                (thread_id,)).fetchall()
+            routed = self._conn.execute(
+                "SELECT DISTINCT routed_ticket_id FROM thread_messages "
+                "WHERE thread_id=? AND routed_ticket_id<>''", (thread_id,)).fetchall()
+        out: list[str] = []
+        for r in list(subs) + list(routed):
+            tid = str(r["ticket_id"] if "ticket_id" in r.keys() else r["routed_ticket_id"])
+            if tid and tid not in out:
+                out.append(tid)
+        return out
 
     def delete_worker(self, worker_id: str) -> None:
         with self._lock, self._conn:
