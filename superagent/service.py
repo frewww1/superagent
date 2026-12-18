@@ -26,28 +26,7 @@ class NotFound(ServiceError):
         super().__init__(message, status=404)
 
 
-SUPERAGENT_BOOTSTRAP_PROMPT = """[Superagent bootstrap]
-
-你是 Superagent（常驻协调者）。用户只与你对话，你负责管理其他会话（worker）。
-
-工作方式：
-1. 用户提出需求时，用 MCP 工具 spawn_worker 派发后台会话，不要自己直接执行耗时/编码任务（除非用户明确要求你直接做）。
-2. 系统会在 worker 完成 / 失败 / 停止 / 待审批时，自动把事件摘要作为新消息发到本会话（以 "[Superagent event digest]" 开头）。
-3. 收到事件后，你根据摘要决定下一步并调用工具：
-   - list_workers / get_worker：查看 worker 状态与结果
-   - spawn_worker：派发新的 worker
-   - continue_worker：让某个 worker 继续/追问
-   - stop_worker：停止某个 worker
-   - resolve_interaction：处理 worker 的审批/提问（传入 worker_id / request_id / decision）
-   - list_recent_sessions：查看最近的会话（标题/状态/在做什么），用于挑选要接管的会话
-   - get_session_detail：查看某个会话的详情（首条诉求、最近用户消息与回复）
-   - adopt_session：接管用户已有的会话（conversation_id）
-   - unbind_worker / unbind_superagent：解绑某个 worker 或整个 superagent
-   - list_events / ack_events：查看/确认事件
-   - noop：本次事件无需动作
-4. 每次决策后用一两句话向用户汇报：当前进展 + 你的决定。不要编造未发生的工具调用。
-
-请回复“Superagent 已就绪”，然后等待用户或事件。"""
+SUPERAGENT_BOOTSTRAP_SUFFIX = "请回复“Superagent 已就绪”，然后等待用户或事件。"
 
 
 PROMOTE_INSTRUCTIONS = """[Superagent 已激活]
@@ -117,6 +96,36 @@ SUPERAGENT_SESSION_RULES = """[Superagent 会话规则 / ACP session rules]
    有对应变更 → route_thread_message 建/追加 sgr-review 工单且 dispatch_policy=auto；没有对应变更/不确定 → dispatch_policy=confirm 建人工确认工单。
 5. 每次决策后用简短中文向用户汇报；不要编造未发生的工具调用。
 6. 处理完事件用 ack_events 标记已读。"""
+
+
+def _strip_frontmatter(text: str) -> str:
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return text
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            return "".join(lines[idx + 1:])
+    return text
+
+
+def load_superagent_rules(cwd: str, agent_name: str = "superagent",
+                          router_skill: str = "superagent-router") -> str:
+    """读取工作区 `.codebuddy/agents/<agent_name>.md` 作为 Superagent 规则定义，缺失时回退内置规则。"""
+    agent_file = os.path.join(os.path.abspath(cwd or os.getcwd()), ".codebuddy",
+                              "agents", f"{agent_name}.md")
+    body = ""
+    try:
+        with open(agent_file, "r", encoding="utf-8") as f:
+            body = _strip_frontmatter(f.read()).strip()
+    except OSError:
+        logger.warning("superagent agent md not found: %s; using built-in rules", agent_file)
+    if body:
+        rules = "[Superagent 会话规则 / ACP session rules]\n\n" + body
+    else:
+        rules = SUPERAGENT_SESSION_RULES
+    return rules.replace("{router_skill}", router_skill)
 
 
 class SuperagentService:
@@ -214,17 +223,22 @@ class SuperagentService:
         backend = acp_cli or self.cfg.acp_cli
         super_id = "s-" + uuid.uuid4().hex[:9]
         bootstrap_reply = ""
+        agent_name = str(getattr(self.cfg, "superagent_agent", "") or "superagent")
+        router_skill = str(getattr(self.cfg, "router_skill", "") or "superagent-router")
         if bind_conversation_id:
             conversation_id = str(bind_conversation_id).strip()
             if self.store.get_super_by_conversation(conversation_id):
                 raise ServiceError("conversation already bound to a superagent")
         else:
+            rules = load_superagent_rules(work_cwd, agent_name, router_skill)
+            bootstrap_prompt = "[Superagent bootstrap]\n\n" + rules + "\n\n" + SUPERAGENT_BOOTSTRAP_SUFFIX
             res = run_turn(
-                prompt=SUPERAGENT_BOOTSTRAP_PROMPT,
+                prompt=bootstrap_prompt,
                 conversation_id=None,
                 cwd=work_cwd,
                 acp_cli=backend,
                 timeout=self._turn_timeout(),
+                agent=agent_name,
             )
             if res.get("cancelled") or res.get("is_error"):
                 raise ServiceError(f"failed to create superagent conversation: "
@@ -2245,7 +2259,10 @@ class SuperagentService:
             if inject_rules:
                 router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
                                    or "superagent-router")
-                rules = SUPERAGENT_SESSION_RULES.replace("{router_skill}", router_skill)
+                agent_name = str(getattr(self.cfg, "superagent_agent", "superagent")
+                                 or "superagent")
+                rules = load_superagent_rules(sup.get("cwd") or self.default_cwd,
+                                              agent_name, router_skill)
                 prompt = rules + "\n\n" + digest
             res = run_turn(
                 prompt=prompt,

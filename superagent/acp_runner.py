@@ -233,7 +233,9 @@ def _summarize_tool(name: str, raw_input: Any) -> str:
     return str(raw_input)[:200]
 
 
-def _apply_config(client: AcpClient, conv_id: str, config_options: list, model: str | None) -> None:
+def _apply_config(client: AcpClient, conv_id: str, config_options: list, model: str | None,
+                  agent: str | None = None) -> dict:
+    result = {"agent_applied": False}
     opts = {}
     for opt in config_options or []:
         if isinstance(opt, dict):
@@ -241,7 +243,7 @@ def _apply_config(client: AcpClient, conv_id: str, config_options: list, model: 
             if isinstance(cid, str) and cid:
                 opts[cid] = opt
     if not opts:
-        return
+        return result
 
     def values(opt):
         vals = []
@@ -278,6 +280,25 @@ def _apply_config(client: AcpClient, conv_id: str, config_options: list, model: 
                 except Exception as e:
                     logger.debug("set model=%s failed: %s", model, e)
 
+    if agent:
+        agent_opt = opts.get("agent")
+        if isinstance(agent_opt, dict):
+            vals = values(agent_opt)
+            cid = str(agent_opt.get("id") or "agent")
+            if agent_opt.get("currentValue") == agent:
+                result["agent_applied"] = True
+            elif not vals or agent in vals:
+                try:
+                    client.request("session/set_config_option", {
+                        "sessionId": conv_id, "configId": cid, "value": agent,
+                    }, timeout=15)
+                    result["agent_applied"] = True
+                except Exception as e:
+                    logger.debug("set agent=%s failed: %s", agent, e)
+            else:
+                logger.debug("agent %s not offered by ACP session (options=%s)", agent, vals)
+    return result
+
 
 def _open_existing(client: AcpClient, session_id: str, work_dir: str) -> dict:
     params = {"sessionId": session_id, "cwd": work_dir, "mcpServers": [], "replayHistory": False}
@@ -307,6 +328,7 @@ def run_turn(
     on_interaction: Callable[[str, dict], Any] | None = None,
     timeout: float | None = None,
     policy_hint: str = "",
+    agent: str | None = None,
 ) -> dict:
     """执行一轮 ACP prompt。返回结果 dict：
 
@@ -505,8 +527,9 @@ def run_turn(
                     "is_error": False, "result": "", "cancelled": True}
 
         emit({"kind": "system", "subtype": "init",
-              "session_id": conv_id, "cwd": work_dir, "model": model or ""})
-        _apply_config(client, conv_id, config_options, model)
+              "session_id": conv_id, "cwd": work_dir, "model": model or "",
+              "agent": agent or ""})
+        config_result = _apply_config(client, conv_id, config_options, model, agent)
 
         state["emitting"] = True
         resp = client.request("session/prompt", {
@@ -531,6 +554,7 @@ def run_turn(
             "session_id": conv_id, "stop_reason": stop_reason,
             "is_error": is_error, "result": assistant_text,
             "cancelled": cancelled, "error": err_msg or None,
+            "agent_applied": bool(config_result.get("agent_applied")),
         }
     except Exception as e:
         if turn.cancelled:

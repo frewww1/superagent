@@ -55,6 +55,7 @@ class Config:
     review_workflow: str = "sgr-review"
     changes_dir: str = ""
     router_skill: str = "superagent-router"
+    superagent_agent: str = "superagent"
     feishu_adapter_enabled: bool = True
     feishu_adapter_poll_interval_sec: float = 60.0
     feishu_adapter_initial_lookback_sec: float = 600.0
@@ -107,6 +108,8 @@ class Config:
             changes_dir=os.environ.get("SUPERAGENT_OPENSPEC_CHANGES_DIR", "").strip(),
             router_skill=os.environ.get(
                 "SUPERAGENT_ROUTER_SKILL", "superagent-router").strip() or "superagent-router",
+            superagent_agent=os.environ.get(
+                "SUPERAGENT_AGENT", "superagent").strip() or "superagent",
             feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", True),
             feishu_adapter_poll_interval_sec=_env_float(
                 "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),

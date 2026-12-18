@@ -36,6 +36,9 @@ CONFIG_OPTIONS = [
     {"id": "model", "name": "model", "category": "model", "type": "select",
      "currentValue": "old-model",
      "options": [{"value": "old-model"}, {"value": "m1"}]},
+    {"id": "agent", "name": "agent", "category": "agent", "type": "select",
+     "currentValue": "default",
+     "options": [{"value": "default"}, {"value": "superagent"}]},
 ]
 
 state = {

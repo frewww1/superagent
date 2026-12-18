@@ -1787,6 +1787,28 @@ def test_feishu_larkbridge_adapter_polls_all_chats_and_routes(tmp_path, monkeypa
         svc.close()
 
 
+def test_superagent_uses_agent_md_and_selects_agent_config(tmp_path, monkeypatch):
+    md_dir = tmp_path / ".codebuddy" / "agents"
+    md_dir.mkdir(parents=True)
+    (md_dir / "superagent.md").write_text(
+        "---\nname: superagent\ndescription: test agent\n---\n"
+        "CUSTOM_SUPERAGENT_MD_RULES\n\n"
+        "遇到 routing_request 时先加载 `{router_skill}` 技能。\n",
+        encoding="utf-8")
+    svc, log_path = _make_service(tmp_path, monkeypatch, auto_wake=False)
+    try:
+        sup = svc.create_superagent("main")
+        assert sup["bootstrap_reply"] == "Superagent 已就绪"
+        records = _read_log(str(log_path))
+        assert any(r.get("type") == "set_config" and r.get("configId") == "agent"
+                   and r.get("value") == "superagent" for r in records)
+        prompts = [r.get("text") or "" for r in records if r.get("type") == "prompt"]
+        assert any("CUSTOM_SUPERAGENT_MD_RULES" in t and "`superagent-router`" in t
+                   and "{router_skill}" not in t for t in prompts)
+    finally:
+        svc.close()
+
+
 def test_promote_existing_conversation_injects_superagent_rules_once(tmp_path, monkeypatch):
     svc, log_path = _make_service(
         tmp_path, monkeypatch, auto_wake=True, wake_debounce_sec=0.05,
