@@ -544,7 +544,8 @@ class FeishuWorkHubAdapter:
         if is_self and is_outbound_echo(self.service, text):
             return None
         has_mention = self._has_mention(item, text)
-        if is_self and not is_dm and not has_mention and self.ignore_self:
+        if is_self and self.ignore_self:
+            # 账号本人发给别人的消息（含私聊/群内 @ 别人）不是向助手的诉求，不能触发话题或自动回复
             return None
         thread_id = str(item.get("threadId") or "").strip()
         reply_to_id = str(item.get("replyToId") or "").strip()

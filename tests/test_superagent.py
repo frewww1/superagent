@@ -1721,6 +1721,10 @@ def test_feishu_larkbridge_adapter_polls_and_manages_topics(tmp_path, monkeypatc
             _feishu_msg("m3", "c2", "私聊", "u_bob", "bob", "私聊问题", chat_type=1),
             _feishu_msg("m_bot", "c1", "研发群", "u_bot", "SGRA_Bot", "机器人消息"),
             _feishu_msg("m_self", "c1", "研发群", "ou_self", "me", "我自己发的"),
+            _feishu_msg("m_self_at", "c1", "研发群", "ou_self", "me",
+                        "@bob 看下这个需求", texts=["@bob"]),
+            _feishu_msg("m_self_dm", "c2", "私聊", "ou_self", "me",
+                        "我跟别人说的话", chat_type=1),
         ]}, ensure_ascii=False), encoding="utf-8")
         r1 = svc.poll_feishu_once()
         assert r1["messages"] == 3 and r1["created"] == 2 and r1["merged"] == 1, r1
@@ -2622,17 +2626,17 @@ def test_feishu_topic_triggers_and_same_topic_aggregation(tmp_path, monkeypatch)
             {"message_id": "d1", "chat_id": "dm1", "chat_name": "张三",
              "sender": "zhang", "text": "帮我看个问题", "trigger": "dm", "chat_type": 1},
             {"message_id": "d2", "chat_id": "dm1", "chat_name": "张三",
-             "sender": "me", "text": "发我看看", "trigger": "dm", "chat_type": 1},
+             "sender": "me", "text": "发我看看", "trigger": "dm", "chat_type": 1,
+             "is_self": True},
         ]
         res = svc.process_topic_messages(sid, msgs, now=time.time())
-        assert res["created"] == 2 and res["merged"] == 3 and res["ignored"] == 1, res
+        assert res["created"] == 1 and res["merged"] == 0 and res["ignored"] == 3, res
+        assert res["self_ignored"] == 2, res
         topics = {t["chat_id"]: t for t in _all_topics(svc, sid)}
-        assert set(topics) == {"g1", "dm1"}
-        assert topics["g1"]["trigger"] == "self_at"
+        assert set(topics) == {"dm1"}
+        assert topics["dm1"]["trigger"] == "dm"
         assert [m["message_id"] for m in
-                svc.store.list_topic_messages(topics["g1"]["topic_id"])] == ["s1", "s2", "s3"]
-        assert [m["message_id"] for m in
-                svc.store.list_topic_messages(topics["dm1"]["topic_id"])] == ["d1", "d2"]
+                svc.store.list_topic_messages(topics["dm1"]["topic_id"])] == ["d1"]
     finally:
         svc.close()
 
