@@ -324,6 +324,7 @@ class FeishuWorkHubAdapter:
     """
 
     name = "feishu"
+    _BATCH_KEY = "topic_batch"
 
     def __init__(self, service, super_id: str, cfg):
         self.service = service
@@ -474,6 +475,24 @@ class FeishuWorkHubAdapter:
             "create_time": create_time,
         }
 
+    def _load_batch(self) -> dict:
+        state = self.store.get_adapter_state(self.name, self._BATCH_KEY)
+        if not isinstance(state, dict):
+            return {"items": [], "first_at": 0.0}
+        items = [x for x in (state.get("items") or []) if isinstance(x, dict)]
+        try:
+            first_at = float(state.get("first_at") or 0.0)
+        except (TypeError, ValueError):
+            first_at = 0.0
+        return {"items": items, "first_at": first_at}
+
+    def _save_batch(self, items: list[dict], first_at: float) -> None:
+        self.store.set_adapter_state(self.name, self._BATCH_KEY, {
+            "items": [x for x in (items or []) if isinstance(x, dict)],
+            "first_at": float(first_at or 0.0),
+            "updated_at": _iso_local(datetime.now().astimezone()),
+        })
+
     def _fetch_events(self, stats: dict) -> tuple[int, list[dict]]:
         status = self._get_status()
         consent = status.get("consent") if isinstance(status.get("consent"), dict) else {}
@@ -519,7 +538,7 @@ class FeishuWorkHubAdapter:
     def poll_once(self) -> dict:
         stats = {"mode": "larkbridge", "messages": 0, "duplicates": 0,
                  "merged": 0, "created": 0, "ignored": 0, "handed": 0,
-                 "errors": []}
+                 "backfilled": 0, "flushed": 0, "buffered": 0, "errors": []}
         next_since = None
         messages: list[dict] = []
         fetched = False
@@ -529,18 +548,78 @@ class FeishuWorkHubAdapter:
         except Exception as e:
             stats["errors"].append({"stage": "events", "error": str(e)})
             logger.warning("feishu larkbridge poll failed: %s", e)
-        try:
-            res = self.service.process_topic_messages(self.super_id, messages)
-            for key in ("messages", "duplicates", "merged", "created", "ignored", "handed"):
-                src_key = "received" if key == "messages" else key
-                stats[key] = int(res.get(src_key) or 0)
-            for err in res.get("errors") or []:
-                stats["errors"].append(err)
-            if fetched and next_since is not None:
+        batch = self._load_batch()
+        items = list(batch["items"])
+        first_at = float(batch["first_at"] or 0.0)
+        if messages:
+            try:
+                existing_ids = {str(m.get("message_id") or "") for m in items}
+                added = 0
+                for msg in messages:
+                    mid = str(msg.get("message_id") or "")
+                    if mid and mid in existing_ids:
+                        continue
+                    items.append(msg)
+                    if mid:
+                        existing_ids.add(mid)
+                    added += 1
+                if added:
+                    if not first_at:
+                        first_at = time.time()
+                    self._save_batch(items, first_at)
+                if fetched and next_since is not None:
+                    self._save_cursor(next_since)
+                fetched = False
+            except Exception as e:
+                stats["errors"].append({"stage": "batch", "error": str(e)})
+                logger.warning("feishu adapter batch save failed: %s", e)
+        if fetched and next_since is not None:
+            try:
                 self._save_cursor(next_since)
+            except Exception as e:
+                stats["errors"].append({"stage": "cursor", "error": str(e)})
+        now = time.time()
+        try:
+            batch_size = max(1, int(
+                getattr(self.cfg, "feishu_topic_batch_size", 20) or 1))
+        except (TypeError, ValueError):
+            batch_size = 20
+        try:
+            max_wait = float(
+                getattr(self.cfg, "feishu_topic_batch_max_wait_sec", 120.0) or 0.0)
+        except (TypeError, ValueError):
+            max_wait = 120.0
+        urgent_any = any(bool(m.get("urgent")) for m in items)
+        due = bool(items) and (
+            urgent_any or len(items) >= batch_size
+            or (max_wait <= 0) or (first_at > 0 and now - first_at >= max_wait))
+        try:
+            if due:
+                res = self.service.process_topic_messages(self.super_id, items)
+                for key in ("messages", "duplicates", "merged", "created",
+                            "ignored", "handed"):
+                    src_key = "received" if key == "messages" else key
+                    stats[key] = int(res.get(src_key) or 0)
+                stats["backfilled"] = int(res.get("backfilled") or 0)
+                for err in res.get("errors") or []:
+                    stats["errors"].append(err)
+                stats["flushed"] = len(items)
+                self._save_batch([], 0.0)
+                items = []
+                first_at = 0.0
+            else:
+                # 没有到批次条件也触发一次空消息处理，让静默话题/清理按时推进
+                res = self.service.process_topic_messages(self.super_id, [])
+                for key in ("duplicates", "handed", "ignored"):
+                    if key == "ignored":
+                        continue
+                    stats[key] = int(res.get(key) or 0)
+                for err in res.get("errors") or []:
+                    stats["errors"].append(err)
         except Exception as e:
             stats["errors"].append({"stage": "topics", "error": str(e)})
             logger.warning("feishu adapter process_topic_messages failed: %s", e)
+        stats["buffered"] = len(items)
         self.store.set_adapter_state(self.name, "__status__", {
             "mode": "larkbridge",
             "last_poll_at": _iso_local(datetime.now().astimezone()),
@@ -550,6 +629,9 @@ class FeishuWorkHubAdapter:
             "created": stats["created"],
             "ignored": stats["ignored"],
             "handed": stats["handed"],
+            "backfilled": stats["backfilled"],
+            "flushed": stats["flushed"],
+            "buffered": stats["buffered"],
             "errors": len(stats["errors"]),
         })
         return stats

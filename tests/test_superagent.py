@@ -70,6 +70,7 @@ def _make_service(tmp_path, monkeypatch, **overrides):
         topic_agent_enabled=False,
         runner_enabled=False,
         outbound_enabled=False,
+        feishu_topic_batch_size=1,
     )
     kwargs.update(overrides)
     cfg = Config.from_env(**kwargs)
@@ -3178,5 +3179,52 @@ def test_topic_backfill_llm_explicit_ids(tmp_path, monkeypatch):
         assert [m["message_id"] for m in
                 svc.store.list_topic_messages(topic["topic_id"])] == ["b1", "a1"]
         assert svc.store.get_recent_message("b1")["status"] == "assigned"
+    finally:
+        svc.close()
+
+
+def test_feishu_adapter_buffers_messages_and_flushes_by_batch_size_or_wait(tmp_path, monkeypatch):
+    cli, fixture = _write_larkbridge_test_cli(tmp_path, monkeypatch)
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        topic_agent_enabled=False, feishu_topic_batch_size=3,
+        feishu_topic_batch_max_wait_sec=120.0)
+    try:
+        fixture.write_text(json.dumps({"nextSince": 5000, "items": [
+            _feishu_msg("b1", "c1", "研发群", "u_a", "alice", "背景1", is_at_me=True),
+            _feishu_msg("b2", "c1", "研发群", "u_a", "alice", "背景2"),
+        ]}, ensure_ascii=False), encoding="utf-8")
+        r1 = svc.poll_feishu_once()
+        assert r1["messages"] == 0 and r1["buffered"] == 2 and r1["flushed"] == 0, r1
+        assert _all_topics(svc, sup["super_id"]) == []
+        batch = svc.store.get_adapter_state("feishu", "topic_batch")
+        assert [m["message_id"] for m in batch["items"]] == ["b1", "b2"]
+        assert batch["first_at"] > 0
+
+        fixture.write_text(json.dumps({"nextSince": 5010, "items": [
+            _feishu_msg("b3", "c1", "研发群", "u_a", "alice", "背景3"),
+        ]}, ensure_ascii=False), encoding="utf-8")
+        r2 = svc.poll_feishu_once()
+        assert r2["flushed"] == 3 and r2["messages"] == 3, r2
+        assert r2["created"] == 1 and r2["merged"] == 2, r2
+        assert r2["buffered"] == 0, r2
+        topic = _all_topics(svc, sup["super_id"])[0]
+        assert [m["message_id"] for m in
+                svc.store.list_topic_messages(topic["topic_id"])] == ["b1", "b2", "b3"]
+        assert svc.store.get_adapter_state("feishu", "topic_batch")["items"] == []
+
+        # 不足条数但等待超时也会归类
+        fixture.write_text(json.dumps({"nextSince": 5020, "items": [
+            _feishu_msg("b4", "c2", "私聊", "u_b", "bob", "单独消息", chat_type=1),
+        ]}, ensure_ascii=False), encoding="utf-8")
+        r3 = svc.poll_feishu_once()
+        assert r3["buffered"] == 1 and r3["flushed"] == 0, r3
+        batch = svc.store.get_adapter_state("feishu", "topic_batch")
+        batch["first_at"] = time.time() - 200
+        svc.store.set_adapter_state("feishu", "topic_batch", batch)
+        r4 = svc.poll_feishu_once()
+        assert r4["flushed"] == 1 and r4["messages"] == 1, r4
+        assert len(_all_topics(svc, sup["super_id"])) == 2
     finally:
         svc.close()

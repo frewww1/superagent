@@ -97,6 +97,8 @@ class Config:
     feishu_adapter_initial_lookback_sec: float = 600.0
     feishu_adapter_overlap_sec: float = 2.0
     feishu_adapter_dm_session_idle_sec: float = 1800.0
+    feishu_topic_batch_size: int = 20
+    feishu_topic_batch_max_wait_sec: float = 120.0
     feishu_adapter_chat_refresh_sec: float = 600.0
     feishu_adapter_cli: str = "larkbridge"
     feishu_adapter_super_id: str = ""
@@ -217,6 +219,10 @@ class Config:
                 "SUPERAGENT_FEISHU_OVERLAP_SEC", 2.0),
             feishu_adapter_dm_session_idle_sec=_env_float(
                 "SUPERAGENT_FEISHU_DM_SESSION_IDLE_SEC", 1800.0),
+            feishu_topic_batch_size=_env_int(
+                "SUPERAGENT_FEISHU_TOPIC_BATCH_SIZE", 20),
+            feishu_topic_batch_max_wait_sec=_env_float(
+                "SUPERAGENT_FEISHU_TOPIC_BATCH_MAX_WAIT_SEC", 120.0),
             feishu_adapter_chat_refresh_sec=_env_float(
                 "SUPERAGENT_FEISHU_CHAT_REFRESH_SEC", 600.0),
             feishu_adapter_cli=os.environ.get("SUPERAGENT_FEISHU_CLI", "larkbridge"),
