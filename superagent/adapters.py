@@ -109,6 +109,9 @@ class FeishuWorkHubAdapter:
             getattr(cfg, "feishu_adapter_chat_refresh_sec", 600.0) or 600.0)
         self.ignore_self = bool(getattr(cfg, "feishu_adapter_ignore_self", True))
         self.max_chats = int(getattr(cfg, "feishu_adapter_max_chats", 0) or 0)
+        self.mode = str(getattr(cfg, "feishu_adapter_mode", "search") or "search").strip().lower()
+        if self.mode not in ("search", "chats"):
+            self.mode = "search"
         self._chats: list[dict] = []
         self._chats_at = 0.0
         self._self_open_id: str | None = None
@@ -260,19 +263,117 @@ class FeishuWorkHubAdapter:
         self._set_cursor(chat_id, now, chat, processed)
         return processed
 
-    def poll_once(self) -> dict:
-        stats = {"chats": 0, "messages": 0, "routed": 0, "needs_routing": 0,
-                 "duplicates": 0, "errors": []}
-        chats = self.list_chats()
-        stats["chats"] = len(chats)
-        for chat in chats:
+    def _list_search_messages(self, start_dt: datetime, end_dt: datetime) -> list[dict]:
+        messages: list[dict] = []
+        token = ""
+        seen_tokens = set()
+        for _ in range(20):
+            args = ["im", "+messages-search", "--start", _iso_local(start_dt),
+                    "--end", _iso_local(end_dt), "--page-size", "50", "--format", "json"]
+            if token:
+                args += ["--page-token", token]
+            res = _run_cli(self.cli, args, timeout=120)
+            data = res.get("data") if isinstance(res.get("data"), dict) else res
+            page = data.get("messages") or []
+            messages.extend([m for m in page if isinstance(m, dict)])
+            token = str(data.get("page_token") or "")
+            if not data.get("has_more") or not token or token in seen_tokens:
+                break
+            seen_tokens.add(token)
+        return messages
+
+    def poll_search(self, stats: dict) -> None:
+        cursor_key = "cursor:search"
+        state = self.store.get_adapter_state(self.name, cursor_key)
+        now = datetime.now().astimezone()
+        last_end = None
+        if isinstance(state, dict) and state.get("last_end"):
             try:
-                stats["messages"] += self.poll_chat(chat, stats)
+                last_end = datetime.fromisoformat(str(state["last_end"]))
+            except Exception:
+                last_end = None
+        if last_end is None:
+            start_dt = now - timedelta(seconds=self.initial_lookback)
+        else:
+            start_dt = last_end - timedelta(seconds=self.overlap)
+        if start_dt >= now:
+            start_dt = now - timedelta(seconds=max(1.0, self.overlap))
+        messages = self._list_search_messages(start_dt, now)
+        self_open_id = self._get_self_open_id() if self.ignore_self else ""
+        for msg in messages:
+            if msg.get("deleted"):
+                continue
+            sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
+            if str(sender.get("sender_type") or "user") != "user" or sender.get("is_agent"):
+                continue
+            sender_id = str(sender.get("id") or "")
+            if self.ignore_self and self_open_id and sender_id == self_open_id:
+                continue
+            message_id = str(msg.get("message_id") or "").strip()
+            text = str(msg.get("content") or "").strip()
+            chat_id = str(msg.get("chat_id") or "").strip()
+            if not message_id or not text or not chat_id:
+                continue
+            thread_ref = str(msg.get("thread_id") or msg.get("root_id")
+                             or msg.get("parent_id") or "").strip()
+            if thread_ref:
+                external_id = f"{chat_id}:{thread_ref}"
+            else:
+                external_id = chat_id
+            channel_ref = {
+                "type": "feishu",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "chat_type": str(msg.get("chat_type") or ""),
+            }
+            if thread_ref:
+                channel_ref["thread_root"] = thread_ref
+            sender_name = str(sender.get("name") or sender_id or "feishu")
+            try:
+                result = self.service.handle_source_message(
+                    super_id=self.super_id, source="feishu",
+                    external_id=external_id, title=chat_id,
+                    channel_ref=channel_ref, text=text, sender=sender_name,
+                    external_msg_id=message_id)
+                stats["messages"] += 1
+                if result.get("duplicate"):
+                    stats["duplicates"] += 1
+                elif result.get("disposition") == "routed":
+                    stats["routed"] += 1
+                elif result.get("disposition") == "needs_routing":
+                    stats["needs_routing"] += 1
             except Exception as e:
-                stats["errors"].append({"chat_id": chat.get("chat_id"), "error": str(e)})
-                logger.warning("feishu adapter poll chat %s failed: %s",
-                               chat.get("chat_id"), e)
+                stats["errors"].append({"chat_id": chat_id, "message_id": message_id,
+                                        "error": str(e)})
+                logger.warning("feishu adapter ingest failed (%s/%s): %s",
+                               chat_id, message_id, e)
+        self.store.set_adapter_state(self.name, cursor_key, {
+            "last_end": _iso_local(now),
+            "last_poll_at": _iso_local(datetime.now().astimezone()),
+            "messages": len(messages),
+        })
+
+    def poll_once(self) -> dict:
+        stats = {"mode": self.mode, "chats": 0, "messages": 0, "routed": 0,
+                 "needs_routing": 0, "duplicates": 0, "errors": []}
+        if self.mode != "chats":
+            try:
+                self.poll_search(stats)
+            except Exception as e:
+                stats["errors"].append({"stage": "search", "error": str(e)})
+                logger.warning("feishu adapter search poll failed: %s", e)
+        else:
+            chats = self.list_chats()
+            stats["chats"] = len(chats)
+            for chat in chats:
+                try:
+                    stats["messages"] += self.poll_chat(chat, stats)
+                except Exception as e:
+                    stats["errors"].append({"chat_id": chat.get("chat_id"), "error": str(e)})
+                    logger.warning("feishu adapter poll chat %s failed: %s",
+                                   chat.get("chat_id"), e)
         self.store.set_adapter_state(self.name, "__status__", {
+            "mode": self.mode,
             "last_poll_at": _iso_local(datetime.now().astimezone()),
             "chats": stats["chats"], "messages": stats["messages"],
             "routed": stats["routed"], "needs_routing": stats["needs_routing"],

@@ -53,6 +53,7 @@ class Config:
     dispatcher_poll_interval_sec: float = 2.0
     dispatcher_max_concurrency: int = 0
     feishu_adapter_enabled: bool = False
+    feishu_adapter_mode: str = "search"
     feishu_adapter_poll_interval_sec: float = 60.0
     feishu_adapter_initial_lookback_sec: float = 600.0
     feishu_adapter_overlap_sec: float = 120.0
@@ -99,6 +100,8 @@ class Config:
             dispatcher_max_concurrency=_env_int(
                 "SUPERAGENT_DISPATCHER_MAX_CONCURRENCY", 0),
             feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", False),
+            feishu_adapter_mode=os.environ.get(
+                "SUPERAGENT_FEISHU_MODE", "search").strip() or "search",
             feishu_adapter_poll_interval_sec=_env_float(
                 "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),
             feishu_adapter_initial_lookback_sec=_env_float(

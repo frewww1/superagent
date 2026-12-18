@@ -1721,6 +1721,7 @@ def test_feishu_workhub_adapter_polls_all_chats_and_routes(tmp_path, monkeypatch
     svc, log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False,
         feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        feishu_adapter_mode="chats",
         feishu_adapter_ignore_self=True)
     try:
         chats = [
@@ -1786,6 +1787,69 @@ def test_feishu_workhub_adapter_polls_all_chats_and_routes(tmp_path, monkeypatch
             for r in _read_log(str(log_path))), desc="feishu inputs in dispatch prompt")
         _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
                     desc="feishu dispatched worker complete")
+    finally:
+        svc.close()
+
+
+def test_feishu_search_mode_polls_all_chats(tmp_path, monkeypatch):
+    fake_cli = tmp_path / "fake_lark_search.py"
+    fixture = tmp_path / "feishu_search_fixture.json"
+    fake_cli.write_text(
+        "import json, os, sys\n"
+        "d = json.load(open(os.environ['FAKE_FEISHU_FIXTURE'], encoding='utf-8'))\n"
+        "a = sys.argv[1:]\n"
+        "if a[:1] == ['whoami']:\n"
+        "    print(json.dumps({'ok': True, 'onBehalfOf': {'openId': 'ou_self'}})); sys.exit(0)\n"
+        "if a[:2] == ['im', '+messages-search']:\n"
+        "    print(json.dumps({'ok': True, 'data': {'messages': d.get('messages', []), 'has_more': False}})); sys.exit(0)\n"
+        "print(json.dumps({'ok': False, 'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
+        encoding="utf-8")
+    monkeypatch.setenv("FAKE_FEISHU_FIXTURE", str(fixture))
+    monkeypatch.setenv("MSYS_NO_PATHCONV", "1")
+    cli = json.dumps([sys.executable, str(fake_cli)])
+    svc, log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        feishu_adapter_mode="search", feishu_adapter_ignore_self=True)
+    try:
+        fixture.write_text(json.dumps({"messages": [
+            {"message_id": "om_s1", "chat_id": "oc_g1", "chat_type": "group",
+             "content": "群里发的需求", "sender": {"id": "ou_a", "name": "alice",
+                                              "sender_type": "user"}},
+            {"message_id": "om_s2", "chat_id": "oc_g1", "content": "app 卡片",
+             "sender": {"id": "cli_x", "name": "app", "sender_type": "app"}},
+            {"message_id": "om_s3", "chat_id": "oc_g1", "content": "我自己发的",
+             "sender": {"id": "ou_self", "name": "me", "sender_type": "user"}},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        r1 = svc.poll_feishu_once()
+        assert r1["mode"] == "search" and r1["messages"] == 1, r1
+        assert r1["needs_routing"] == 1
+        threads = svc.list_threads(sup["super_id"])
+        assert len(threads) == 1 and threads[0]["external_id"] == "oc_g1"
+        th_id = threads[0]["thread_id"]
+        ticket = svc.create_ticket(
+            sup["super_id"], title="群需求", kind="requirement",
+            workflow="dev", dispatch_policy="auto", thread_id=th_id)
+        tid = ticket["ticket_id"]
+        fixture.write_text(json.dumps({"messages": [
+            {"message_id": "om_s1", "chat_id": "oc_g1", "chat_type": "group",
+             "content": "群里发的需求", "sender": {"id": "ou_a", "name": "alice",
+                                              "sender_type": "user"}},
+            {"message_id": "om_s5", "chat_id": "oc_g1", "chat_type": "group",
+             "content": "跨聊天检索到的补充", "sender": {"id": "ou_b", "name": "bob",
+                                              "sender_type": "user"}},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        r2 = svc.poll_feishu_once()
+        assert r2["routed"] == 1 and r2["duplicates"] == 1, r2
+        stats = svc._dispatcher_once(force=True)
+        assert any(x["ticket_id"] == tid for x in stats["dispatched"])
+        wid = svc.store.list_ticket_workers(tid)[0]["worker_id"]
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "跨聊天检索到的补充" in (r.get("text") or "")
+            and "dev" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="search mode input delivered")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="search mode worker complete")
     finally:
         svc.close()
 
