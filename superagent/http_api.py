@@ -38,6 +38,17 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _send_html(self, status: int, html: str) -> None:
+        body = str(html or "").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
     def _read_json(self) -> dict:
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -60,6 +71,15 @@ class SuperagentHandler(BaseHTTPRequestHandler):
 
     # ---------------- dispatch ----------------
     def do_GET(self):
+        try:
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if path in ("/ui", "/ui/tickets"):
+                from .dashboard import TICKET_UI_HTML
+                self._send_html(200, TICKET_UI_HTML)
+                return
+        except Exception:
+            pass
         self._handle("GET")
 
     def do_POST(self):
@@ -92,6 +112,16 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         if method == "GET" and parts == ["api", "pending_actions"]:
             return 200, {"ok": True, **svc.list_pending_actions(
                 query.get("super_id") or None)}
+        if method == "GET" and parts == ["api", "topics"]:
+            try:
+                limit = int(query.get("limit", "500") or 500)
+            except ValueError:
+                limit = 500
+            return 200, {"ok": True, "topics": svc.list_topics(
+                super_id=query.get("super_id") or None,
+                status=query.get("status") or None,
+                chat_id=query.get("chat_id") or None,
+                limit=limit)}
 
         if len(parts) >= 2 and parts[:2] == ["api", "superagents"]:
             if method == "GET" and len(parts) == 2:

@@ -4308,6 +4308,13 @@ class SuperagentService:
             out.append(item)
         return out
 
+    def list_topics(self, super_id: str | None = None, status: str | None = None,
+                    chat_id: str | None = None, limit: int = 500) -> list[dict]:
+        if super_id:
+            self._require_super(super_id)
+        return self.store.list_topics(
+            super_id=super_id, status=status, chat_id=chat_id, limit=limit)
+
     def list_pending_actions(self, super_id: str | None = None) -> dict:
         """汇总需要用户处理的事项：待确认工单、待审批 worker、失败 worker。"""
         supers = [self._require_super(super_id)] if super_id else self.store.list_supers()
