@@ -181,6 +181,8 @@ CREATE TABLE IF NOT EXISTS topic_messages (
     sender TEXT NOT NULL DEFAULT '',
     text TEXT NOT NULL DEFAULT '',
     trigger TEXT NOT NULL DEFAULT '',
+    chat_id TEXT NOT NULL DEFAULT '',
+    chat_name TEXT NOT NULL DEFAULT '',
     thread_id TEXT NOT NULL DEFAULT '',
     reply_to_id TEXT NOT NULL DEFAULT '',
     is_at_me INTEGER NOT NULL DEFAULT 0,
@@ -277,6 +279,14 @@ class Store:
         ):
             if ticket_cols and col not in ticket_cols:
                 self._conn.execute(ddl)
+        tm_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(topic_messages)").fetchall()}
+        if tm_cols:
+            if "chat_id" not in tm_cols:
+                self._conn.execute(
+                    "ALTER TABLE topic_messages ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
+            if "chat_name" not in tm_cols:
+                self._conn.execute(
+                    "ALTER TABLE topic_messages ADD COLUMN chat_name TEXT NOT NULL DEFAULT ''")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_workers_ticket ON workers(ticket_id)")
         self._conn.commit()
 
@@ -967,16 +977,17 @@ class Store:
                           text: str = "", trigger: str = "", thread_id: str = "",
                           reply_to_id: str = "", is_at_me: bool = False,
                           is_urgent: bool = False, create_time: int = 0,
-                          dispatched: bool = False) -> dict:
+                          dispatched: bool = False, chat_id: str = "",
+                          chat_name: str = "") -> dict:
         now = _now()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT OR IGNORE INTO topic_messages (topic_id,message_id,sender,text,"
-                "trigger,thread_id,reply_to_id,is_at_me,is_urgent,create_time,dispatched,"
-                "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "trigger,chat_id,chat_name,thread_id,reply_to_id,is_at_me,is_urgent,"
+                "create_time,dispatched,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (str(topic_id), str(message_id), sender or "", text or "",
-                 trigger or "", thread_id or "", reply_to_id or "",
-                 1 if is_at_me else 0, 1 if is_urgent else 0,
+                 trigger or "", chat_id or "", chat_name or "", thread_id or "",
+                 reply_to_id or "", 1 if is_at_me else 0, 1 if is_urgent else 0,
                  int(create_time or 0), 1 if dispatched else 0, now))
             row = self._conn.execute(
                 "SELECT * FROM topic_messages WHERE message_id=?",
@@ -1007,9 +1018,9 @@ class Store:
         with self._lock:
             row = self._conn.execute(
                 "SELECT t.* FROM topics t JOIN topic_messages m ON m.topic_id=t.topic_id "
-                "WHERE t.super_id=? AND t.chat_id=? AND m.thread_id=? "
+                "WHERE t.super_id=? AND m.thread_id=? "
                 "ORDER BY m.seq DESC LIMIT 1",
-                (super_id, chat_id or "", str(thread_id))).fetchone()
+                (super_id, str(thread_id))).fetchone()
         return dict(row) if row is not None else None
 
     def list_topic_messages(self, topic_id: str, limit: int = 500,

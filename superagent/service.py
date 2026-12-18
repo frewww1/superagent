@@ -2228,14 +2228,14 @@ class SuperagentService:
     _TOPIC_AGENT_ADAPTER = "topic_agent"
     _TOPIC_AGENT_SESSION_KEY = "session"
     _TOPIC_AGENT_CLEANUP_KEY = "last_cleanup_at"
-    _TOPIC_AGENT_RULES_VERSION = 2
+    _TOPIC_AGENT_RULES_VERSION = 3
 
     _TOPIC_AGENT_RULES = """你是后台独立的 Topic Agent，负责飞书消息的话题归属管理。对输入中的每条消息给出三选一判定：
-1. merge：属于某个已有候选话题（只能选同一 chat_id 候选里的 topic_id）；
+1. merge：属于某个已有候选话题（可跨私聊/群/不同会话来源，只要内容属于同一话题；不要因为消息来自不同群或私聊就把同一件事拆成两个话题）；只能选候选列表里已有的 topic_id；
 2. new：不属于已有话题，但确实开启了一个新话题（私聊、@我、我@别人、紧急消息，或明确提出新需求/新问题；普通群闲聊/通知/刷屏不要新建）；
 3. ignore：无意义闲聊、通知、刷屏或与已有话题无关且不构成新话题。
 回溯（backfill）：如果输入提供了 backfill_candidates_by_chat（同群之前未被归属的消息），当 action=new（或 merge）时，可以附带 backfill_message_ids 数组，从中选择构成前因/上下文的更早消息 id（按时间顺序），让话题从完整上下文开始；不要选无关闲聊/已属于其他话题的消息；没有合适填 []。
-要求：同一话题的追问/补充必须 merge；不要把两条无关话题硬并；不确定时 ignore 或 merge 最相关候选。
+要求：同一话题的追问/补充必须 merge（即使发生在另一个会话/群里）；不要把两条无关话题硬并；不确定时 ignore 或 merge 最相关候选。
 不要调用任何工具，只输出严格 JSON（不要 markdown 代码块、不要额外说明）：
 {"decisions":[
   {"message_id":"...","action":"merge","topic_id":"...","backfill_message_ids":["..."]},
@@ -2313,8 +2313,7 @@ class SuperagentService:
                     if topic_id.startswith("pending:"):
                         topic_id = pending_new_topics.get(topic_id.split(":", 1)[1], "")
                     topic = self.store.get_topic(topic_id) if topic_id else None
-                    if (topic and topic.get("super_id") == sid
-                            and str(topic.get("chat_id")) == str(msg.get("chat_id"))):
+                    if topic and topic.get("super_id") == sid:
                         backfill_rows = self._resolve_backfill_messages(sid, msg, decision)
                         self._merge_message_into_topic(
                             topic, msg, now_ts, summary=decision.get("summary"),
@@ -2363,12 +2362,12 @@ class SuperagentService:
             if topic:
                 return topic
             topic = self.store.find_topic_by_message_id(super_id, thread_id)
-            if topic and str(topic.get("chat_id")) == chat_id:
+            if topic:
                 return topic
         reply_to = str(msg.get("reply_to_id") or "")
         if reply_to:
             topic = self.store.find_topic_by_message_id(super_id, reply_to)
-            if topic and str(topic.get("chat_id")) == chat_id:
+            if topic:
                 return topic
         return None
 
@@ -2386,7 +2385,9 @@ class SuperagentService:
             is_at_me=bool(msg.get("is_at_me")),
             is_urgent=bool(msg.get("urgent")),
             create_time=int(msg.get("create_time") or 0),
-            dispatched=False)
+            dispatched=False,
+            chat_id=str(msg.get("chat_id") or ""),
+            chat_name=str(msg.get("chat_name") or ""))
         update = {"status": "active", "last_active_at": _iso_ts(now_ts)}
         if summary:
             update["summary"] = str(summary)[:500]
@@ -2419,7 +2420,9 @@ class SuperagentService:
             is_at_me=bool(msg.get("is_at_me")),
             is_urgent=bool(msg.get("urgent")),
             create_time=int(msg.get("create_time") or 0),
-            dispatched=False)
+            dispatched=False,
+            chat_id=str(msg.get("chat_id") or ""),
+            chat_name=str(msg.get("chat_name") or ""))
         return topic
 
     def _record_recent_messages(self, super_id: str, msgs: list[dict]) -> None:
@@ -2460,7 +2463,9 @@ class SuperagentService:
                 is_at_me=bool(row.get("is_at_me")),
                 is_urgent=bool(row.get("is_urgent")),
                 create_time=int(row.get("create_time") or 0),
-                dispatched=False)
+                dispatched=False,
+                chat_id=str(row.get("chat_id") or ""),
+                chat_name=str(row.get("chat_name") or ""))
             self.store.update_message_seen_owner(mid, topic_id, "backfill")
 
     def _resolve_backfill_messages(self, super_id: str, msg: dict,
@@ -2552,39 +2557,44 @@ class SuperagentService:
                 return False
         return True
 
-    def _topic_candidates_by_chat(self, super_id: str, messages: list[dict],
-                                  now_ts: float) -> dict:
-        chats = {str(m.get("chat_id") or "") for m in messages}
+    def _topic_candidates(self, super_id: str, messages: list[dict],
+                          now_ts: float) -> list[dict]:
+        """全局候选话题（不按来源/chat 过滤，跨私聊/群/来源可合并同一话题）。"""
         max_age = float(getattr(self.cfg, "topic_candidate_max_age_sec", 86400.0) or 0.0)
-        limit = max(1, int(getattr(self.cfg, "topic_candidate_limit_per_chat", 20) or 20))
-        out: dict[str, list[dict]] = {}
+        limit = max(1, int(getattr(self.cfg, "topic_candidate_limit", 100) or 100))
+        out: list[dict] = []
         for topic in self.store.list_topics(super_id=super_id, limit=5000):
-            cid = str(topic.get("chat_id") or "")
-            if cid not in chats:
-                continue
             last_ts = _parse_iso(str(topic.get("last_active_at") or ""))
             if max_age > 0 and last_ts and now_ts - last_ts > max_age:
                 continue
-            bucket = out.setdefault(cid, [])
-            if len(bucket) >= limit:
-                continue
+            if len(out) >= limit:
+                break
             recent = self.store.list_topic_messages(topic["topic_id"], limit=5)
-            bucket.append({
+            out.append({
                 "topic_id": topic["topic_id"],
+                "chat_id": str(topic.get("chat_id") or ""),
+                "chat_name": str(topic.get("chat_name") or ""),
                 "title": topic.get("title") or "",
                 "summary": topic.get("summary") or "",
                 "status": topic.get("status") or "",
                 "last_active_at": topic.get("last_active_at") or "",
                 "recent_messages": [
                     {"sender": m.get("sender") or "",
+                     "chat_name": str(m.get("chat_name") or topic.get("chat_name") or ""),
                      "text": str(m.get("text") or "")[:300]}
                     for m in recent],
             })
         return out
 
+    @staticmethod
+    def _norm_topic_text(text: str) -> str:
+        raw = str(text or "")
+        raw = re.sub(r"@[^\s|｜]+", "", raw)
+        return re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", raw).lower()
+
     def _decide_topic_assignments(self, super_id: str, messages: list[dict],
                                   now_ts: float) -> dict:
-        candidates = self._topic_candidates_by_chat(super_id, messages, now_ts)
+        candidates = self._topic_candidates(super_id, messages, now_ts)
         if not getattr(self.cfg, "topic_agent_enabled", True):
             return self._fallback_topic_decisions(messages, candidates, now_ts)
         try:
@@ -2593,34 +2603,53 @@ class SuperagentService:
             logger.warning("topic agent failed, fallback to rules: %s", e)
             return self._fallback_topic_decisions(messages, candidates, now_ts)
 
-    def _fallback_topic_decisions(self, messages: list[dict], candidates: dict,
+    def _fallback_topic_decisions(self, messages: list[dict], candidates: list,
                                   now_ts: float) -> dict:
         decisions: dict[str, dict] = {}
         idle_sec = float(getattr(self.cfg, "adapter_aggregate_window_sec", 300.0) or 300.0)
         recent_by_chat: dict[str, str] = {}
-        for cid, cands in (candidates or {}).items():
-            for cand in cands or []:
-                ts = _parse_iso(str(cand.get("last_active_at") or ""))
-                if ts and now_ts - ts <= idle_sec:
-                    recent_by_chat[cid] = str(cand.get("topic_id") or "")
-                    break
+        text_topics: dict[tuple[str, str], str] = {}
+        for cand in candidates or []:
+            if not isinstance(cand, dict):
+                continue
+            ts = _parse_iso(str(cand.get("last_active_at") or ""))
+            if ts and now_ts - ts > idle_sec:
+                continue
+            tid = str(cand.get("topic_id") or "")
+            cid = str(cand.get("chat_id") or "")
+            if tid and cid and cid not in recent_by_chat:
+                recent_by_chat[cid] = tid
+            for rm in cand.get("recent_messages") or []:
+                if not isinstance(rm, dict) or not tid:
+                    continue
+                key = (str(rm.get("sender") or ""),
+                       self._norm_topic_text(str(rm.get("text") or "")))
+                if key[1]:
+                    text_topics.setdefault(key, tid)
         for msg in messages:
             mid = str(msg.get("message_id") or "")
             cid = str(msg.get("chat_id") or "")
             trigger = str(msg.get("trigger") or "") or ("urgent" if msg.get("urgent") else "")
-            recent = recent_by_chat.get(cid) or ""
+            sender = str(msg.get("sender") or msg.get("from_id") or "")
+            text_key = self._norm_topic_text(str(msg.get("text") or ""))
+            matched = text_topics.get((sender, text_key)) if text_key else None
+            if not matched and not trigger:
+                matched = recent_by_chat.get(cid) or None
+            if not matched and trigger:
+                matched = recent_by_chat.get(cid) or None
+            if matched:
+                decisions[mid] = {"action": "merge", "topic_id": matched}
+                continue
             if trigger:
-                if recent:
-                    decisions[mid] = {"action": "merge", "topic_id": recent}
-                else:
-                    text = str(msg.get("text") or "")
-                    decisions[mid] = {
-                        "action": "new",
-                        "title": f"{msg.get('chat_name') or '话题'}：{text[:30]}",
-                        "summary": text[:300]}
-                    recent_by_chat[cid] = "pending:" + mid
-            elif recent:
-                decisions[mid] = {"action": "merge", "topic_id": recent}
+                text = str(msg.get("text") or "")
+                decisions[mid] = {
+                    "action": "new",
+                    "title": f"{msg.get('chat_name') or '话题'}：{text[:30]}",
+                    "summary": text[:300]}
+                pending_id = "pending:" + mid
+                recent_by_chat[cid] = pending_id
+                if text_key:
+                    text_topics.setdefault((sender, text_key), pending_id)
             else:
                 decisions[mid] = {"action": "ignore"}
         return decisions
@@ -2692,7 +2721,7 @@ class SuperagentService:
                 "reply_to_id": str(msg.get("reply_to_id") or ""),
                 "create_time": msg.get("create_time") or 0,
             })
-        payload = {"messages": compact_msgs, "candidates_by_chat": candidates}
+        payload = {"messages": compact_msgs, "candidate_topics": candidates}
         if backfill_candidates:
             payload["backfill_candidates_by_chat"] = backfill_candidates
         if inject_rules:
@@ -2775,11 +2804,13 @@ class SuperagentService:
             if m.get("thread_id"):
                 thread_id = str(m.get("thread_id"))
                 break
+        anchor_chat_id = str(anchor_msg.get("chat_id") or topic.get("chat_id") or "")
+        anchor_chat_name = str(anchor_msg.get("chat_name") or topic.get("chat_name") or "")
         channel_ref = {
             "type": "feishu",
             "topic_key": tid,
-            "chat_id": str(topic.get("chat_id") or ""),
-            "chat_name": str(topic.get("chat_name") or ""),
+            "chat_id": anchor_chat_id,
+            "chat_name": anchor_chat_name,
             "trigger": str(topic.get("trigger") or "followup"),
         }
         if thread_id:
@@ -2788,11 +2819,25 @@ class SuperagentService:
             channel_ref["message_id"] = str(anchor_msg.get("message_id"))
         reply_target = {
             "channel": "feishu",
-            "chat_id": str(topic.get("chat_id") or ""),
-            "chat_name": str(topic.get("chat_name") or ""),
+            "chat_id": anchor_chat_id,
+            "chat_name": anchor_chat_name,
             "thread_id": thread_id,
             "message_id": str(anchor_msg.get("message_id") or ""),
         }
+        targets: list[dict] = []
+        seen_chats: set[str] = set()
+        for m in msgs:
+            cid = str(m.get("chat_id") or "")
+            if not cid or cid in seen_chats:
+                continue
+            seen_chats.add(cid)
+            targets.append({
+                "chat_id": cid,
+                "chat_name": str(m.get("chat_name") or ""),
+                "message_id": str(m.get("message_id") or ""),
+            })
+        if targets:
+            reply_target["targets"] = targets
         return {
             "bundle_id": f"{tid}:{int(now_ts * 1000)}",
             "super_id": super_id,
@@ -2812,6 +2857,8 @@ class SuperagentService:
                 "message_id": str(m.get("message_id") or ""),
                 "sender": str(m.get("sender") or ""),
                 "text": str(m.get("text") or ""),
+                "chat_id": str(m.get("chat_id") or ""),
+                "chat_name": str(m.get("chat_name") or ""),
                 "thread_id": str(m.get("thread_id") or ""),
                 "reply_to_id": str(m.get("reply_to_id") or ""),
                 "create_time": int(m.get("create_time") or 0),
@@ -2985,7 +3032,7 @@ class SuperagentService:
         if ticket_ids and isinstance(reply_target, dict):
             rt = {k: reply_target.get(k) for k in
                   ("channel", "chat_id", "open_chat_id", "user_id", "chat_name",
-                   "thread_id", "message_id", "topic_key") if reply_target.get(k)}
+                   "thread_id", "message_id", "topic_key", "targets") if reply_target.get(k)}
             if rt.get("chat_id") or rt.get("open_chat_id") or rt.get("user_id"):
                 for ticket_id in ticket_ids:
                     ticket = self.store.get_ticket(ticket_id)

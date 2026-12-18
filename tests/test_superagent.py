@@ -2107,7 +2107,7 @@ def test_feishu_poll_llm_decisions_and_explicit_thread_merge(tmp_path, monkeypat
         res = svc.process_topic_messages(sid, msgs, now=time.time())
         assert res["merged"] == 2 and res["created"] == 1 and res["ignored"] == 1, res
         assert calls and calls[0][0] == ["m1", "m2", "m3"]
-        assert any(c["topic_id"] == "tp-old" for c in calls[0][1]["g1"])
+        assert any(c["topic_id"] == "tp-old" for c in calls[0][1])
         old_msgs = svc.store.list_topic_messages("tp-old")
         assert [m["message_id"] for m in old_msgs] == ["old1", "m1", "m4"]
         new_topics = [t for t in _all_topics(svc, sid) if t["title"] == "新话题"]
@@ -3226,5 +3226,64 @@ def test_feishu_adapter_buffers_messages_and_flushes_by_batch_size_or_wait(tmp_p
         r4 = svc.poll_feishu_once()
         assert r4["flushed"] == 1 and r4["messages"] == 1, r4
         assert len(_all_topics(svc, sup["super_id"])) == 2
+    finally:
+        svc.close()
+
+
+def test_topic_merges_across_chat_sources(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=False, adapter_aggregate_window_sec=300.0)
+    try:
+        sid = sup["super_id"]
+        base = time.time() - 100.0
+        msgs = [
+            {"message_id": "m-dm", "chat_id": "dm1", "chat_name": "朱毅坤",
+             "chat_type": 1, "sender": "朱毅坤", "from_id": "u_zhu",
+             "text": "帮我看看 邮件超过数量是怎么处理的", "trigger": "dm",
+             "create_time": int(base)},
+            {"message_id": "m-grp-at", "chat_id": "g1", "chat_name": "总裁该吃饭了",
+             "chat_type": 2, "sender": "朱毅坤", "from_id": "u_zhu",
+             "text": "@刘伟傑 | 帮我看看 邮件超过数量是怎么处理的", "trigger": "at_me",
+             "is_at_me": True, "create_time": int(base + 5)},
+        ]
+        res = svc.process_topic_messages(sid, msgs, now=base + 5)
+        assert res["created"] == 1 and res["merged"] == 1, res
+        topics = _all_topics(svc, sid)
+        assert len(topics) == 1
+        ms = svc.store.list_topic_messages(topics[0]["topic_id"])
+        assert [m["message_id"] for m in ms] == ["m-dm", "m-grp-at"]
+        assert {m["chat_id"] for m in ms} == {"dm1", "g1"}
+    finally:
+        svc.close()
+
+
+def test_topic_llm_can_merge_different_chat_topic(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=True)
+    try:
+        sid = sup["super_id"]
+        svc.store.create_topic(
+            "tp-global", sid, chat_id="g1", chat_name="群", title="跨来源话题")
+        svc.store.add_topic_message("tp-global", "old-g", sender="alice",
+                                    text="历史消息", chat_id="g1", chat_name="群")
+        seen_candidates = []
+
+        def fake_agent(super_id, messages, candidates):
+            seen_candidates.extend(candidates)
+            return {"m-dm": {"action": "merge", "topic_id": "tp-global"}}
+
+        monkeypatch.setattr(svc, "_run_topic_agent", fake_agent)
+        res = svc.process_topic_messages(sid, [{
+            "message_id": "m-dm", "chat_id": "dm1", "chat_name": "alice",
+            "chat_type": 1, "sender": "alice", "from_id": "alice",
+            "text": "继续这个话题", "trigger": "dm",
+            "create_time": int(time.time())}])
+        assert res["merged"] == 1 and res["created"] == 0, res
+        assert any(c["topic_id"] == "tp-global" for c in seen_candidates)
+        ms = svc.store.list_topic_messages("tp-global")
+        assert [m["message_id"] for m in ms] == ["old-g", "m-dm"]
+        assert len(_all_topics(svc, sid)) == 1
     finally:
         svc.close()

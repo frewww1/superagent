@@ -65,6 +65,7 @@ class Config:
     topic_agent_acp_cli: str = ""
     topic_agent_max_batch: int = 30
     topic_candidate_limit_per_chat: int = 20
+    topic_candidate_limit: int = 100
     topic_candidate_max_age_sec: float = 86400.0
     topic_max_pending: int = 500
     topic_cleanup_interval_sec: float = 3600.0
@@ -162,7 +163,9 @@ class Config:
                 "SUPERAGENT_TOPIC_AGENT_ACP_CLI", "").strip(),
             topic_agent_max_batch=_env_int("SUPERAGENT_TOPIC_AGENT_MAX_BATCH", 30),
             topic_candidate_limit_per_chat=_env_int(
-                "SUPERAGENT_TOPIC_CANDIDATE_LIMIT", 20),
+                "SUPERAGENT_TOPIC_CANDIDATE_PER_CHAT", 20),
+            topic_candidate_limit=_env_int(
+                "SUPERAGENT_TOPIC_CANDIDATE_LIMIT", 100),
             topic_candidate_max_age_sec=_env_float(
                 "SUPERAGENT_TOPIC_CANDIDATE_MAX_AGE_SEC", 86400.0),
             topic_max_pending=_env_int("SUPERAGENT_TOPIC_MAX_PENDING", 500),
