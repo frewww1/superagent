@@ -2198,22 +2198,15 @@ class SuperagentService:
                     text = text[:1200] + "…"
                 lines.append(f"  details: {text}")
         if any(ev.get("type") == "routing_request" for ev in events):
+            router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
+                               or "superagent-router")
             lines.append(
-                "【routing_request 路由指引】请由你（Router Agent）结合话题上下文判断，不要机械关键词匹配：\n"
-                "1) 先用 list_openspec_changes / search_openspec_changes 或读 openspec/changes 找候选；"
-                "需要完整上下文用 get_thread(thread_id)。\n"
-                "2) 明确对应已有 openspec 变更：调用 route_thread_message(thread_id, external_msg_id, "
-                "new_ticket={title, kind:'review', summary, workflow:'sgr-review', "
-                "instructions:'使用 sgr-review 技能对 openspec 变更 `<change>` 进行评审/纠正。"
-                "变更目录: <path>；话题消息: ...', dispatch_policy:'auto', "
-                "external_refs:[{type:'openspec_change', id:<change>, path:<path>}]})；"
-                "若该变更已有未关闭工单（find_tickets_by_external_ref('openspec_change', <change>)），"
-                "直接用 ticket_id 路由到该工单追加输入。\n"
-                "3) 没有对应变更或无法确定：route_thread_message(..., new_ticket={title:'[待确认] ...', "
-                "kind:'task', summary, workflow:'sgr-review', "
-                "instructions:'未匹配到已有 openspec 变更，请人工确认目标变更后再执行...', "
-                "dispatch_policy:'confirm'})，生成人工确认工单。\n"
-                "4) 处理完用 ack_events 确认事件并简短汇报。")
+                f"【routing_request】请先加载并严格遵循 `{router_skill}` 技能（use_skill）再处理路由："
+                "由你（Router Agent）结合话题上下文判断对应哪个 openspec 变更（工具：get_thread / "
+                "list_openspec_changes / search_openspec_changes / find_tickets_by_external_ref）；"
+                "对应已有变更则用 route_thread_message 建/追加 sgr-review 工单（dispatch_policy=auto）；"
+                "没有对应变更或无法确定则建 dispatch_policy=confirm 的人工确认工单；"
+                "不要机械关键词匹配。处理完 ack_events 并简短汇报。")
         lines.append(
             "请用 MCP 工具（list_workers / get_worker / continue_worker / stop_worker / "
             "spawn_worker / get_ticket / list_tickets / update_ticket / get_thread / "

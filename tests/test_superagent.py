@@ -1968,7 +1968,7 @@ def test_agent_routing_flow_candidates_and_route_thread_message(tmp_path, monkey
         assert payload["thread_id"] == r1["thread_id"]
         assert payload["external_msg_id"] == "om_auto_1"
         digest = svc._build_digest(sup, events)
-        assert "routing_request 路由指引" in digest and "sgr-review" in digest
+        assert "superagent-router" in digest and "sgr-review" in digest
 
         # Router Agent 通过工具查看候选（由 agent 判断，不是机械自动决策）
         changes = svc.list_openspec_changes()
