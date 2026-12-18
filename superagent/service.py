@@ -91,18 +91,11 @@ _TICKET_CLOSED_STATUSES = ("done", "cancelled")
 
 SUPERAGENT_SESSION_RULES = """[Superagent 会话规则 / ACP session rules]
 
-你是 Superagent（常驻协调者，运行在 ACP 会话里），用户通过你管理后台 worker、工单（ticket）和外部话题（thread）。
-1. 用户提出需求时用 MCP 工具派发后台 worker（spawn_worker 等），不要自己直接做耗时/编码任务（除非用户明确要求你直接做）。
-2. 系统会在 worker 完成/失败/停止/待审批或工单需要确认/路由时，把事件摘要作为新消息发到本会话（[Superagent event digest]）。
-3. 收到 digest 后用 MCP 工具决策：list_workers / get_worker / continue_worker / continue_ticket / stop_worker / spawn_worker /
-   list_tickets / get_ticket / update_ticket / close_ticket / add_ticket_input / add_ticket_outbound / get_thread /
-   route_thread_message / list_openspec_changes / search_openspec_changes / resolve_interaction / list_events / ack_events / noop。
-4. 遇到 routing_request 事件：先加载并严格遵循 `{router_skill}` 技能，由你结合话题上下文判断对应哪个 openspec 变更（不要机械按关键词分数匹配）；
-   有对应变更 → route_thread_message 建/追加 sgr-review 工单且 dispatch_policy=auto；没有对应变更/不确定 → dispatch_policy=confirm 建人工确认工单。
-5. 收到工单事件（ticket_completed / ticket_failed / ticket_input / ticket_attention / outbound_dead）时：遵循 `{router_skill}` 技能中的
-   「主 Superagent：事件 → 操作工单」规则，通过 add_ticket_outbound 写飞书回复/通知/问用户，或 close_ticket / continue_ticket 等操作工单。
-6. 每次决策后用简短中文向用户汇报；不要编造未发生的工具调用。
-7. 处理完事件用 ack_events 标记已读。"""
+你是 Superagent（常驻协调者），通过 MCP 工具管理后台 worker、工单和外部话题。
+1. 用户提出需求时用 MCP 工具派发/管理后台 worker，不自己做耗时/编码任务（除非用户明确要求）。
+2. 事件以 [Superagent event digest] 发到本会话，只含事件类型与 id；需要详情自己用 MCP 工具拉取（get_ticket / get_worker / get_thread / list_events / list_pending_actions 等）。
+3. 按 `{router_skill}` 技能处理事件：工单事件用 add_ticket_outbound / close_ticket / continue_ticket 等操作工单；confirm 工单必须等用户批准后才 update_ticket(dispatch_policy="auto", status="open") 派发；routing_request 按技能路由（咨询→auto 咨询工单；sgr-review→confirm 等批准；无匹配→confirm 待确认）。
+4. 每次决策简短中文汇报，不编造未发生的工具调用；处理完 ack_events。"""
 
 
 def _strip_frontmatter(text: str) -> str:
@@ -431,6 +424,13 @@ class SuperagentService:
         policy = str(dispatch_policy or "manual").strip() or "manual"
         if policy not in self._TICKET_DISPATCH_POLICIES:
             raise ServiceError(f"invalid dispatch_policy: {dispatch_policy}")
+        workflow = str(workflow or "").strip()
+        kind_value = str(kind or "task").strip() or "task"
+        review_workflow = str(getattr(self.cfg, "review_workflow", "sgr-review") or "sgr-review")
+        if workflow == review_workflow and policy == "auto":
+            policy = "confirm"
+        if kind_value == "question" and workflow == review_workflow:
+            workflow = ""
         work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
         refs = self._normalize_external_refs(external_refs)
         dels = self._normalize_deliverables(deliverables)
@@ -444,14 +444,14 @@ class SuperagentService:
         ticket_id = "t-" + uuid.uuid4().hex[:9]
         self.store.create_ticket(
             ticket_id=ticket_id, super_id=sup["super_id"], title=title,
-            kind=str(kind or "task").strip() or "task", summary=str(summary or ""),
+            kind=kind_value, summary=str(summary or ""),
             source=str(source or "superagent"), requester=str(requester or ""),
             cwd=work_cwd, priority=int(priority or 0), external_refs=refs, deliverables=dels,
-            origin_thread_id=origin_thread_id, workflow=str(workflow or "").strip(),
+            origin_thread_id=origin_thread_id, workflow=workflow,
             instructions=str(instructions or ""), dispatch_policy=policy)
         self.store.add_ticket_history(
             ticket_id, "created",
-            f"created kind={kind or 'task'} source={source or 'superagent'} policy={policy}"
+            f"created kind={kind_value} source={source or 'superagent'} policy={policy}"
             + (f" workflow={workflow}" if workflow else "")
             + (f" thread={origin_thread_id}" if origin_thread_id else ""))
         if origin_thread_id:
@@ -1891,17 +1891,18 @@ class SuperagentService:
             lines.append(f"任务: {summary}")
         workflow = str(ticket.get("workflow") or "").strip()
         if workflow:
-            lines.append(f"工作流/技能: {workflow}（请加载并遵循对应流程）")
+            lines.append(f"工作流/技能: {workflow}")
         instructions = str(ticket.get("instructions") or "").strip()
         if instructions:
-            lines.append(f"要求/提示词:\n{instructions}")
+            lines.append(f"要求:\n{instructions}")
         refs = ticket.get("external_refs") or []
         if refs:
             lines.append("外部单据/引用:")
             for ref in refs:
                 if not isinstance(ref, dict):
                     continue
-                bits = [str(ref.get(k)) for k in ("type", "id", "title", "url") if ref.get(k)]
+                bits = [str(ref.get(k)) for k in ("type", "id", "title", "url", "path")
+                        if ref.get(k)]
                 if bits:
                     lines.append("- " + " | ".join(bits))
         return "\n".join(lines)
@@ -3420,36 +3421,10 @@ class SuperagentService:
             lines.append(rules_text)
             lines.append("")
         else:
-            lines.append("[Topic Router 会话规则提醒] 继续严格按 superagent-router 技能规则处理以下话题。")
+            lines.append("[Topic Router 会话规则提醒] 继续按 superagent-router 技能处理以下话题。")
         lines.append("[Topic Router Task]")
-        lines.append("这是后台独立话题路由任务，不属于主 superagent 事件；不要向用户汇报，不需要 ack_events。")
-        lines.append("请判断该完整话题对应哪个 openspec 变更/已有工单，并对每条待路由消息调用 route_thread_message 完成路由：")
         lines.append(f"super_id: {sup.get('super_id') or ''}")
         lines.append(f"thread_id: {thread_id or ''}")
-        lines.append(f"topic_key: {bundle.get('topic_key') or bundle.get('external_id')}")
-        lines.append(f"标题: {bundle.get('title') or ''}")
-        lines.append(f"触发类型: {bundle.get('trigger') or '-'} | urgent={bool(bundle.get('urgent'))}")
-        lines.append("话题完整消息（按时间顺序）：")
-        for msg in bundle.get("messages") or []:
-            if not isinstance(msg, dict):
-                continue
-            mid = msg.get("message_id") or msg.get("external_msg_id") or ""
-            lines.append(
-                f"- msg={mid} sender={msg.get('sender') or '-'} "
-                f"time={msg.get('create_time') or '-'}: {str(msg.get('text') or '')[:800]}")
-        lines.append("待路由消息（needs_routing）：")
-        for res in needs:
-            msg = res.get("_bundle_message") if isinstance(res.get("_bundle_message"), dict) else {}
-            msg_obj = res.get("message") if isinstance(res.get("message"), dict) else {}
-            mid = str(msg_obj.get("external_msg_id") or msg.get("message_id") or "")
-            lines.append(
-                f"- external_msg_id={mid} seq={res.get('message_seq')} "
-                f"sender={msg.get('sender') or '-'}: {str(msg.get('text') or '')[:800]}")
-        lines.append(
-            "对每条待路由消息调用 route_thread_message(thread_id, external_msg_id, ...) 完成路由；"
-            "查询候选可调用 list_openspec_changes / search_openspec_changes / "
-            "find_tickets_by_external_ref、get_thread。没有明确对应 openspec 变更时建 "
-            "dispatch_policy=confirm 的人工确认工单。处理完用一两句话给出路由结论即可。")
         return "\n".join(lines)
 
     def _router_session_info(self) -> tuple[dict, str, bool]:
@@ -3586,15 +3561,10 @@ class SuperagentService:
                            or "superagent-router")
         rules_text = load_router_skill_rules(cwd, router_skill)
         prompt = (
-            "[Topic Router 定时巡检 / Router Tick]\n" + rules_text + "\n\n"
+            "[Topic Router 定时巡检（Router Tick）]\n" + rules_text + "\n\n"
             "[Topic Router Tick Task]\n"
-            "这是后台 Topic Router 的定时巡检事件，不是新话题消息，不需要做话题消息归类。\n"
-            "请按 Router 技能中的「定时巡检（Router Tick）」章节执行：检查需要用户处理的事项"
-            "（待确认工单/待审批 worker 等），有需要用户处理/决策的内容时合并成简短中文摘要；"
-            "没有需要处理的事项则 notify=false。\n"
-            "只输出严格 JSON（不要 markdown 代码块、不要额外说明）："
-            '{"notify": true|false, "summary": "..."}\n'
-            "不要调用 ack_events 或创建新工单。")
+            "按技能巡检待处理事项，只输出 JSON："
+            '{"notify": true|false, "summary": "..."}')
         session, conversation_id, _inject = self._router_session_info()
         fallback = False
         try:
@@ -3655,17 +3625,15 @@ class SuperagentService:
         if not pending:
             return
         first = pending[0]
-        title = f"[待确认] {(bundle.get('chat_name') or bundle.get('title') or external_id)[:60]}"
+        title = f"[待确认] {(bundle.get('title') or bundle.get('chat_name') or external_id)[:60]}"
         routed = self.route_thread_message(
             thread["thread_id"], str(first.get("external_msg_id") or ""),
             new_ticket={
                 "title": title,
                 "kind": "task",
-                "summary": "Topic Router agent 处理失败，自动回退人工确认",
-                "workflow": str(getattr(self.cfg, "review_workflow", "sgr-review")
-                                or "sgr-review"),
-                "instructions": "后台 Topic Router agent 处理失败，请人工确认目标 openspec 变更/工单。\n"
-                                f"错误: {str(error)[:200]}",
+                "summary": f"Router 自动路由失败: {str(error)[:200]}",
+                "workflow": "",
+                "instructions": "",
                 "dispatch_policy": "confirm",
                 "source": "feishu",
             })
@@ -4593,59 +4561,29 @@ class SuperagentService:
             t.start()
 
     def _build_digest(self, sup: dict, events: list[dict]) -> str:
-        lines = [
-            "[Superagent event digest]",
-            f"时间: {_now()}  待判断事件: {len(events)} 条",
-            "以下事件需要你决定是否继续/停止/忽略对应 worker：",
-        ]
+        lines = ["[Superagent event digest]"]
         for ev in events:
             payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
             summary = str(ev.get("summary", ""))
             urgent = bool(payload.get("urgent")) or summary.startswith("【紧急】")
-            tag = " [紧急]" if urgent else ""
-            lines.append(
-                f"- event#{ev['seq']} type={ev['type']}{tag} worker={ev.get('worker_id') or '-'} | {summary}")
-            details = (payload.get("details") or payload.get("result_excerpt")
-                       or payload.get("options") or payload.get("text") or "")
-            if details:
-                text = str(details)
-                if len(text) > 1200:
-                    text = text[:1200] + "…"
-                lines.append(f"  details: {text}")
-        if any(ev.get("type") in ("ticket_completed", "ticket_failed", "ticket_input",
-                                  "ticket_attention", "outbound_dead") for ev in events):
-            router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
-                               or "superagent-router")
-            lines.append(
-                f"【工单事件】请先加载并严格遵循 `{router_skill}` 技能中的「主 Superagent：事件 → 操作工单」规则，"
-                "先用 get_ticket 查看工单，再用 add_ticket_outbound 写回复/通知/询问用户或 close_ticket / "
-                "continue_ticket 等操作工单；处理完 ack_events。")
-        if any(ev.get("type") == "router_unknown_event" for ev in events):
-            lines.append(
-                "【router_unknown_event】后台 Router 收到无法识别/无法归类的事件：请向用户说明事件内容"
-                "并请用户决定如何处理，不要静默忽略；处理完 ack_events。")
-        if any(ev.get("type") == "router_tick" for ev in events):
-            lines.append(
-                "【router_tick】这是后台 Topic Router 的定时巡检汇总：若 summary 中有需要用户处理的"
-                "事项，请向用户清晰汇报（可用 list_pending_actions 查看完整待处理清单）；"
-                "不需要做话题路由或派发 worker，处理完 ack_events 并简短汇报或 noop。")
-        if any(ev.get("type") == "routing_request" for ev in events):
-            router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
-                               or "superagent-router")
-            lines.append(
-                f"【routing_request】请先加载并严格遵循 `{router_skill}` 技能（use_skill）再处理路由："
-                "由你（Router Agent）结合话题上下文判断对应哪个 openspec 变更（工具：get_thread / "
-                "list_openspec_changes / search_openspec_changes / find_tickets_by_external_ref）；"
-                "对应已有变更则用 route_thread_message 建/追加 sgr-review 工单（dispatch_policy=auto）；"
-                "没有对应变更或无法确定则建 dispatch_policy=confirm 的人工确认工单；"
-                "不要机械关键词匹配。若事件标记【紧急】，请优先处理并尽快汇报，但路由判据不变。"
-                "处理完 ack_events 并简短汇报。")
-        lines.append(
-            "请用 MCP 工具（list_workers / get_worker / continue_worker / stop_worker / "
-            "spawn_worker / get_ticket / list_tickets / update_ticket / add_ticket_outbound / "
-            "get_thread / route_thread_message / list_openspec_changes / search_openspec_changes / "
-            "adopt_session / resolve_interaction / list_events / ack_events / noop）"
-            "做决策，并用简短中文向用户汇报你的决定。")
+            parts = [f"event#{ev['seq']}", f"type={ev['type']}"]
+            ticket_id = str(payload.get("ticket_id") or "").strip()
+            if not ticket_id and isinstance(payload.get("ticket_ids"), list):
+                ticket_id = str(next((x for x in payload["ticket_ids"] if x), "") or "")
+            if ticket_id:
+                parts.append(f"ticket={ticket_id}")
+            worker_id = str(payload.get("worker_id") or ev.get("worker_id") or "").strip()
+            if worker_id:
+                parts.append(f"worker={worker_id}")
+            thread_id = str(payload.get("thread_id") or "").strip()
+            if not thread_id and isinstance(payload.get("thread_ids"), list):
+                thread_id = str(next((x for x in payload["thread_ids"] if x), "") or "")
+            if thread_id:
+                parts.append(f"thread={thread_id}")
+            line = "- " + " ".join(parts)
+            if urgent:
+                line += " [紧急]"
+            lines.append(line)
         return "\n".join(lines)
 
     def _wake_super_main(self, super_id: str, conversation_id: str,

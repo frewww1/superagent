@@ -169,7 +169,8 @@ def test_create_super_spawn_worker_and_wake_superagent(tmp_path, monkeypatch):
             return [r for r in logs if r.get("type") == "prompt"
                     and r.get("sessionId") == sup["conversation_id"]
                     and r.get("text", "").startswith("[Superagent event digest]")
-                    and "done: simple task" in r.get("text", "")]
+                    and f"type=worker_completed" in r.get("text", "")
+                    and wid in r.get("text", "")]
 
         digest_prompts = _wait_until(digest_delivered, desc="wake digest prompt to superagent")
         assert digest_prompts
@@ -286,7 +287,8 @@ def test_adopt_external_session_via_hook_and_dedupe(tmp_path, monkeypatch):
 
         _wait_until(lambda: any(r.get("type") == "prompt"
                                 and r.get("sessionId") == sup["conversation_id"]
-                                and "external result from transcript" in r.get("text", "")
+                                and "type=worker_completed" in r.get("text", "")
+                                and wid in r.get("text", "")
                                 for r in _read_log(str(log_path))),
                     desc="wake digest with external result")
     finally:
@@ -1786,7 +1788,7 @@ def test_promote_existing_conversation_injects_superagent_rules_once(tmp_path, m
         _wait_until(lambda: any(
             r.get("type") == "prompt" and r.get("sessionId") == "conv-existing"
             and "Superagent 会话规则" in (r.get("text") or "")
-            and "first-event-details" in (r.get("text") or "")
+            and "type=ticket_attention" in (r.get("text") or "")
             for r in _read_log(str(log_path))), desc="rules injected in first wake")
         _wait_until(lambda: svc.store.get_super(sup["super_id"]).get("prompt_injected_at"),
                     desc="prompt_injected_at persisted")
@@ -1796,11 +1798,14 @@ def test_promote_existing_conversation_injects_superagent_rules_once(tmp_path, m
             sup["super_id"], "ticket_attention", "second-event",
             {"details": "second-event-details"})
         _wait_until(lambda: any(
-            r.get("type") == "prompt" and "second-event-details" in (r.get("text") or "")
+            r.get("type") == "prompt" and "type=ticket_attention" in (r.get("text") or "")
+            and "event#2" in (r.get("text") or "")
             for r in _read_log(str(log_path))), desc="second wake delivered")
         prompts = [r.get("text", "") for r in _read_log(str(log_path))
                    if r.get("type") == "prompt" and r.get("sessionId") == "conv-existing"]
         assert sum(1 for t in prompts if "Superagent 会话规则" in t) == 1
+        assert all("first-event-details" not in t and "second-event-details" not in t
+                   for t in prompts)
     finally:
         svc.close()
 
@@ -1916,7 +1921,7 @@ def test_agent_routing_flow_candidates_and_route_thread_message(tmp_path, monkey
         assert payload["thread_id"] == r1["thread_id"]
         assert payload["external_msg_id"] == "om_auto_1"
         digest = svc._build_digest(sup, events)
-        assert "superagent-router" in digest and "sgr-review" in digest
+        assert "type=routing_request" in digest and payload["thread_id"] in digest
 
         # Router Agent 通过工具查看候选（由 agent 判断，不是机械自动决策）
         changes = svc.list_openspec_changes()
@@ -1945,11 +1950,15 @@ def test_agent_routing_flow_candidates_and_route_thread_message(tmp_path, monkey
         assert routed["disposition"] == "routed", routed
         tid = routed["target_ticket_id"]
         t = svc.get_ticket(tid)
-        assert t["workflow"] == "sgr-review" and t["dispatch_policy"] == "auto"
+        assert t["workflow"] == "sgr-review" and t["dispatch_policy"] == "confirm"
         assert t["kind"] == "review"
         assert any(x.get("type") == "openspec_change"
                    and x.get("id") == "my-caravan-feature" for x in t["external_refs"])
         assert any("商队贸易活动需要改一下" in (i["text"] or "") for i in t["inputs"])
+        stats = svc._dispatcher_once(force=True)
+        assert tid in stats["waiting_confirmation"] and not stats["dispatched"]
+        # 批准后才派发
+        svc.update_ticket(tid, dispatch_policy="auto", status="open")
         stats = svc._dispatcher_once(force=True)
         assert any(x["ticket_id"] == tid for x in stats["dispatched"])
         wid = svc.store.list_ticket_workers(tid)[0]["worker_id"]
@@ -2388,9 +2397,10 @@ def test_build_digest_marks_urgent_events(tmp_path, monkeypatch):
         lines = digest.splitlines()
         urgent_line = [ln for ln in lines if "event#1" in ln][0]
         normal_line = [ln for ln in lines if "event#2" in ln][0]
-        assert "[紧急]" in urgent_line and "【紧急】" in urgent_line
-        assert "[紧急]" not in normal_line and "【紧急】" not in normal_line
-        assert "优先处理" in digest
+        assert "type=routing_request" in urgent_line and "[紧急]" in urgent_line
+        assert "type=routing_request" in normal_line and "[紧急]" not in normal_line
+        assert "urgent-detail" not in digest and "normal-detail" not in digest
+        assert len(lines) == 3
     finally:
         svc.close()
 
@@ -2770,10 +2780,10 @@ def test_topic_router_new_topic_uses_independent_agent_session(tmp_path, monkeyp
                             and str(t.get("title") or "").startswith("[待确认]")]
         assert len(fallback_tickets) == 1
         p1 = router_prompts[0]
-        assert "c9:m_new1" in p1["text"] and "新话题一" in p1["text"]
         assert "Superagent Router" in p1["text"]
         assert "route_thread_message" in p1["text"]
         assert f"thread_id: {thread['thread_id']}" in p1["text"]
+        assert "c9:m_new1" not in p1["text"] and "新话题一" not in p1["text"]
         session_state = svc.store.get_adapter_state("topic_router", "session")
         assert session_state and session_state["conversation_id"] == p1["sessionId"]
 
@@ -2799,6 +2809,9 @@ def test_topic_router_agent_failure_retries_then_falls_back_confirm(tmp_path, mo
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
         router_agent_enabled=False, router_agent_max_attempts=2)
     try:
+        def boom(*a, **k):
+            raise RuntimeError("acp down")
+        monkeypatch.setattr(svc, "_invoke_router_turn", boom)
         svc.submit_closed_topics(sup["super_id"], [_topic_bundle(
             sup["super_id"], "c8:m_fail",
             [("m_fail", "alice", "FAIL_PROMPT 无法自动路由", True)],

@@ -146,6 +146,17 @@ def is_outbound_echo(service, text: str) -> bool:
     return exp > time.time()
 
 
+def _larkcli_chat_list(cfg) -> list[dict]:
+    cli = str(getattr(cfg, "feishu_send_cli", "larkcli-plus") or "larkcli-plus")
+    data = _run_cli(cli, [
+        "im", "+chat-list", "--types=p2p,group", "--page-all",
+        "--page-limit", "10", "--page-size", "100", "--json",
+    ], timeout=60)
+    payload = data.get("data") if isinstance(data.get("data"), dict) else data
+    items = payload.get("items") or payload.get("chats") or []
+    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+
 def _load_chat_map(service, cfg, force: bool = False) -> dict:
     store = service.store
     state = store.get_adapter_state("outbound", "chat_map")
@@ -155,6 +166,7 @@ def _load_chat_map(service, cfg, force: bool = False) -> dict:
         return state
     by_id: dict[str, str] = {}
     by_name: dict[str, list[str]] = {}
+    local_chats: dict[str, dict] = {}
     try:
         data = _run_cli(
             getattr(cfg, "feishu_adapter_cli", "larkbridge") or "larkbridge",
@@ -166,6 +178,20 @@ def _load_chat_map(service, cfg, force: bool = False) -> dict:
             local = str(item.get("chatId") or item.get("chat_id") or "").strip()
             open_id = str(item.get("openChatId") or item.get("open_chat_id") or "").strip()
             name = str(item.get("name") or item.get("chatName") or "").strip()
+            if local:
+                try:
+                    chat_type = int(item.get("type") or item.get("chat_type") or 2)
+                except (TypeError, ValueError):
+                    chat_type = 2
+                try:
+                    last_time = int(item.get("lastTime") or item.get("last_time") or 0)
+                except (TypeError, ValueError):
+                    last_time = 0
+                local_chats[local] = {
+                    "name": name, "type": chat_type,
+                    "last_preview": str(item.get("lastPreview") or item.get("last_preview") or ""),
+                    "last_time": last_time, "open_chat_id": open_id,
+                }
             if local and open_id:
                 by_id[local] = open_id
             if name and open_id:
@@ -173,12 +199,100 @@ def _load_chat_map(service, cfg, force: bool = False) -> dict:
     except Exception as e:
         logger.debug("load chat map failed: %s", e)
     name_map = {name: ids[0] for name, ids in by_name.items() if len(set(ids)) == 1}
-    state = {"updated_at": now, "by_chat_id": by_id, "by_name": name_map}
+    state = {"updated_at": now, "by_chat_id": by_id, "by_name": name_map,
+             "local_chats": local_chats}
     try:
         store.set_adapter_state("outbound", "chat_map", state)
     except Exception:
         pass
     return state
+
+
+def _resolve_chat_open_id(service, cfg, local_chat: str, chat_name: str) -> str:
+    cmap = _load_chat_map(service, cfg)
+    by_id = cmap.get("by_chat_id") if isinstance(cmap.get("by_chat_id"), dict) else {}
+    by_name = cmap.get("by_name") if isinstance(cmap.get("by_name"), dict) else {}
+    if local_chat and by_id.get(local_chat):
+        return str(by_id.get(local_chat) or "")
+    if chat_name and by_name.get(chat_name):
+        return str(by_name.get(chat_name) or "")
+    local_chats = cmap.get("local_chats") if isinstance(cmap.get("local_chats"), dict) else {}
+    meta = local_chats.get(local_chat) if local_chat else None
+    if not isinstance(meta, dict):
+        meta = {}
+    name = str(chat_name or meta.get("name") or "").strip()
+    if not name:
+        return ""
+    chat_type = int(meta.get("type") or 0)
+    try:
+        chats = _larkcli_chat_list(cfg)
+    except Exception as e:
+        logger.warning("feishu chat list resolve failed: %s", e)
+        return ""
+    candidates: list[dict] = []
+    for item in chats:
+        if str(item.get("name") or "").strip() != name:
+            continue
+        cid = str(item.get("chat_id") or item.get("chatId") or "").strip()
+        if not cid:
+            continue
+        mode = str(item.get("chat_mode") or "").strip()
+        if chat_type == 1 and mode and mode != "p2p":
+            continue
+        if chat_type == 2 and mode and mode != "group":
+            continue
+        candidates.append({"chat_id": cid, "user_id": str(item.get("p2p_target_id") or "")})
+    resolved = ""
+    if len(candidates) == 1:
+        resolved = candidates[0]["chat_id"]
+    elif len(candidates) > 1:
+        preview = str(meta.get("last_preview") or "").strip()
+        last_time = int(meta.get("last_time") or 0)
+        matched: list[str] = []
+        cli = str(getattr(cfg, "feishu_send_cli", "larkcli-plus") or "larkcli-plus")
+        for cand in candidates:
+            try:
+                data = _run_cli(cli, [
+                    "im", "+chat-messages-list", "--chat-id", cand["chat_id"],
+                    "--page-size", "1", "--order", "desc", "--json",
+                ], timeout=30)
+            except Exception:
+                continue
+            payload = data.get("data") if isinstance(data.get("data"), dict) else data
+            messages = payload.get("messages") or payload.get("items") or []
+            if not isinstance(messages, list) or not messages:
+                continue
+            msg = messages[0] if isinstance(messages[0], dict) else {}
+            content = str(msg.get("content") or "").strip()
+            if not content:
+                continue
+            if not (preview == content or preview.endswith(content)
+                    or preview.endswith(": " + content) or content in preview):
+                continue
+            ts_raw = str(msg.get("create_time") or "").strip()
+            if last_time > 0 and ts_raw:
+                try:
+                    parsed = datetime.strptime(ts_raw[:16], "%Y-%m-%d %H:%M").timestamp()
+                    if abs(parsed - last_time) > 7200:
+                        continue
+                except ValueError:
+                    pass
+            matched.append(cand["chat_id"])
+        if len(matched) == 1:
+            resolved = matched[0]
+    if resolved:
+        state = dict(cmap)
+        state["by_chat_id"] = dict(by_id)
+        if local_chat:
+            state["by_chat_id"][local_chat] = resolved
+        try:
+            service.store.set_adapter_state("outbound", "chat_map", state)
+        except Exception:
+            pass
+        return resolved
+    logger.warning("feishu chat target unresolved: local=%s name=%s candidates=%d",
+                   local_chat, name, len(candidates))
+    return ""
 
 
 def _extract_provider_message_id(data) -> str:
@@ -221,11 +335,7 @@ def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
     if not open_chat and chat_name:
         open_chat = str(env_map.get(chat_name) or "").strip()
     if not open_chat and not user_id:
-        cmap = _load_chat_map(service, cfg)
-        if local_chat:
-            open_chat = str((cmap.get("by_chat_id") or {}).get(local_chat) or "").strip()
-        if not open_chat and chat_name:
-            open_chat = str((cmap.get("by_name") or {}).get(chat_name) or "").strip()
+        open_chat = _resolve_chat_open_id(service, cfg, local_chat, chat_name)
     if kind == "notify_user":
         if not open_chat and not user_id:
             open_chat = str(getattr(cfg, "feishu_owner_chat_id", "") or "").strip()
