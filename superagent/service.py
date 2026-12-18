@@ -2395,7 +2395,8 @@ class SuperagentService:
             next_retry = 0.0
         if next_retry > time.time():
             return {"processed": False, "reason": "backoff", "bundle_id": bundle_id}
-        if str(bundle.get("kind") or "") == "router_tick":
+        kind = str(bundle.get("kind") or "").strip()
+        if kind == "router_tick":
             try:
                 outcome = self._process_router_tick(bundle)
             except Exception as e:
@@ -2406,6 +2407,22 @@ class SuperagentService:
                        if str(x.get("bundle_id") or "") != bundle_id]
                 self._save_router_queue(cur)
             return {"processed": bool(outcome.get("processed")), **outcome}
+        if kind and kind not in ("topic", "topic_closed"):
+            self._router_unknown_event_fallback(bundle)
+            with self._lock:
+                cur = [x for x in self._load_router_queue()
+                       if str(x.get("bundle_id") or "") != bundle_id]
+                self._save_router_queue(cur)
+            return {"processed": True, "mode": "unknown_event_fallback",
+                    "bundle_id": bundle_id}
+        if not str(bundle.get("external_id") or bundle.get("topic_key") or ""):
+            self._router_unknown_event_fallback(bundle)
+            with self._lock:
+                cur = [x for x in self._load_router_queue()
+                       if str(x.get("bundle_id") or "") != bundle_id]
+                self._save_router_queue(cur)
+            return {"processed": True, "mode": "unknown_event_fallback",
+                    "bundle_id": bundle_id}
         try:
             outcome = self._process_closed_topic(bundle)
         except Exception as e:
@@ -2764,6 +2781,27 @@ class SuperagentService:
                 result["fallback"] = True
             return result
         return {"processed": True, "notify": False}
+
+    def _router_unknown_event_fallback(self, item: dict) -> None:
+        """Router 收到无法识别的事件类型/结构：不静默丢弃，转为通知交主 superagent/用户确认。"""
+        sid = str(item.get("super_id") or "")
+        try:
+            sup = self._require_super(sid or None)
+        except Exception:
+            return
+        kind = str(item.get("kind") or "unknown")
+        summary = f"后台 Router 收到无法识别的事件（kind={kind}，bundle={item.get('bundle_id') or '-'}），请人工确认如何处理。"
+        detail = str(item.get("summary") or item.get("content") or item.get("text") or "")[:500]
+        if detail:
+            summary += f" | {detail}"
+        try:
+            self.store.add_event(sup["super_id"], None, "router_unknown_event",
+                                 summary[:2000], {
+                                     "kind": kind,
+                                     "bundle_id": str(item.get("bundle_id") or ""),
+                                     "detail": detail, "source": "topic_router"})
+        except Exception as e:
+            logger.warning("router unknown event fallback failed: %s", e)
 
     def _router_fallback_confirm_ticket(self, bundle: dict, error: str) -> None:
         super_id = str(bundle.get("super_id") or "")
@@ -3724,6 +3762,10 @@ class SuperagentService:
                 if len(text) > 1200:
                     text = text[:1200] + "…"
                 lines.append(f"  details: {text}")
+        if any(ev.get("type") == "router_unknown_event" for ev in events):
+            lines.append(
+                "【router_unknown_event】后台 Router 收到无法识别/无法归类的事件：请向用户说明事件内容"
+                "并请用户决定如何处理，不要静默忽略；处理完 ack_events。")
         if any(ev.get("type") == "router_tick" for ev in events):
             lines.append(
                 "【router_tick】这是后台 Topic Router 的定时巡检汇总：若 summary 中有需要用户处理的"

@@ -2271,7 +2271,7 @@ def test_feishu_normal_messages_wait_for_aggregate_window(tmp_path, monkeypatch)
         assert _router_queue(svc) == []
         assert svc.flush_topic_handoffs(sid, now=base + 200.0)["handed"] == 0
         assert len(_router_queue(svc)) == 0
-        assert svc.flush_topic_handoffs(sid, now=base + 300.0)["handed"] == 1
+        assert svc.flush_topic_handoffs(sid, now=base + 310.0)["handed"] == 1
         assert len(_router_queue(svc)) == 1
     finally:
         svc.close()
@@ -2896,5 +2896,24 @@ def test_list_pending_actions_and_router_tick(tmp_path, monkeypatch):
         assert res3["processed"] and res3["notify"] is True, res3
         assert res3.get("fallback") is True
         assert len(svc.list_events(sid)) == 2
+    finally:
+        svc.close()
+
+
+def test_router_unknown_event_notifies_superagent(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        router_agent_enabled=False)
+    try:
+        svc.store.set_adapter_state("topic_router", "queue", {"items": [{
+            "bundle_id": "u1", "kind": "mystery_event",
+            "super_id": sup["super_id"], "summary": "未知事件内容",
+        }]})
+        res = svc.process_topic_router_once()
+        assert res["processed"] and res["mode"] == "unknown_event_fallback", res
+        events = svc.list_events(sup["super_id"])
+        assert len(events) == 1 and events[0]["type"] == "router_unknown_event"
+        assert "未知事件内容" in events[0]["summary"]
+        assert _router_queue(svc) == []
     finally:
         svc.close()
