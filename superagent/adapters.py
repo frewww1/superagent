@@ -175,7 +175,7 @@ class FeishuWorkHubAdapter:
         messages: list[dict] = []
         token = ""
         seen_tokens = set()
-        for _ in range(10):
+        for _ in range(50):
             args = ["im", "+chat-messages-list", "--chat-id", chat_id,
                     "--start", _iso_local(start_dt), "--end", _iso_local(end_dt),
                     "--order", "asc", "--page-size", "50", "--no-reactions",
@@ -267,7 +267,7 @@ class FeishuWorkHubAdapter:
         messages: list[dict] = []
         token = ""
         seen_tokens = set()
-        for _ in range(20):
+        for _ in range(100):
             args = ["im", "+messages-search", "--start", _iso_local(start_dt),
                     "--end", _iso_local(end_dt), "--page-size", "50", "--format", "json"]
             if token:
@@ -547,7 +547,11 @@ class MeegleAdapter:
 
 
 def start_adapter_threads(service) -> list:
-    """按配置启动适配器后台轮询线程（由 SuperagentService.start() 调用）。"""
+    """按配置启动适配器后台轮询线程（由 SuperagentService.start() 调用）。
+
+    superagent 在线程内按轮次惰性解析：daemon 启动时还没有 superagent 也不会永久禁用适配器，
+    等 promote/create 后下一次轮询自动绑定并开始工作。
+    """
     import threading
 
     cfg = service.cfg
@@ -567,54 +571,51 @@ def start_adapter_threads(service) -> list:
             # 多个 superagent 时默认绑定到最新创建的那个，可用环境变量显式指定
             return supers[-1]["super_id"]
 
-    if getattr(cfg, "feishu_adapter_enabled", False):
-        try:
-            super_id = _resolve_super(getattr(cfg, "feishu_adapter_super_id", ""),
-                                      "SUPERAGENT_FEISHU_SUPER_ID")
-        except Exception as e:
-            logger.error("feishu adapter disabled: %s", e)
-            super_id = ""
-        if super_id:
-            adapter = FeishuWorkHubAdapter(service, super_id, cfg)
-            service._feishu_adapter = adapter
+    def _start_loop(name: str, adapter_cls, enabled: bool, configured: str,
+                    env_key: str, interval_attr: str, default_interval: float,
+                    min_interval: float, attr_name: str):
+        if not enabled:
+            return None
+        holder = {"sid": "", "adapter": None}
 
-            def _loop():
-                interval = max(1.0, float(
-                    getattr(cfg, "feishu_adapter_poll_interval_sec", 60.0) or 60.0))
-                while not service._stop_event.is_set():
-                    try:
-                        adapter.poll_once()
-                    except Exception:
-                        logger.exception("feishu adapter poll failed")
-                    service._stop_event.wait(interval)
+        def _loop():
+            while not service._stop_event.is_set():
+                try:
+                    super_id = _resolve_super(configured, env_key)
+                except Exception as e:
+                    logger.warning("%s adapter waiting for a superagent: %s", name, e)
+                    service._stop_event.wait(max(min_interval, 5.0))
+                    continue
+                try:
+                    if holder["adapter"] is None or holder["sid"] != super_id:
+                        adapter = adapter_cls(service, super_id, cfg)
+                        holder["adapter"] = adapter
+                        holder["sid"] = super_id
+                        setattr(service, attr_name, adapter)
+                    holder["adapter"].poll_once()
+                except Exception:
+                    logger.exception("%s adapter poll failed", name)
+                interval = max(min_interval, float(
+                    getattr(cfg, interval_attr, default_interval) or default_interval))
+                service._stop_event.wait(interval)
 
-            t = threading.Thread(target=_loop, daemon=True, name="adapter-feishu")
-            t.start()
+        t = threading.Thread(target=_loop, daemon=True, name=f"adapter-{name}")
+        t.start()
+        return t
+
+    for name, cls, enabled, configured, env_key, interval_attr, default_interval, \
+            min_interval, attr_name in (
+        ("feishu", FeishuWorkHubAdapter,
+         getattr(cfg, "feishu_adapter_enabled", False),
+         getattr(cfg, "feishu_adapter_super_id", ""), "SUPERAGENT_FEISHU_SUPER_ID",
+         "feishu_adapter_poll_interval_sec", 60.0, 1.0, "_feishu_adapter"),
+        ("meegle", MeegleAdapter,
+         getattr(cfg, "meegle_adapter_enabled", False),
+         getattr(cfg, "meegle_adapter_super_id", ""), "SUPERAGENT_MEEGLE_SUPER_ID",
+         "meegle_adapter_poll_interval_sec", 120.0, 5.0, "_meegle_adapter"),
+    ):
+        t = _start_loop(name, cls, enabled, configured, env_key, interval_attr,
+                        default_interval, min_interval, attr_name)
+        if t is not None:
             threads.append(t)
-
-    if getattr(cfg, "meegle_adapter_enabled", False):
-        try:
-            super_id = _resolve_super(getattr(cfg, "meegle_adapter_super_id", ""),
-                                      "SUPERAGENT_MEEGLE_SUPER_ID")
-        except Exception as e:
-            logger.error("meegle adapter disabled: %s", e)
-            super_id = ""
-        if super_id:
-            adapter = MeegleAdapter(service, super_id, cfg)
-            service._meegle_adapter = adapter
-
-            def _loop():
-                interval = max(5.0, float(
-                    getattr(cfg, "meegle_adapter_poll_interval_sec", 120.0) or 120.0))
-                while not service._stop_event.is_set():
-                    try:
-                        adapter.poll_once()
-                    except Exception:
-                        logger.exception("meegle adapter poll failed")
-                    service._stop_event.wait(interval)
-
-            t = threading.Thread(target=_loop, daemon=True, name="adapter-meegle")
-            t.start()
-            threads.append(t)
-
     return threads
