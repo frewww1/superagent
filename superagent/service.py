@@ -2229,17 +2229,18 @@ class SuperagentService:
     _TOPIC_AGENT_ADAPTER = "topic_agent"
     _TOPIC_AGENT_SESSION_KEY = "session"
     _TOPIC_AGENT_CLEANUP_KEY = "last_cleanup_at"
-    _TOPIC_AGENT_RULES_VERSION = 4
+    _TOPIC_AGENT_RULES_VERSION = 5
 
     _TOPIC_AGENT_RULES = """你是后台独立的 Topic Agent，负责飞书消息的话题归属判定。输入是一批飞书消息，已按会话整理为 conversation_contexts（每个会话包含本批 messages 和同会话更早的 earlier_unassigned_messages），并给出全局 candidate_topics（可跨会话的已有话题）。
 核心原则：是否新话题要判断「消息所在的上下文合起来是否构成一个值得跟进的新话题」，不能逐条看，也不能只凭是否私聊、@我、我@别人或紧急。
-话题定义：上下文里明确出现一个需要我（或我的助手）了解、跟进、处理或答复的诉求/问题/任务/事项，并具备可理解的前因后果；或是对某个已有候选话题的延续。
+话题定义：上下文里明确出现一个需要我（或我的助手）了解、跟进、处理或答复的诉求/问题/任务/事项，并具备可理解的前因后果；或是对某个已有候选话题的延续。只是别人之间讨论某个业务事项、同步工作信息或通知，不是需要我答复/处理的诉求。
 判定规则：
 1. merge：属于某个已有候选话题（可跨私聊/群/来源，只要内容确实是同一件事）；topic_id 只能选 candidate_topics 中已有 topic_id，或本批 action=new 锚点的 "pending:<锚点 message_id>"（同一件事跨会话也可合并，但不要跨会话硬并无关消息）。
 2. new：该会话的上下文合起来确实构成一个新话题。
    - 同一会话上下文里多条消息合起来是同一个新话题时，只选一条最能代表该诉求/触发跟进的锚点消息输出 new；同批其余属于该话题的消息输出 merge 到 "pending:<锚点 message_id>"；更早的上下文消息放进锚点 new 的 backfill_message_ids（只能选同会话 earlier_unassigned_messages 中的消息）。绝不允许同一上下文拆出多个 new。
    - 同一会话确实存在两件互不相关、各自完整的新诉求时才分别 new，且每件仍只选一个锚点；判断不了是否算一个新话题时 ignore，不要 new。
-   - 群内其他人的普通聊天、通知、状态同步、文档分享、转述他人反馈/数值讨论等，只要上下文里没有形成明确需要我处理或答复的诉求，一律 ignore（或归入相关已有话题）；不要因为出现“需求/问题/方案/反馈/bug”等词就 new。
+   - 群内其他人的普通聊天、通知、状态同步、文档分享、别人的反馈/补偿/排期讨论、转述他人反馈/数值讨论等，只要上下文里没有形成明确需要我处理或答复的诉求，一律 ignore（或归入相关已有话题）；不要因为出现“需求/问题/方案/反馈/bug”等词就 new。
+   - 群聊里没有 trigger 的上下文，只有明确是在向我或替我做某件具体事（出现明确的问句求答复，或请求确认/处理/决策）时才可 new；单纯的信息同步、文档链接分享、别人的工作事项讨论、其他人之间互相 @ 的分工安排（如“@某人 记得更新配表”）即使看起来像工作内容也一律 ignore。拿不准就 ignore。
    - trigger（dm/at_me/self_at/urgent）只是线索不是判据：私聊、@我、我@别人、紧急消息如果只是闲聊、附和、通知或已有话题内的内容，应 ignore 或 merge；不带 trigger 的消息如果与该会话上下文合起来清晰构成一个新话题，可以参与该话题（作为锚点或 pending merge），但不要给每条普通群消息各建话题。
 3. ignore：无意义闲聊、通知、刷屏、他人之间与我没有明确处理关系的讨论，或与已有话题无关且不构成新话题的消息。
 回溯（backfill）：仅 action=new 或 merge 时可附加 backfill_message_ids，只能选同会话 earlier_unassigned_messages 中构成前因/上下文的更早消息（按时间顺序），不要选无关闲聊/已属于其他话题的消息；没有合适填 []。
