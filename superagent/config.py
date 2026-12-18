@@ -59,11 +59,12 @@ class Config:
     feishu_adapter_enabled: bool = True
     feishu_adapter_poll_interval_sec: float = 60.0
     adapter_aggregate_window_sec: float = 300.0
-    urgent_senders: str = "Arks平台"
-    urgent_chat_patterns: str = "日志告警"
-    urgent_text_patterns: str = "P0-,P1-,【紧急】,【P0】,【P1】,紧急求助,线上故障"
+    urgent_senders: str = ""
+    urgent_chat_patterns: str = ""
+    urgent_text_patterns: str = "P0-,【紧急】,【P0】,紧急求助,线上故障"
     feishu_adapter_initial_lookback_sec: float = 600.0
     feishu_adapter_overlap_sec: float = 2.0
+    feishu_adapter_dm_session_idle_sec: float = 1800.0
     feishu_adapter_chat_refresh_sec: float = 600.0
     feishu_adapter_cli: str = "larkbridge"
     feishu_adapter_super_id: str = ""
@@ -120,16 +121,18 @@ class Config:
             adapter_aggregate_window_sec=_env_float(
                 "SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC", 300.0),
             urgent_senders=os.environ.get(
-                "SUPERAGENT_ADAPTER_URGENT_SENDERS", "Arks平台"),
+                "SUPERAGENT_ADAPTER_URGENT_SENDERS", ""),
             urgent_chat_patterns=os.environ.get(
-                "SUPERAGENT_ADAPTER_URGENT_CHATS", "日志告警"),
+                "SUPERAGENT_ADAPTER_URGENT_CHATS", ""),
             urgent_text_patterns=os.environ.get(
                 "SUPERAGENT_ADAPTER_URGENT_KEYWORDS",
-                "P0-,P1-,【紧急】,【P0】,【P1】,紧急求助,线上故障"),
+                "P0-,【紧急】,【P0】,紧急求助,线上故障"),
             feishu_adapter_initial_lookback_sec=_env_float(
                 "SUPERAGENT_FEISHU_INITIAL_LOOKBACK_SEC", 600.0),
             feishu_adapter_overlap_sec=_env_float(
                 "SUPERAGENT_FEISHU_OVERLAP_SEC", 2.0),
+            feishu_adapter_dm_session_idle_sec=_env_float(
+                "SUPERAGENT_FEISHU_DM_SESSION_IDLE_SEC", 1800.0),
             feishu_adapter_chat_refresh_sec=_env_float(
                 "SUPERAGENT_FEISHU_CHAT_REFRESH_SEC", 600.0),
             feishu_adapter_cli=os.environ.get("SUPERAGENT_FEISHU_CLI", "larkbridge"),

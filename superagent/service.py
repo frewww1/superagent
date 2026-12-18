@@ -1463,9 +1463,14 @@ class SuperagentService:
             value = row.get("value")
             if not isinstance(value, dict):
                 continue
-            for item in value.get("items") or []:
-                if not isinstance(item, dict):
-                    continue
+            pending_items = [x for x in (value.get("items") or []) if isinstance(x, dict)]
+            topics = value.get("topics")
+            if isinstance(topics, dict):
+                for topic in topics.values():
+                    if isinstance(topic, dict):
+                        pending_items.extend(
+                            x for x in (topic.get("items") or []) if isinstance(x, dict))
+            for item in pending_items:
                 result = item.get("result") if isinstance(item.get("result"), dict) else {}
                 if result.get("disposition") == "routed":
                     tid = str(result.get("target_ticket_id") or "")
@@ -1784,6 +1789,8 @@ class SuperagentService:
         routed_ticket_ids: list[str] = []
         for item in items or []:
             if not isinstance(item, dict):
+                continue
+            if item.get("silent"):
                 continue
             result = item.get("result") if isinstance(item.get("result"), dict) else {}
             if result.get("duplicate"):

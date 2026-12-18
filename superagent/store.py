@@ -708,6 +708,18 @@ class Store:
                 (thread_id, external_msg_id)).fetchone()
         return dict(row) if row is not None else None
 
+    def find_thread_by_message(self, super_id: str, source: str,
+                               external_msg_id: str) -> Optional[dict]:
+        if not external_msg_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT t.* FROM threads t JOIN thread_messages m ON m.thread_id=t.thread_id "
+                "WHERE t.super_id=? AND t.source=? AND m.external_msg_id=? "
+                "ORDER BY m.seq DESC LIMIT 1",
+                (super_id, source, external_msg_id)).fetchone()
+        return self._decode_thread(dict(row) if row is not None else None)
+
     def update_thread_message(self, seq: int, **fields) -> None:
         allowed = {"disposition", "routed_ticket_id"}
         sets, vals = [], []
