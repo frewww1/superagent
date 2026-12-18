@@ -68,6 +68,26 @@ class Config:
     topic_candidate_max_age_sec: float = 86400.0
     topic_max_pending: int = 500
     topic_cleanup_interval_sec: float = 3600.0
+    topic_resolved_retention_sec: float = 86400.0
+    topic_backfill_enabled: bool = True
+    topic_backfill_window_sec: float = 7200.0
+    topic_backfill_gap_sec: float = 1800.0
+    topic_backfill_max_messages: int = 30
+    topic_backfill_keep_per_chat: int = 200
+    topic_backfill_retention_sec: float = 86400.0
+    topic_backfill_max_total: int = 10000
+    runner_enabled: bool = True
+    runner_acp_cli: str = ""
+    runner_poll_interval_sec: float = 1.0
+    runner_max_pushes: int = 5
+    runner_max_attempts: int = 2
+    outbound_enabled: bool = True
+    outbound_poll_interval_sec: float = 2.0
+    feishu_send_cli: str = "larkcli-plus"
+    feishu_owner_open_id: str = ""
+    feishu_owner_chat_id: str = ""
+    outbound_max_attempts: int = 5
+    outbound_echo_ttl_sec: float = 600.0
     feishu_adapter_enabled: bool = True
     feishu_adapter_poll_interval_sec: float = 60.0
     adapter_aggregate_window_sec: float = 300.0
@@ -146,6 +166,39 @@ class Config:
             topic_max_pending=_env_int("SUPERAGENT_TOPIC_MAX_PENDING", 500),
             topic_cleanup_interval_sec=_env_float(
                 "SUPERAGENT_TOPIC_CLEANUP_INTERVAL_SEC", 3600.0),
+            topic_resolved_retention_sec=_env_float(
+                "SUPERAGENT_TOPIC_RESOLVED_RETENTION_SEC", 86400.0),
+            topic_backfill_enabled=_env_bool("SUPERAGENT_TOPIC_BACKFILL", True),
+            topic_backfill_window_sec=_env_float(
+                "SUPERAGENT_TOPIC_BACKFILL_WINDOW_SEC", 7200.0),
+            topic_backfill_gap_sec=_env_float(
+                "SUPERAGENT_TOPIC_BACKFILL_GAP_SEC", 1800.0),
+            topic_backfill_max_messages=_env_int(
+                "SUPERAGENT_TOPIC_BACKFILL_MAX_MESSAGES", 30),
+            topic_backfill_keep_per_chat=_env_int(
+                "SUPERAGENT_TOPIC_BACKFILL_KEEP_PER_CHAT", 200),
+            topic_backfill_retention_sec=_env_float(
+                "SUPERAGENT_TOPIC_BACKFILL_RETENTION_SEC", 86400.0),
+            topic_backfill_max_total=_env_int(
+                "SUPERAGENT_TOPIC_BACKFILL_MAX_TOTAL", 10000),
+            runner_enabled=_env_bool("SUPERAGENT_RUNNER", True),
+            runner_acp_cli=os.environ.get("SUPERAGENT_RUNNER_ACP_CLI", "").strip(),
+            runner_poll_interval_sec=_env_float(
+                "SUPERAGENT_RUNNER_POLL_INTERVAL_SEC", 1.0),
+            runner_max_pushes=_env_int("SUPERAGENT_RUNNER_MAX_PUSHES", 5),
+            runner_max_attempts=_env_int("SUPERAGENT_RUNNER_MAX_ATTEMPTS", 2),
+            outbound_enabled=_env_bool("SUPERAGENT_OUTBOUND", True),
+            outbound_poll_interval_sec=_env_float(
+                "SUPERAGENT_OUTBOUND_POLL_INTERVAL_SEC", 2.0),
+            feishu_send_cli=os.environ.get(
+                "SUPERAGENT_FEISHU_SEND_CLI", "larkcli-plus").strip() or "larkcli-plus",
+            feishu_owner_open_id=os.environ.get(
+                "SUPERAGENT_OWNER_FEISHU_OPEN_ID", "").strip(),
+            feishu_owner_chat_id=os.environ.get(
+                "SUPERAGENT_OWNER_FEISHU_CHAT_ID", "").strip(),
+            outbound_max_attempts=_env_int("SUPERAGENT_OUTBOUND_MAX_ATTEMPTS", 5),
+            outbound_echo_ttl_sec=_env_float(
+                "SUPERAGENT_OUTBOUND_ECHO_TTL_SEC", 600.0),
             feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", True),
             feishu_adapter_poll_interval_sec=_env_float(
                 "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),

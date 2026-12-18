@@ -198,6 +198,44 @@ CREATE TABLE IF NOT EXISTS topic_seen (
     action TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS topic_recent_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    super_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    chat_name TEXT NOT NULL DEFAULT '',
+    from_id TEXT NOT NULL DEFAULT '',
+    sender TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    trigger TEXT NOT NULL DEFAULT '',
+    thread_id TEXT NOT NULL DEFAULT '',
+    reply_to_id TEXT NOT NULL DEFAULT '',
+    is_at_me INTEGER NOT NULL DEFAULT 0,
+    is_urgent INTEGER NOT NULL DEFAULT 0,
+    create_time INTEGER NOT NULL DEFAULT 0,
+    received_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unassigned',
+    topic_id TEXT NOT NULL DEFAULT '',
+    assigned_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_recent_chat ON topic_recent_messages(super_id, chat_id, status, create_time);
+CREATE TABLE IF NOT EXISTS runner_jobs (
+    job_id TEXT PRIMARY KEY,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    super_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT 'worker_turn',
+    payload TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runner_jobs_due ON runner_jobs(status, next_retry_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_runner_jobs_ticket ON runner_jobs(ticket_id);
 """
 
 
@@ -232,6 +270,10 @@ class Store:
             ("dispatch_policy", "ALTER TABLE tickets ADD COLUMN dispatch_policy TEXT NOT NULL DEFAULT 'manual'"),
             ("dispatch_attempts", "ALTER TABLE tickets ADD COLUMN dispatch_attempts INTEGER NOT NULL DEFAULT 0"),
             ("last_dispatched_at", "ALTER TABLE tickets ADD COLUMN last_dispatched_at TEXT"),
+            ("outbound", "ALTER TABLE tickets ADD COLUMN outbound TEXT NOT NULL DEFAULT '[]'"),
+            ("outbound_pending", "ALTER TABLE tickets ADD COLUMN outbound_pending INTEGER NOT NULL DEFAULT 0"),
+            ("reply_target", "ALTER TABLE tickets ADD COLUMN reply_target TEXT NOT NULL DEFAULT '{}'"),
+            ("runner_pushes", "ALTER TABLE tickets ADD COLUMN runner_pushes INTEGER NOT NULL DEFAULT 0"),
         ):
             if ticket_cols and col not in ticket_cols:
                 self._conn.execute(ddl)
@@ -502,6 +544,16 @@ class Store:
                 out[key] = parsed if isinstance(parsed, list) else []
             except Exception:
                 out[key] = []
+        try:
+            parsed_out = json.loads(out.get("outbound") or "[]")
+            out["outbound"] = parsed_out if isinstance(parsed_out, list) else []
+        except Exception:
+            out["outbound"] = []
+        try:
+            parsed_rt = json.loads(out.get("reply_target") or "{}")
+            out["reply_target"] = parsed_rt if isinstance(parsed_rt, dict) else {}
+        except Exception:
+            out["reply_target"] = {}
         return out
 
     def create_ticket(self, ticket_id: str, super_id: str, title: str, kind: str,
@@ -556,13 +608,16 @@ class Store:
                    "cwd", "external_refs", "deliverables", "open_question", "waiting_on",
                    "active_worker_id", "closed_at", "origin_thread_id", "workflow",
                    "instructions", "dispatch_policy", "dispatch_attempts",
-                   "last_dispatched_at"}
+                   "last_dispatched_at", "outbound", "outbound_pending",
+                   "reply_target", "runner_pushes"}
         sets, vals = [], []
         for k, v in fields.items():
             if k not in allowed:
                 continue
-            if k in ("external_refs", "deliverables") and not isinstance(v, str):
+            if k in ("external_refs", "deliverables", "outbound") and not isinstance(v, str):
                 v = json.dumps(v or [], ensure_ascii=False)
+            if k == "reply_target" and not isinstance(v, str):
+                v = json.dumps(v or {}, ensure_ascii=False)
             sets.append(f"{k}=?")
             vals.append(v)
         if not sets:
@@ -1031,6 +1086,273 @@ class Store:
             if tid and tid not in out:
                 out.append(tid)
         return out
+
+    # ---------------- ticket outbound actions（工单内嵌外发动作） ----------------
+    def add_ticket_outbound(self, ticket_id: str, action: dict) -> dict:
+        tid = str(ticket_id or "")
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM tickets WHERE ticket_id=?", (tid,)).fetchone()
+            if row is None:
+                raise KeyError(tid)
+            ticket = self._decode_ticket(dict(row))
+            actions = list(ticket.get("outbound") or [])
+            actions.append(dict(action))
+            pending = 1 if any(
+                str(a.get("status") or "") in ("pending", "sending")
+                for a in actions if isinstance(a, dict)) else 0
+            self._conn.execute(
+                "UPDATE tickets SET outbound=?, outbound_pending=?, updated_at=? WHERE ticket_id=?",
+                (json.dumps(actions, ensure_ascii=False), pending, _now(), tid))
+        return action
+
+    def claim_due_ticket_outbound(self, now: float | None = None,
+                                  lease_sec: float = 60.0) -> Optional[dict]:
+        now_ts = float(now if now is not None else __import__("time").time())
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT * FROM tickets WHERE outbound_pending=1 ORDER BY updated_at").fetchall()
+            for row in rows:
+                ticket = self._decode_ticket(dict(row))
+                actions = list(ticket.get("outbound") or [])
+                changed = False
+                for idx, action in enumerate(actions):
+                    if not isinstance(action, dict):
+                        continue
+                    status = str(action.get("status") or "")
+                    if status == "sending":
+                        try:
+                            lease_until = float(action.get("lease_until") or 0)
+                        except (TypeError, ValueError):
+                            lease_until = 0.0
+                        if lease_until > now_ts:
+                            continue
+                        action["status"] = "pending"
+                        changed = True
+                        status = "pending"
+                    if status != "pending":
+                        continue
+                    try:
+                        next_at = float(action.get("next_retry_at") or 0)
+                    except (TypeError, ValueError):
+                        next_at = 0.0
+                    if next_at > now_ts:
+                        continue
+                    action["status"] = "sending"
+                    action["attempts"] = int(action.get("attempts") or 0) + 1
+                    action["lease_until"] = now_ts + lease_sec
+                    action["last_attempt_at"] = _now()
+                    actions[idx] = action
+                    pending = 1 if any(
+                        str(a.get("status") or "") in ("pending", "sending")
+                        for a in actions if isinstance(a, dict)) else 0
+                    self._conn.execute(
+                        "UPDATE tickets SET outbound=?, outbound_pending=?, updated_at=? "
+                        "WHERE ticket_id=?",
+                        (json.dumps(actions, ensure_ascii=False), pending, _now(),
+                         ticket["ticket_id"]))
+                    return {"ticket_id": ticket["ticket_id"], "ticket": ticket,
+                            "action": dict(action)}
+                if changed:
+                    pending = 1 if any(
+                        str(a.get("status") or "") in ("pending", "sending")
+                        for a in actions if isinstance(a, dict)) else 0
+                    self._conn.execute(
+                        "UPDATE tickets SET outbound=?, outbound_pending=?, updated_at=? "
+                        "WHERE ticket_id=?",
+                        (json.dumps(actions, ensure_ascii=False), pending, _now(),
+                         ticket["ticket_id"]))
+        return None
+
+    def finish_ticket_outbound(self, ticket_id: str, action_id: str,
+                               **fields) -> Optional[dict]:
+        tid = str(ticket_id or "")
+        aid = str(action_id or "")
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM tickets WHERE ticket_id=?", (tid,)).fetchone()
+            if row is None:
+                return None
+            ticket = self._decode_ticket(dict(row))
+            actions = list(ticket.get("outbound") or [])
+            updated = None
+            for idx, action in enumerate(actions):
+                if not isinstance(action, dict):
+                    continue
+                if str(action.get("action_id") or "") == aid:
+                    action.update(fields)
+                    action["updated_at"] = _now()
+                    actions[idx] = action
+                    updated = dict(action)
+                    break
+            pending = 1 if any(
+                str(a.get("status") or "") in ("pending", "sending")
+                for a in actions if isinstance(a, dict)) else 0
+            self._conn.execute(
+                "UPDATE tickets SET outbound=?, outbound_pending=?, updated_at=? WHERE ticket_id=?",
+                (json.dumps(actions, ensure_ascii=False), pending, _now(), tid))
+        return updated
+
+    # ---------------- runner jobs ----------------
+    def enqueue_runner_job(self, job_id: str, dedupe_key: str, super_id: str,
+                           ticket_id: str, worker_id: str = "",
+                           reason: str = "worker_turn",
+                           payload: dict | None = None) -> bool:
+        now = _now()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO runner_jobs (job_id,dedupe_key,super_id,ticket_id,"
+                "worker_id,reason,payload,status,attempts,next_retry_at,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,'queued',0,0,?,?)",
+                (job_id, dedupe_key, super_id, ticket_id, worker_id or "",
+                 reason or "worker_turn",
+                 json.dumps(payload or {}, ensure_ascii=False), now, now))
+            return cur.rowcount > 0
+
+    def claim_due_runner_job(self, now: float | None = None) -> Optional[dict]:
+        now_ts = float(now if now is not None else __import__("time").time())
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM runner_jobs WHERE status='queued' AND next_retry_at<=? "
+                "ORDER BY created_at ASC, rowid ASC LIMIT 1", (now_ts,)).fetchone()
+            if row is None:
+                return None
+            job = dict(row)
+            try:
+                job["payload"] = json.loads(job.get("payload") or "{}")
+            except Exception:
+                job["payload"] = {}
+            self._conn.execute(
+                "UPDATE runner_jobs SET status='running', attempts=attempts+1, updated_at=? "
+                "WHERE job_id=?", (_now(), job["job_id"]))
+            job["attempts"] = int(job.get("attempts") or 0) + 1
+            return job
+
+    def finish_runner_job(self, job_id: str, status: str = "done",
+                          error: str = "", next_retry_at: float = 0.0) -> None:
+        with self._lock, self._conn:
+            if status == "queued":
+                self._conn.execute(
+                    "UPDATE runner_jobs SET status='queued', next_retry_at=?, last_error=?, "
+                    "updated_at=? WHERE job_id=?",
+                    (float(next_retry_at or 0), str(error or "")[:500], _now(), job_id))
+            else:
+                self._conn.execute(
+                    "UPDATE runner_jobs SET status=?, last_error=?, updated_at=? WHERE job_id=?",
+                    (status, str(error or "")[:500], _now(), job_id))
+
+    def get_runner_job(self, job_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM runner_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        job = dict(row)
+        try:
+            job["payload"] = json.loads(job.get("payload") or "{}")
+        except Exception:
+            job["payload"] = {}
+        return job
+
+    # ---------------- recent messages（未归属消息缓冲，供话题回溯） ----------------
+    def add_recent_message(self, message_id: str, super_id: str, chat_id: str,
+                           chat_name: str = "", from_id: str = "",
+                           sender: str = "", text: str = "", trigger: str = "",
+                           thread_id: str = "", reply_to_id: str = "",
+                           is_at_me: bool = False, is_urgent: bool = False,
+                           create_time: int = 0) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO topic_recent_messages (message_id,super_id,chat_id,"
+                "chat_name,from_id,sender,text,trigger,thread_id,reply_to_id,is_at_me,"
+                "is_urgent,create_time,received_at,status,topic_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'unassigned','')",
+                (str(message_id), super_id, chat_id or "", chat_name or "",
+                 from_id or "", sender or "", text or "", trigger or "",
+                 thread_id or "", reply_to_id or "", 1 if is_at_me else 0,
+                 1 if is_urgent else 0, int(create_time or 0), _now()))
+
+    def get_recent_message(self, message_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM topic_recent_messages WHERE message_id=?",
+                (str(message_id or ""),)).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_recent_messages(self, super_id: str, chat_id: str,
+                             status: str | None = "unassigned",
+                             limit: int = 200) -> list[dict]:
+        limit = max(1, min(int(limit or 200), 2000))
+        sql = ("SELECT * FROM topic_recent_messages WHERE super_id=? AND chat_id=?")
+        vals: list = [super_id, chat_id or ""]
+        if status:
+            sql += " AND status=?"
+            vals.append(status)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        vals.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, vals).fetchall()
+        out = [dict(r) for r in rows]
+        out.reverse()
+        return out
+
+    def claim_recent_message(self, message_id: str, topic_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE topic_recent_messages SET status='assigned', topic_id=?, "
+                "assigned_at=? WHERE message_id=? AND status='unassigned'",
+                (str(topic_id or ""), _now(), str(message_id or "")))
+            return cur.rowcount > 0
+
+    def prune_recent_messages(self, super_id: str | None = None,
+                              keep_per_chat: int = 200,
+                              retention_sec: float = 86400.0,
+                              max_total: int = 10000) -> int:
+        deleted = 0
+        cutoff = (datetime.now().timestamp() - float(retention_sec or 0.0))             if retention_sec and retention_sec > 0 else 0.0
+        with self._lock, self._conn:
+            if cutoff > 0:
+                cutoff_iso = datetime.fromtimestamp(cutoff).isoformat()
+                cur = self._conn.execute(
+                    "DELETE FROM topic_recent_messages WHERE received_at < ?",
+                    (cutoff_iso,))
+                deleted += cur.rowcount
+            # per-chat keep latest
+            chat_rows = self._conn.execute(
+                "SELECT super_id, chat_id, COUNT(*) c FROM topic_recent_messages "
+                + ("WHERE super_id=? " if super_id else "")
+                + "GROUP BY super_id, chat_id", ((super_id,) if super_id else ())).fetchall()
+            for row in chat_rows:
+                if int(row["c"]) <= int(keep_per_chat):
+                    continue
+                excess = int(row["c"]) - int(keep_per_chat)
+                cur = self._conn.execute(
+                    "DELETE FROM topic_recent_messages WHERE seq IN ("
+                    "SELECT seq FROM topic_recent_messages WHERE super_id=? AND chat_id=? "
+                    "ORDER BY seq ASC LIMIT ?)",
+                    (row["super_id"], row["chat_id"], excess))
+                deleted += cur.rowcount
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) FROM topic_recent_messages").fetchone()[0])
+            if total > int(max_total or 10000):
+                cur = self._conn.execute(
+                    "DELETE FROM topic_recent_messages WHERE seq IN ("
+                    "SELECT seq FROM topic_recent_messages ORDER BY seq ASC LIMIT ?)",
+                    (total - int(max_total),))
+                deleted += cur.rowcount
+        return deleted
+
+    def update_message_seen_owner(self, message_id: str, topic_id: str,
+                                  action: str) -> None:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE topic_seen SET topic_id=?, action=? WHERE message_id=?",
+                (topic_id or "", action or "", str(message_id or "")))
+            if cur.rowcount == 0:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO topic_seen (message_id,super_id,topic_id,action,"
+                    "created_at) VALUES (?,?,?,?,?)",
+                    (str(message_id or ""), "", topic_id or "", action or "", _now()))
 
     def delete_worker(self, worker_id: str) -> None:
         with self._lock, self._conn:

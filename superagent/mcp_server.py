@@ -334,6 +334,29 @@ def route_thread_message(thread_id: str, external_msg_id: str, ticket_id: str = 
 
 
 @mcp.tool()
+def add_ticket_outbound(ticket_id: str, kind: str, text: str = "", markdown: str = "",
+                        chat_id: str = "", open_chat_id: str = "", user_id: str = "",
+                        chat_name: str = "", thread_id: str = "", message_id: str = "",
+                        open_message_id: str = "", reply_in_thread: bool = False) -> str:
+    """给工单写入一条飞书外发动作（由飞书适配器轮询发送）：
+    kind=reply_other 回复来源群/其他用户；kind=notify_user 通知用户本人（飞书）；kind=ask_user 向用户征求建议/确认。
+    默认目标取工单来源话题；也可显式指定 chat_id/open_chat_id/user_id/open_message_id 等。"""
+    target = {}
+    for key, val in (("chat_id", chat_id), ("open_chat_id", open_chat_id),
+                     ("user_id", user_id), ("chat_name", chat_name),
+                     ("thread_id", thread_id), ("message_id", message_id),
+                     ("open_message_id", open_message_id)):
+        if val:
+            target[key] = val
+    if reply_in_thread:
+        target["reply_in_thread"] = True
+    return json.dumps(_request(
+        "POST", f"/api/tickets/{quote(str(ticket_id or ''), safe='')}/outbound",
+        {"kind": kind, "text": text, "markdown": markdown, "target": target}),
+        ensure_ascii=False)
+
+
+@mcp.tool()
 def continue_worker(worker_id: str, prompt: str = "") -> str:
     """让已有 worker 会话继续一轮（追问/补充要求）。prompt 留空时自动投递工单 pending inputs。"""
     return json.dumps(_request("POST", f"/api/workers/{worker_id}/continue",

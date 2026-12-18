@@ -18,6 +18,7 @@ if ROOT not in sys.path:
 from superagent.config import Config
 from superagent.http_api import create_server
 from superagent.service import SuperagentService
+from superagent.adapters import is_outbound_echo
 from superagent.store import Store
 from superagent import transcript as transcript_mod
 
@@ -67,6 +68,8 @@ def _make_service(tmp_path, monkeypatch, **overrides):
         dispatcher_enabled=False,
         router_agent_enabled=False,
         topic_agent_enabled=False,
+        runner_enabled=False,
+        outbound_enabled=False,
     )
     kwargs.update(overrides)
     cfg = Config.from_env(**kwargs)
@@ -2647,7 +2650,7 @@ def test_feishu_topic_triggers_and_same_topic_aggregation(tmp_path, monkeypatch)
 def test_topic_cleanup_deletes_closed_ticket_and_overflow_oldest(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
-        topic_agent_enabled=False)
+        topic_agent_enabled=False, topic_resolved_retention_sec=0.0)
     try:
         sid = sup["super_id"]
         done_ticket = svc.create_ticket(sid, title="已完成", dispatch_policy="manual")
@@ -2915,5 +2918,265 @@ def test_router_unknown_event_notifies_superagent(tmp_path, monkeypatch):
         assert len(events) == 1 and events[0]["type"] == "router_unknown_event"
         assert "未知事件内容" in events[0]["summary"]
         assert _router_queue(svc) == []
+    finally:
+        svc.close()
+
+
+def test_runner_manages_worker_push_then_writes_ticket_and_notifies_superagent(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        runner_enabled=True, runner_poll_interval_sec=3600.0)
+    try:
+        sid = sup["super_id"]
+        ticket = svc.create_ticket(sid, title="问答任务", instructions="回答 A",
+                                   dispatch_policy="manual")
+        tid = ticket["ticket_id"]
+        svc.store.create_worker(
+            "w-run1", sid, "问答任务", "请回答 A", "fake", str(tmp_path),
+            conversation_id="conv-r1", status="completed", ticket_id=tid)
+        svc.store.update_ticket(tid, status="working", active_worker_id="w-run1")
+        svc._on_worker_finalized("w-run1", "completed", "初始答案片段", "", "ref1")
+        assert svc.get_ticket(tid)["status"] == "working"
+        assert not [e for e in svc.list_events(sid) if e["type"] == "worker_completed"]
+
+        responses = [
+            json.dumps({"action": "continue", "message": "请补充关键结论"}),
+            json.dumps({"action": "done", "summary": "答案已完整",
+                        "deliverables": [{"type": "answer", "summary": "结论 A"}]}),
+        ]
+        calls = []
+
+        def fake_runner(ticket_obj, prompt):
+            calls.append(prompt)
+            return {"result": responses.pop(0)}
+
+        continued = []
+        monkeypatch.setattr(svc, "_invoke_runner_agent", fake_runner)
+        monkeypatch.setattr(svc, "continue_worker",
+                            lambda wid, prompt="": (continued.append((wid, prompt)) or
+                                                    {"ok": True, "worker_id": wid}))
+        res1 = svc.process_runner_once()
+        assert res1["processed"] and res1["action"] == "continue", res1
+        assert continued == [("w-run1", "请补充关键结论")]
+        assert svc.get_ticket(tid)["runner_pushes"] == 1
+        assert not [e for e in svc.list_events(sid) if e["type"] == "ticket_completed"]
+        assert "Worker 最近输出" in calls[0]
+
+        svc._on_worker_finalized("w-run1", "completed", "补充后的完整答案", "", "ref2")
+        res2 = svc.process_runner_once()
+        assert res2["processed"] and res2["action"] == "done", res2
+        ticket_after = svc.get_ticket(tid)
+        assert ticket_after["status"] == "ready"
+        assert ticket_after["waiting_on"] == "superagent"
+        assert any(d.get("type") == "result" and "答案已完整" in (d.get("summary") or "")
+                   for d in ticket_after["deliverables"])
+        events = svc.list_events(sid)
+        completed = [e for e in events if e["type"] == "ticket_completed"]
+        assert len(completed) == 1
+        assert completed[0]["payload"]["ticket_id"] == tid
+        assert "答案已完整" in completed[0]["payload"]["summary"]
+        assert not [e for e in events if e["type"] == "worker_completed"]
+    finally:
+        svc.close()
+
+
+def _write_fake_send_cli(tmp_path, monkeypatch, log_name="send_log.jsonl"):
+    script = tmp_path / "fake_lark_send.py"
+    log_path = tmp_path / log_name
+    lines = [
+        "import json, os, sys",
+        "args = sys.argv[1:]",
+        "with open(os.environ['FAKE_SEND_LOG'], 'a', encoding='utf-8') as f:",
+        "    f.write(json.dumps(args, ensure_ascii=False))",
+        "    f.write(chr(10))",
+        "if os.environ.get('FAKE_SEND_FAIL') == '1':",
+        "    print('send failed', file=sys.stderr)",
+        "    sys.exit(2)",
+        "print(json.dumps({'ok': True, 'data': {'message_id': 'om_fake_1'}}))",
+    ]
+    script.write_text("\n".join(lines), encoding="utf-8")
+    monkeypatch.setenv("FAKE_SEND_LOG", str(log_path))
+    return json.dumps([sys.executable, str(script)]), log_path
+
+
+
+def test_ticket_outbound_actions_sent_by_feishu_adapter(tmp_path, monkeypatch):
+    send_cli, log_path = _write_fake_send_cli(tmp_path, monkeypatch)
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        outbound_enabled=True, feishu_send_cli=send_cli)
+    try:
+        sid = sup["super_id"]
+        svc.cfg.feishu_owner_chat_id = "oc_owner"
+        monkeypatch.setenv("SUPERAGENT_FEISHU_CHAT_MAP", json.dumps({"7526": "oc_test"}))
+        th = svc.register_thread(
+            sid, "feishu", "tp-out", title="测试群",
+            channel_ref={"chat_id": "7526", "chat_name": "测试群",
+                         "message_id": "m-origin"})
+        ticket = svc.create_ticket(sid, title="回复工单", dispatch_policy="manual",
+                                   thread_id=th["thread_id"])
+        tid = ticket["ticket_id"]
+        svc.store.update_ticket(tid, reply_target={
+            "chat_id": "7526", "chat_name": "测试群", "message_id": "m-origin"})
+        r1 = svc.create_ticket_outbound(tid, "reply_other", "答案在这里")
+        assert r1["action"]["target"]["chat_id"] == "7526"
+        r2 = svc.create_ticket_outbound(tid, "notify_user", "请查看处理结果")
+        assert r2["action"]["target"]["open_chat_id"] == "oc_owner"
+        stats = svc.process_outbound_once()
+        assert stats["sent"] == 2 and not stats["errors"], stats
+        lines = [json.loads(x) for x in
+                 log_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        assert len(lines) == 2
+        assert "--chat-id" in lines[0] and "oc_test" in lines[0]
+        assert "答案在这里" in lines[0]
+        assert "--chat-id" in lines[1] and "oc_owner" in lines[1]
+        ticket_after = svc.get_ticket(tid)
+        assert ticket_after["outbound_pending"] == 0
+        assert all(a["status"] == "sent" and a["provider_message_id"] == "om_fake_1"
+                   for a in ticket_after["outbound"])
+        assert any(h["kind"] == "outbound_sent" for h in ticket_after["history"])
+        assert is_outbound_echo(svc, "答案在这里")
+
+        monkeypatch.setenv("FAKE_SEND_FAIL", "1")
+        svc.cfg.outbound_max_attempts = 1
+        svc.create_ticket_outbound(tid, "ask_user", "需要你确认一下")
+        stats2 = svc.process_outbound_once()
+        assert stats2["dead"] == 1, stats2
+        dead_events = [e for e in svc.list_events(sid) if e["type"] == "outbound_dead"]
+        assert len(dead_events) == 1
+        assert svc.get_ticket(tid)["outbound"][-1]["status"] == "dead"
+    finally:
+        svc.close()
+
+
+def test_topic_retention_and_resume_original_worker_on_new_input(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=False, runner_enabled=True,
+        runner_poll_interval_sec=3600.0,
+        adapter_aggregate_window_sec=0.0, topic_resolved_retention_sec=3600.0)
+    try:
+        sid = sup["super_id"]
+        th = svc.register_thread(sid, "feishu", "tp-reopen", title="续聊话题")
+        ticket = svc.create_ticket(sid, title="原任务", dispatch_policy="manual",
+                                   thread_id=th["thread_id"])
+        tid = ticket["ticket_id"]
+        svc.store.create_worker(
+            "w-re1", sid, "原任务", "prompt", "fake", str(tmp_path),
+            conversation_id="conv-re1", status="completed", ticket_id=tid)
+        svc.store.create_topic("tp-reopen", sid, chat_id="c9", chat_name="群",
+                               title="续聊话题", status="handed")
+        svc.store.update_topic("tp-reopen", ticket_id=tid, thread_ref_id=th["thread_id"])
+        svc.store.add_topic_message("tp-reopen", "old-m", sender="alice",
+                                    text="旧消息", dispatched=True)
+        svc.store.update_ticket(tid, status="done", closed_at="2026-12-18T10:00:00")
+
+        # 已完成工单的话题在保留期内不删
+        res = svc.cleanup_topics(sid)
+        assert res["closed_ticket"] == 0 and res["retained_closed"] == 1, res
+        assert svc.store.get_topic("tp-reopen") is not None
+
+        svc.store.add_topic_message("tp-reopen", "new-m", sender="alice",
+                                    text="继续问一下", trigger="at_me",
+                                    dispatched=False)
+        svc.store.update_topic("tp-reopen", status="active",
+                               last_active_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        monkeypatch.setattr(svc, "process_runner_once",
+                            lambda now=None: {"processed": False, "reason": "test"})
+        flush = svc.flush_topic_handoffs(sid)
+        assert flush["handed"] == 1, flush
+        proc = svc.process_topic_router_once()
+        assert proc["processed"] and proc["mode"] == "deterministic", proc
+        ticket_after = svc.get_ticket(tid)
+        assert ticket_after["status"] == "working"
+        assert ticket_after["waiting_on"] == "runner"
+        assert "继续问一下" in {i["text"] for i in ticket_after["inputs"]}
+        job = svc.store.claim_due_runner_job(now=time.time() + 5)
+        assert job is not None
+        assert job["reason"] == "thread_input" and job["worker_id"] == "w-re1"
+        assert job["ticket_id"] == tid
+    finally:
+        svc.close()
+
+
+def test_cleanup_keeps_topic_while_outbound_pending(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=False, outbound_enabled=True,
+        topic_resolved_retention_sec=0.0)
+    try:
+        sid = sup["super_id"]
+        ticket = svc.create_ticket(sid, title="待发工单", dispatch_policy="manual")
+        tid = ticket["ticket_id"]
+        svc.store.update_ticket(tid, status="done", closed_at="2020-01-01T00:00:00")
+        svc.store.create_topic("tp-wait-out", sid, chat_id="c1", title="待发话题")
+        svc.store.update_topic("tp-wait-out", ticket_id=tid)
+        svc.create_ticket_outbound(tid, "reply_other", "回复内容",
+                                   target={"open_chat_id": "oc_x"})
+        res = svc.cleanup_topics(sid)
+        assert res["closed_ticket"] == 0 and res["retained_closed"] == 1, res
+        assert svc.store.get_topic("tp-wait-out") is not None
+    finally:
+        svc.close()
+
+
+def test_topic_backfill_prior_same_sender_messages_into_new_topic(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=False, topic_backfill_enabled=True,
+        topic_backfill_window_sec=7200.0, topic_backfill_gap_sec=1800.0)
+    try:
+        sid = sup["super_id"]
+        base = time.time() - 1000.0
+
+        def msg(mid, sender, text, trigger="", ct=0):
+            return {"message_id": mid, "chat_id": "g1", "chat_name": "研发群",
+                    "sender": sender, "from_id": sender, "text": text,
+                    "trigger": trigger, "create_time": ct, "chat_type": 2}
+
+        for mid, text in (("b1", "先同步下背景"), ("b2", "现在有个问题"),
+                          ("b3", "具体情况是这样的")):
+            res = svc.process_topic_messages(sid, [msg(mid, "alice", text)], now=base)
+            assert res["ignored"] == 1, res
+        anchor = msg("a1", "alice", "@我 帮我看下刚才的问题", trigger="at_me",
+                     ct=int(base + 10))
+        res2 = svc.process_topic_messages(sid, [anchor], now=base + 10)
+        assert res2["created"] == 1 and res2["backfilled"] == 3, res2
+        topic = _all_topics(svc, sid)[0]
+        assert topic["title"]
+        msgs = svc.store.list_topic_messages(topic["topic_id"])
+        assert [m["message_id"] for m in msgs] == ["b1", "b2", "b3", "a1"]
+        for mid in ("b1", "b2", "b3"):
+            row = svc.store.get_recent_message(mid)
+            assert row["status"] == "assigned" and row["topic_id"] == topic["topic_id"]
+        assert not svc.store.get_recent_message("b1")["status"] == "unassigned"
+    finally:
+        svc.close()
+
+
+def test_topic_backfill_llm_explicit_ids(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=True, topic_backfill_enabled=True)
+    try:
+        sid = sup["super_id"]
+        base = time.time() - 500.0
+        svc.process_topic_messages(sid, [{
+            "message_id": "b1", "chat_id": "g1", "chat_name": "研发群",
+            "sender": "bob", "from_id": "bob", "text": "这是前提背景",
+            "trigger": "", "create_time": int(base), "chat_type": 2}], now=base)
+        monkeypatch.setattr(svc, "_run_topic_agent", lambda super_id, messages, candidates: {
+            "a1": {"action": "new", "title": "带上下文的话题", "summary": "摘要",
+                   "backfill_message_ids": ["b1", "missing-id"]}})
+        res = svc.process_topic_messages(sid, [{
+            "message_id": "a1", "chat_id": "g1", "chat_name": "研发群",
+            "sender": "alice", "from_id": "alice", "text": "接着这个说",
+            "trigger": "at_me", "create_time": int(base + 5), "chat_type": 2}],
+            now=base + 5)
+        assert res["created"] == 1 and res["backfilled"] == 1, res
+        topic = _all_topics(svc, sid)[0]
+        assert [m["message_id"] for m in
+                svc.store.list_topic_messages(topic["topic_id"])] == ["b1", "a1"]
+        assert svc.store.get_recent_message("b1")["status"] == "assigned"
     finally:
         svc.close()

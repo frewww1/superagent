@@ -246,6 +246,20 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     ticket_id=parts[2], prompt=str(body.get("prompt") or ""),
                     worker_id=str(body.get("worker_id") or ""))
                 return 200, {"ok": True, "ticket": ticket}
+            if method == "POST" and len(parts) == 4 and parts[3] == "outbound":
+                target = body.get("target") if isinstance(body.get("target"), dict) else {}
+                if not target:
+                    for key in ("channel", "chat_id", "open_chat_id", "user_id",
+                                "chat_name", "thread_id", "message_id",
+                                "open_message_id", "reply_in_thread", "topic_key"):
+                        if body.get(key) not in (None, ""):
+                            target[key] = body.get(key)
+                result = svc.create_ticket_outbound(
+                    parts[2], str(body.get("kind") or ""),
+                    text=str(body.get("text") or ""),
+                    markdown=str(body.get("markdown") or ""),
+                    target=target)
+                return 200, result
 
         if len(parts) >= 2 and parts[:2] == ["api", "workers"]:
             if method == "GET" and len(parts) == 2:

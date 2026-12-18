@@ -110,6 +110,212 @@ def _split_matcher_list(raw, lower: bool = False) -> list[str]:
     return out
 
 
+def _echo_hash(text: str) -> str:
+    norm = " ".join(str(text or "").split())
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()
+
+
+def _echo_items(store) -> dict:
+    state = store.get_adapter_state("outbound", "echo")
+    if not isinstance(state, dict):
+        return {}
+    items = state.get("items")
+    return dict(items) if isinstance(items, dict) else {}
+
+
+def record_outbound_echo(store, text: str, cfg) -> None:
+    if not str(text or "").strip():
+        return
+    ttl = float(getattr(cfg, "outbound_echo_ttl_sec", 600.0) or 600.0)
+    now = time.time()
+    items = {k: v for k, v in _echo_items(store).items()
+             if float(v or 0) > now}
+    items[_echo_hash(text)] = now + ttl
+    if len(items) > 500:
+        keep = sorted(items.items(), key=lambda kv: float(kv[1] or 0))[-500:]
+        items = dict(keep)
+    store.set_adapter_state("outbound", "echo", {"items": items})
+
+
+def is_outbound_echo(service, text: str) -> bool:
+    try:
+        items = _echo_items(service.store)
+    except Exception:
+        return False
+    exp = float(items.get(_echo_hash(text)) or 0)
+    return exp > time.time()
+
+
+def _load_chat_map(service, cfg, force: bool = False) -> dict:
+    store = service.store
+    state = store.get_adapter_state("outbound", "chat_map")
+    now = time.time()
+    if (isinstance(state, dict) and not force
+            and now - float(state.get("updated_at") or 0) < 600.0):
+        return state
+    by_id: dict[str, str] = {}
+    by_name: dict[str, list[str]] = {}
+    try:
+        data = _run_cli(
+            getattr(cfg, "feishu_adapter_cli", "larkbridge") or "larkbridge",
+            ["chats", "--json"], timeout=30)
+        items = data.get("items") or data.get("chats") or []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            local = str(item.get("chatId") or item.get("chat_id") or "").strip()
+            open_id = str(item.get("openChatId") or item.get("open_chat_id") or "").strip()
+            name = str(item.get("name") or item.get("chatName") or "").strip()
+            if local and open_id:
+                by_id[local] = open_id
+            if name and open_id:
+                by_name.setdefault(name, []).append(open_id)
+    except Exception as e:
+        logger.debug("load chat map failed: %s", e)
+    name_map = {name: ids[0] for name, ids in by_name.items() if len(set(ids)) == 1}
+    state = {"updated_at": now, "by_chat_id": by_id, "by_name": name_map}
+    try:
+        store.set_adapter_state("outbound", "chat_map", state)
+    except Exception:
+        pass
+    return state
+
+
+def _extract_provider_message_id(data) -> str:
+    if isinstance(data, dict):
+        for key in ("message_id", "messageId", "msg_id", "msgId"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for val in data.values():
+            found = _extract_provider_message_id(val)
+            if found:
+                return found
+    elif isinstance(data, list):
+        for item in data:
+            found = _extract_provider_message_id(item)
+            if found:
+                return found
+    return ""
+
+
+def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
+    target = action.get("target") if isinstance(action.get("target"), dict) else {}
+    kind = str(action.get("kind") or "")
+    open_chat = str(target.get("open_chat_id") or "").strip()
+    user_id = str(target.get("user_id") or "").strip()
+    local_chat = str(target.get("chat_id") or "").strip()
+    chat_name = str(target.get("chat_name") or "").strip()
+    open_message = str(target.get("open_message_id") or "").strip()
+    env_map: dict = {}
+    raw_map = os.environ.get("SUPERAGENT_FEISHU_CHAT_MAP", "").strip()
+    if raw_map:
+        try:
+            parsed = json.loads(raw_map)
+            if isinstance(parsed, dict):
+                env_map = parsed
+        except Exception:
+            env_map = {}
+    if not open_chat and local_chat:
+        open_chat = str(env_map.get(local_chat) or "").strip()
+    if not open_chat and chat_name:
+        open_chat = str(env_map.get(chat_name) or "").strip()
+    if not open_chat and not user_id:
+        cmap = _load_chat_map(service, cfg)
+        if local_chat:
+            open_chat = str((cmap.get("by_chat_id") or {}).get(local_chat) or "").strip()
+        if not open_chat and chat_name:
+            open_chat = str((cmap.get("by_name") or {}).get(chat_name) or "").strip()
+    if kind == "notify_user":
+        if not open_chat and not user_id:
+            open_chat = str(getattr(cfg, "feishu_owner_chat_id", "") or "").strip()
+            user_id = str(getattr(cfg, "feishu_owner_open_id", "") or "").strip()
+    text = str(action.get("text") or "")
+    markdown = str(action.get("markdown") or "")
+    content = markdown or text
+    flag = "--markdown" if markdown else "--text"
+    cli = str(getattr(cfg, "feishu_send_cli", "larkcli-plus") or "larkcli-plus")
+    args: list[str] = []
+    if open_message:
+        args = ["im", "+messages-reply", "--message-id", open_message, flag, content]
+        if target.get("reply_in_thread"):
+            args.append("--reply-in-thread")
+    else:
+        if not open_chat and not user_id:
+            raise AdapterError("missing feishu send target (open_chat_id/user_id)")
+        args = ["im", "+messages-send"]
+        if open_chat:
+            args += ["--chat-id", open_chat]
+        else:
+            args += ["--user-id", user_id]
+        args += [flag, content]
+    idem = str(action.get("idempotency_key") or "").strip()
+    if idem:
+        args += ["--idempotency-key", idem]
+    return _run_cli(cli, args, timeout=30)
+
+
+def process_outbound_once(service, cfg, now: float | None = None) -> dict:
+    """飞书适配器出站轮询：消费工单上的 pending 外发动作，发送并回写状态。"""
+    stats = {"sent": 0, "failed": 0, "dead": 0, "cancelled": 0, "errors": []}
+    if not getattr(cfg, "outbound_enabled", True):
+        return stats
+    now_ts = float(now if now is not None else time.time())
+    max_attempts = max(1, int(getattr(cfg, "outbound_max_attempts", 5) or 5))
+    store = service.store
+    for _ in range(20):
+        claim = store.claim_due_ticket_outbound(now_ts, lease_sec=60.0)
+        if not claim:
+            break
+        tid = str(claim.get("ticket_id") or "")
+        ticket = claim.get("ticket") or {}
+        action = claim.get("action") or {}
+        aid = str(action.get("action_id") or "")
+        if str(ticket.get("status") or "") == "cancelled":
+            store.finish_ticket_outbound(tid, aid, status="cancelled",
+                                         last_error="ticket cancelled", lease_until=0)
+            stats["cancelled"] += 1
+            continue
+        try:
+            data = _send_outbound_action(service, ticket, action, cfg)
+        except Exception as e:
+            err = str(e)
+            attempts = int(action.get("attempts") or 1)
+            if attempts >= max_attempts:
+                store.finish_ticket_outbound(tid, aid, status="dead",
+                                             last_error=err[:500], lease_until=0)
+                store.add_ticket_history(tid, "outbound_dead",
+                                         f"{action.get('kind')} dead: {err[:300]}")
+                store.add_event(
+                    str(ticket.get("super_id") or ""), None, "outbound_dead",
+                    f"飞书外发失败（工单 {tid}）：{err[:300]}",
+                    {"ticket_id": tid, "action_id": aid,
+                     "kind": action.get("kind"), "error": err[:500]})
+                stats["dead"] += 1
+            else:
+                backoff = min(300.0, 10.0 * (2 ** min(attempts - 1, 4)))
+                store.finish_ticket_outbound(
+                    tid, aid, status="pending", next_retry_at=now_ts + backoff,
+                    lease_until=0, last_error=err[:500])
+                store.add_ticket_history(
+                    tid, "outbound_failed",
+                    f"{action.get('kind')} attempt {attempts}: {err[:300]}")
+                stats["failed"] += 1
+            stats["errors"].append({"ticket_id": tid, "action_id": aid, "error": err[:300]})
+            continue
+        msg_id = _extract_provider_message_id(data)
+        store.finish_ticket_outbound(
+            tid, aid, status="sent", provider_message_id=msg_id,
+            lease_until=0, last_error="",
+            sent_at=_iso_local(datetime.now().astimezone()))
+        echo_text = str(action.get("text") or action.get("markdown") or "")
+        record_outbound_echo(store, echo_text, cfg)
+        store.add_ticket_history(tid, "outbound_sent",
+                                 f"{action.get('kind')} msg={msg_id}")
+        stats["sent"] += 1
+    return stats
+
+
 class FeishuWorkHubAdapter:
     """飞书适配器（取数/过滤/协议解析）：把新消息交给 Topic 层做话题归属管理。
 
@@ -224,6 +430,8 @@ class FeishuWorkHubAdapter:
             chat_type = 2
         is_dm = chat_type == 1
         is_self = bool(self._self_id and from_id == self._self_id)
+        if is_self and is_outbound_echo(self.service, text):
+            return None
         has_mention = self._has_mention(item, text)
         if is_self and not is_dm and not has_mention and self.ignore_self:
             return None
@@ -598,4 +806,20 @@ def start_adapter_threads(service) -> list:
                         default_interval, min_interval, attr_name)
         if t is not None:
             threads.append(t)
+    if getattr(cfg, "feishu_adapter_enabled", False) and getattr(cfg, "outbound_enabled", True):
+        def _outbound_loop():
+            interval = max(0.05, float(
+                getattr(cfg, "outbound_poll_interval_sec", 2.0) or 2.0))
+            while not service._stop_event.is_set():
+                try:
+                    process_outbound_once(service, cfg)
+                except Exception:
+                    logger.exception("feishu outbound tick failed")
+                if service._stop_event.is_set():
+                    break
+                service._stop_event.wait(interval)
+        t_out = threading.Thread(target=_outbound_loop, daemon=True,
+                                 name="adapter-feishu-outbound")
+        t_out.start()
+        threads.append(t_out)
     return threads
