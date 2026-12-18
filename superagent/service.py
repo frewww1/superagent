@@ -2228,17 +2228,24 @@ class SuperagentService:
     _TOPIC_AGENT_ADAPTER = "topic_agent"
     _TOPIC_AGENT_SESSION_KEY = "session"
     _TOPIC_AGENT_CLEANUP_KEY = "last_cleanup_at"
-    _TOPIC_AGENT_RULES_VERSION = 3
+    _TOPIC_AGENT_RULES_VERSION = 4
 
-    _TOPIC_AGENT_RULES = """你是后台独立的 Topic Agent，负责飞书消息的话题归属管理。对输入中的每条消息给出三选一判定：
-1. merge：属于某个已有候选话题（可跨私聊/群/不同会话来源，只要内容属于同一话题；不要因为消息来自不同群或私聊就把同一件事拆成两个话题）；只能选候选列表里已有的 topic_id；
-2. new：不属于已有话题，但确实开启了一个新话题（私聊、@我、我@别人、紧急消息，或明确提出新需求/新问题；普通群闲聊/通知/刷屏不要新建）；
-3. ignore：无意义闲聊、通知、刷屏或与已有话题无关且不构成新话题。
-回溯（backfill）：如果输入提供了 backfill_candidates_by_chat（同群之前未被归属的消息），当 action=new（或 merge）时，可以附带 backfill_message_ids 数组，从中选择构成前因/上下文的更早消息 id（按时间顺序），让话题从完整上下文开始；不要选无关闲聊/已属于其他话题的消息；没有合适填 []。
-要求：同一话题的追问/补充必须 merge（即使发生在另一个会话/群里）；不要把两条无关话题硬并；不确定时 ignore 或 merge 最相关候选。
+    _TOPIC_AGENT_RULES = """你是后台独立的 Topic Agent，负责飞书消息的话题归属判定。输入是一批飞书消息，已按会话整理为 conversation_contexts（每个会话包含本批 messages 和同会话更早的 earlier_unassigned_messages），并给出全局 candidate_topics（可跨会话的已有话题）。
+核心原则：是否新话题要判断「消息所在的上下文合起来是否构成一个值得跟进的新话题」，不能逐条看，也不能只凭是否私聊、@我、我@别人或紧急。
+话题定义：上下文里明确出现一个需要我（或我的助手）了解、跟进、处理或答复的诉求/问题/任务/事项，并具备可理解的前因后果；或是对某个已有候选话题的延续。
+判定规则：
+1. merge：属于某个已有候选话题（可跨私聊/群/来源，只要内容确实是同一件事）；topic_id 只能选 candidate_topics 中已有 topic_id，或本批 action=new 锚点的 "pending:<锚点 message_id>"（同一件事跨会话也可合并，但不要跨会话硬并无关消息）。
+2. new：该会话的上下文合起来确实构成一个新话题。
+   - 同一会话上下文里多条消息合起来是同一个新话题时，只选一条最能代表该诉求/触发跟进的锚点消息输出 new；同批其余属于该话题的消息输出 merge 到 "pending:<锚点 message_id>"；更早的上下文消息放进锚点 new 的 backfill_message_ids（只能选同会话 earlier_unassigned_messages 中的消息）。绝不允许同一上下文拆出多个 new。
+   - 同一会话确实存在两件互不相关、各自完整的新诉求时才分别 new，且每件仍只选一个锚点；判断不了是否算一个新话题时 ignore，不要 new。
+   - 群内其他人的普通聊天、通知、状态同步、文档分享、转述他人反馈/数值讨论等，只要上下文里没有形成明确需要我处理或答复的诉求，一律 ignore（或归入相关已有话题）；不要因为出现“需求/问题/方案/反馈/bug”等词就 new。
+   - trigger（dm/at_me/self_at/urgent）只是线索不是判据：私聊、@我、我@别人、紧急消息如果只是闲聊、附和、通知或已有话题内的内容，应 ignore 或 merge；不带 trigger 的消息如果与该会话上下文合起来清晰构成一个新话题，可以参与该话题（作为锚点或 pending merge），但不要给每条普通群消息各建话题。
+3. ignore：无意义闲聊、通知、刷屏、他人之间与我没有明确处理关系的讨论，或与已有话题无关且不构成新话题的消息。
+回溯（backfill）：仅 action=new 或 merge 时可附加 backfill_message_ids，只能选同会话 earlier_unassigned_messages 中构成前因/上下文的更早消息（按时间顺序），不要选无关闲聊/已属于其他话题的消息；没有合适填 []。
 不要调用任何工具，只输出严格 JSON（不要 markdown 代码块、不要额外说明）：
 {"decisions":[
-  {"message_id":"...","action":"merge","topic_id":"...","backfill_message_ids":["..."]},
+  {"message_id":"...","action":"merge","topic_id":"tp-...","backfill_message_ids":["..."]},
+  {"message_id":"...","action":"merge","topic_id":"pending:m-anchor"},
   {"message_id":"...","action":"new","title":"...","summary":"...","backfill_message_ids":["..."]},
   {"message_id":"...","action":"ignore"}
 ]}
@@ -2267,7 +2274,6 @@ class SuperagentService:
             msgs.append(raw)
         stats["received"] = len(msgs)
         stats["backfilled"] = 0
-        self._record_recent_messages(sid, msgs)
         explicit_map: dict[str, dict] = {}
         pending: list[dict] = []
         for msg in msgs:
@@ -2293,9 +2299,64 @@ class SuperagentService:
                 decisions = self._fallback_topic_decisions(chunk, {}, now_ts)
             if isinstance(decisions, dict):
                 decisions_all.update(decisions)
+        self._coalesce_topic_new_decisions(msgs, decisions_all)
+        self._record_recent_messages(sid, msgs)
+        batch_ids = {str(m.get("message_id") or "") for m in msgs}
         pending_new_topics: dict[str, str] = {}
+        handled: set[str] = set()
         for msg in msgs:
             mid = str(msg.get("message_id") or "")
+            if mid in handled:
+                continue
+            decision = decisions_all.get(mid)
+            if not isinstance(decision, dict):
+                continue
+            if str(decision.get("action") or "").strip().lower() != "new":
+                continue
+            try:
+                members = []
+                for other in msgs:
+                    other_id = str(other.get("message_id") or "")
+                    if other_id == mid or other_id in handled or other_id in explicit_map:
+                        continue
+                    other_decision = decisions_all.get(other_id)
+                    if not isinstance(other_decision, dict):
+                        continue
+                    if str(other_decision.get("action") or "").strip().lower() != "merge":
+                        continue
+                    if str(other_decision.get("topic_id") or "") != f"pending:{mid}":
+                        continue
+                    members.append(other)
+                member_ids = {str(m.get("message_id") or "") for m in members}
+                ordered_batch = [
+                    m for m in msgs
+                    if str(m.get("message_id") or "") == mid
+                    or str(m.get("message_id") or "") in member_ids]
+                backfill_rows = self._resolve_backfill_messages(
+                    sid, msg, decision, exclude_ids=batch_ids)
+                topic = self._create_topic_from_message(
+                    sid, msg, decision, now_ts, backfill_rows=backfill_rows,
+                    batch_msgs=ordered_batch)
+                topic_id = str(topic["topic_id"])
+                pending_new_topics[mid] = topic_id
+                self.store.claim_recent_message(mid, topic_id)
+                self.store.mark_message_seen(mid, sid, topic_id, "new")
+                stats["created"] += 1
+                stats["backfilled"] += len(backfill_rows)
+                handled.add(mid)
+                for member in members:
+                    member_id = str(member.get("message_id") or "")
+                    self.store.claim_recent_message(member_id, topic_id)
+                    self.store.mark_message_seen(member_id, sid, topic_id, "merge")
+                    stats["merged"] += 1
+                    handled.add(member_id)
+            except Exception as e:
+                stats["errors"].append({"message_id": mid, "stage": "apply", "error": str(e)})
+                logger.warning("topic apply failed (%s): %s", mid, e)
+        for msg in msgs:
+            mid = str(msg.get("message_id") or "")
+            if mid in handled:
+                continue
             try:
                 if mid in explicit_map:
                     topic = explicit_map[mid]
@@ -2308,13 +2369,17 @@ class SuperagentService:
                 if not isinstance(decision, dict):
                     decision = {"action": "ignore"}
                 action = str(decision.get("action") or "ignore").strip().lower()
+                if action == "new":
+                    continue
                 if action == "merge":
                     topic_id = str(decision.get("topic_id") or "")
                     if topic_id.startswith("pending:"):
-                        topic_id = pending_new_topics.get(topic_id.split(":", 1)[1], "")
+                        anchor_id = topic_id.split(":", 1)[1]
+                        topic_id = pending_new_topics.get(anchor_id, "")
                     topic = self.store.get_topic(topic_id) if topic_id else None
                     if topic and topic.get("super_id") == sid:
-                        backfill_rows = self._resolve_backfill_messages(sid, msg, decision)
+                        backfill_rows = self._resolve_backfill_messages(
+                            sid, msg, decision, exclude_ids=batch_ids)
                         self._merge_message_into_topic(
                             topic, msg, now_ts, summary=decision.get("summary"),
                             backfill_rows=backfill_rows)
@@ -2324,16 +2389,6 @@ class SuperagentService:
                         stats["backfilled"] += len(backfill_rows)
                         continue
                     action = "ignore"
-                if action == "new":
-                    backfill_rows = self._resolve_backfill_messages(sid, msg, decision)
-                    topic = self._create_topic_from_message(
-                        sid, msg, decision, now_ts, backfill_rows=backfill_rows)
-                    self.store.claim_recent_message(mid, str(topic["topic_id"]))
-                    pending_new_topics[mid] = str(topic["topic_id"])
-                    self.store.mark_message_seen(mid, sid, topic["topic_id"], "new")
-                    stats["created"] += 1
-                    stats["backfilled"] += len(backfill_rows)
-                    continue
                 self.store.mark_message_seen(mid, sid, "", "ignore")
                 stats["ignored"] += 1
             except Exception as e:
@@ -2397,7 +2452,8 @@ class SuperagentService:
 
     def _create_topic_from_message(self, super_id: str, msg: dict,
                                    decision: dict, now_ts: float,
-                                   backfill_rows: list[dict] | None = None) -> dict:
+                                   backfill_rows: list[dict] | None = None,
+                                   batch_msgs: list[dict] | None = None) -> dict:
         topic_id = "tp-" + uuid.uuid4().hex[:9]
         text = str(msg.get("text") or "")
         chat_name = str(msg.get("chat_name") or "")
@@ -2411,18 +2467,25 @@ class SuperagentService:
             trigger=str(msg.get("trigger") or ""),
             created_at=_iso_ts(now_ts), last_active_at=_iso_ts(now_ts))
         self._attach_backfill_messages(topic_id, backfill_rows or [])
-        self.store.add_topic_message(
-            topic_id, str(msg.get("message_id") or ""),
-            sender=str(msg.get("sender") or ""), text=text,
-            trigger=str(msg.get("trigger") or ""),
-            thread_id=str(msg.get("thread_id") or ""),
-            reply_to_id=str(msg.get("reply_to_id") or ""),
-            is_at_me=bool(msg.get("is_at_me")),
-            is_urgent=bool(msg.get("urgent")),
-            create_time=int(msg.get("create_time") or 0),
-            dispatched=False,
-            chat_id=str(msg.get("chat_id") or ""),
-            chat_name=str(msg.get("chat_name") or ""))
+        ordered = list(batch_msgs) if batch_msgs else [msg]
+        seen_ids: set[str] = set()
+        for item in ordered:
+            item_id = str(item.get("message_id") or "")
+            if not item_id or item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            self.store.add_topic_message(
+                topic_id, item_id,
+                sender=str(item.get("sender") or ""), text=str(item.get("text") or ""),
+                trigger=str(item.get("trigger") or ""),
+                thread_id=str(item.get("thread_id") or ""),
+                reply_to_id=str(item.get("reply_to_id") or ""),
+                is_at_me=bool(item.get("is_at_me")),
+                is_urgent=bool(item.get("urgent") or item.get("is_urgent")),
+                create_time=int(item.get("create_time") or 0),
+                dispatched=False,
+                chat_id=str(item.get("chat_id") or ""),
+                chat_name=str(item.get("chat_name") or ""))
         return topic
 
     def _record_recent_messages(self, super_id: str, msgs: list[dict]) -> None:
@@ -2469,7 +2532,8 @@ class SuperagentService:
             self.store.update_message_seen_owner(mid, topic_id, "backfill")
 
     def _resolve_backfill_messages(self, super_id: str, msg: dict,
-                                   decision: dict) -> list[dict]:
+                                   decision: dict,
+                                   exclude_ids: set[str] | None = None) -> list[dict]:
         if not getattr(self.cfg, "topic_backfill_enabled", True):
             return []
         anchor_id = str(msg.get("message_id") or "")
@@ -2491,6 +2555,8 @@ class SuperagentService:
             seen: set[str] = set()
             for mid in explicit:
                 if mid in seen or mid == anchor_id or len(selected) >= max_messages:
+                    continue
+                if exclude_ids and mid in exclude_ids:
                     continue
                 row = by_id.get(mid)
                 if not row:
@@ -2518,6 +2584,8 @@ class SuperagentService:
         for row in rows:
             mid = str(row.get("message_id") or "")
             if not mid or mid == anchor_id or len(picked) >= max_messages:
+                continue
+            if exclude_ids and mid in exclude_ids:
                 continue
             if anchor_seq > 0 and int(row.get("seq") or 0) >= anchor_seq:
                 continue
@@ -2701,15 +2769,50 @@ class SuperagentService:
             raise ValueError("topic agent output has no valid decisions")
         return out
 
+    def _coalesce_topic_new_decisions(self, messages: list[dict],
+                                      decisions: dict[str, dict]) -> None:
+        """同一会话上下文内只保留一个 new 锚点，其余 new 归并到该锚点，避免同一上下文拆成多个话题。"""
+        by_id = {str(m.get("message_id") or ""): m for m in messages}
+        new_by_chat: dict[str, list[str]] = {}
+        for msg in messages:
+            mid = str(msg.get("message_id") or "")
+            decision = decisions.get(mid)
+            if not isinstance(decision, dict):
+                continue
+            if str(decision.get("action") or "").strip().lower() != "new":
+                continue
+            chat_id = str(msg.get("chat_id") or "")
+            new_by_chat.setdefault(chat_id, []).append(mid)
+        for mids in new_by_chat.values():
+            if len(mids) <= 1:
+                continue
+            anchor = next(
+                (mid for mid in mids
+                 if str(by_id.get(mid, {}).get("trigger") or "")
+                 or by_id.get(mid, {}).get("urgent")),
+                mids[0])
+            for mid in mids:
+                if mid == anchor:
+                    continue
+                decisions[mid] = {"action": "merge", "topic_id": f"pending:{anchor}"}
+
     def _build_topic_agent_prompt(self, messages: list[dict], candidates: dict,
                                   rules_text: str, inject_rules: bool,
                                   backfill_candidates: dict | None = None) -> str:
-        compact_msgs = []
+        contexts: dict[str, dict] = {}
         for msg in messages:
-            compact_msgs.append({
+            chat_id = str(msg.get("chat_id") or "")
+            context = contexts.get(chat_id)
+            if context is None:
+                context = {
+                    "chat_id": chat_id,
+                    "chat_name": str(msg.get("chat_name") or ""),
+                    "chat_type": int(msg.get("chat_type") or 0),
+                    "messages": [],
+                }
+                contexts[chat_id] = context
+            context["messages"].append({
                 "message_id": str(msg.get("message_id") or ""),
-                "chat_id": str(msg.get("chat_id") or ""),
-                "chat_name": str(msg.get("chat_name") or ""),
                 "sender": str(msg.get("sender") or ""),
                 "text": str(msg.get("text") or "")[:1000],
                 "is_at_me": bool(msg.get("is_at_me")),
@@ -2721,9 +2824,14 @@ class SuperagentService:
                 "reply_to_id": str(msg.get("reply_to_id") or ""),
                 "create_time": msg.get("create_time") or 0,
             })
-        payload = {"messages": compact_msgs, "candidate_topics": candidates}
-        if backfill_candidates:
-            payload["backfill_candidates_by_chat"] = backfill_candidates
+        for chat_id, context in contexts.items():
+            earlier = (backfill_candidates or {}).get(chat_id) or []
+            if earlier:
+                context["earlier_unassigned_messages"] = earlier
+        payload = {
+            "conversation_contexts": list(contexts.values()),
+            "candidate_topics": candidates,
+        }
         if inject_rules:
             return ("[Topic Agent 会话规则 / 飞书话题归属判定]\n" + rules_text + "\n\n"
                     "[Topic Agent Task]\n" + json.dumps(payload, ensure_ascii=False))
@@ -2747,6 +2855,7 @@ class SuperagentService:
             or rules_version != self._TOPIC_AGENT_RULES_VERSION)
         backfill_candidates: dict[str, list[dict]] = {}
         if getattr(self.cfg, "topic_backfill_enabled", True):
+            batch_ids = {str(m.get("message_id") or "") for m in messages}
             chats = {str(m.get("chat_id") or "") for m in messages}
             for chat_id in chats:
                 rows = self.store.list_recent_messages(
@@ -2758,7 +2867,7 @@ class SuperagentService:
                     "create_time": int(r.get("create_time") or 0),
                     "thread_id": str(r.get("thread_id") or ""),
                     "reply_to_id": str(r.get("reply_to_id") or ""),
-                } for r in rows]
+                } for r in rows if str(r.get("message_id") or "") not in batch_ids]
                 if compact:
                     backfill_candidates[chat_id] = compact
         prompt = self._build_topic_agent_prompt(
