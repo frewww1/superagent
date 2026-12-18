@@ -128,6 +128,31 @@ def load_superagent_rules(cwd: str, agent_name: str = "superagent",
     return rules.replace("{router_skill}", router_skill)
 
 
+def load_router_skill_rules(cwd: str, router_skill: str = "superagent-router") -> str:
+    """读取 Router 技能正文（独立 Topic Router 层使用，不耦合进适配器）。"""
+    skill = str(router_skill or "superagent-router").strip() or "superagent-router"
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = [
+        os.path.join(os.path.abspath(cwd or os.getcwd()), ".codebuddy",
+                     "skills", skill, "SKILL.md"),
+        os.path.join(pkg_parent, ".codebuddy", "skills", skill, "SKILL.md"),
+        os.path.join(os.path.dirname(pkg_parent), ".codebuddy",
+                     "skills", skill, "SKILL.md"),
+    ]
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                body = _strip_frontmatter(f.read()).strip()
+            if body:
+                return body
+        except OSError:
+            continue
+    logger.warning("router skill md not found for %s; using minimal router instruction", skill)
+    return (f"你是独立的后台 Topic Router：收到外部话题后按 `{skill}` 技能规则判断对应哪个 "
+            "openspec 变更或已有工单；有对应变更则建/追加 sgr-review 工单，"
+            "否则建 dispatch_policy=confirm 的人工确认工单。")
+
+
 class SuperagentService:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -151,6 +176,9 @@ class SuperagentService:
         self._dispatch_errors: dict[str, str] = {}
         self._feishu_adapter = None
         self._meegle_adapter = None
+        self._router_thread: threading.Thread | None = None
+        self._router_wakeup = threading.Event()
+        self._router_turn: AcpTurn | None = None
 
     def _turn_timeout(self) -> float | None:
         value = float(getattr(self.cfg, "turn_timeout_sec", 0.0) or 0.0)
@@ -176,6 +204,10 @@ class SuperagentService:
             self._dispatcher_thread = threading.Thread(
                 target=self._dispatcher_loop, daemon=True, name="superagent-dispatcher")
             self._dispatcher_thread.start()
+        if getattr(self.cfg, "router_agent_enabled", True):
+            self._router_thread = threading.Thread(
+                target=self._router_loop, daemon=True, name="topic-router")
+            self._router_thread.start()
         try:
             from .adapters import start_adapter_threads
             start_adapter_threads(self)
@@ -186,8 +218,11 @@ class SuperagentService:
         self._shutting_down = True
         self._stop_event.set()
         self._dispatch_wakeup.set()
+        self._router_wakeup.set()
         with self._lock:
             turns = list(self._turns.values()) + list(self._wake_turns.values())
+            if self._router_turn is not None:
+                turns.append(self._router_turn)
             keys = list(self._interactions.keys())
             threads = (list(self._wake_threads.values())
                        + list(self._worker_threads.values())
@@ -203,6 +238,8 @@ class SuperagentService:
             self._coordinator_thread.join(timeout=2.0)
         if self._dispatcher_thread and self._dispatcher_thread.is_alive():
             self._dispatcher_thread.join(timeout=2.0)
+        if self._router_thread and self._router_thread.is_alive():
+            self._router_thread.join(timeout=2.0)
         current = threading.current_thread()
         for t in threads:
             if t is not current and t.is_alive():
@@ -1750,6 +1787,337 @@ class SuperagentService:
         """将一批 handle_source_message(emit_events=False) 结果合并后发出事件。"""
         sup = self._require_super(super_id or None)
         self._emit_source_events(sup["super_id"], items, urgent=urgent)
+
+    # ------------------------------------------------------------------
+    # Topic Router 层（独立后台）：消费适配器关闭的话题包，按 Router 规则分发
+    # ------------------------------------------------------------------
+    _ROUTER_ADAPTER = "topic_router"
+    _ROUTER_QUEUE_KEY = "queue"
+    _ROUTER_SESSION_KEY = "session"
+
+    def _load_router_queue(self) -> list[dict]:
+        state = self.store.get_adapter_state(self._ROUTER_ADAPTER, self._ROUTER_QUEUE_KEY)
+        if not isinstance(state, dict):
+            return []
+        items = state.get("items")
+        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+    def _save_router_queue(self, items: list[dict]) -> None:
+        self.store.set_adapter_state(self._ROUTER_ADAPTER, self._ROUTER_QUEUE_KEY, {
+            "items": [x for x in items if isinstance(x, dict)],
+            "updated_at": _now(),
+        })
+
+    def submit_closed_topics(self, super_id: str | None, bundles: list[dict]) -> int:
+        """适配器话题静默关闭后的唯一移交入口：只入持久化队列，由独立 Topic Router 层消费。"""
+        sup = self._require_super(super_id)
+        clean: list[dict] = []
+        for bundle in bundles or []:
+            if not isinstance(bundle, dict):
+                continue
+            external_id = str(bundle.get("external_id") or bundle.get("topic_key") or "").strip()
+            messages = [m for m in (bundle.get("messages") or []) if isinstance(m, dict)]
+            if not external_id or not messages:
+                continue
+            item = dict(bundle)
+            item["super_id"] = sup["super_id"]
+            item["external_id"] = external_id
+            item.setdefault("topic_key", external_id)
+            item["messages"] = messages
+            item.setdefault("bundle_id", f"{external_id}:{int(time.time() * 1000)}")
+            item.setdefault("enqueued_at", _now())
+            item["attempts"] = int(item.get("attempts") or 0)
+            clean.append(item)
+        if not clean:
+            return 0
+        with self._lock:
+            items = self._load_router_queue()
+            items.extend(clean)
+            self._save_router_queue(items)
+        self._router_wakeup.set()
+        return len(clean)
+
+    def _router_loop(self) -> None:
+        interval = max(0.05, float(
+            getattr(self.cfg, "router_agent_poll_interval_sec", 1.0) or 1.0))
+        while not self._stop_event.is_set():
+            self._router_wakeup.clear()
+            try:
+                self.process_topic_router_once()
+            except Exception:
+                logger.exception("topic router tick failed")
+            if self._stop_event.is_set():
+                break
+            self._router_wakeup.wait(interval)
+
+    def process_topic_router_once(self) -> dict:
+        """消费队首的一个关闭话题包（供后台循环与测试调用）。"""
+        with self._lock:
+            items = self._load_router_queue()
+        if not items:
+            return {"processed": False, "reason": "empty"}
+        bundle = items[0]
+        bundle_id = str(bundle.get("bundle_id") or "")
+        try:
+            next_retry = float(bundle.get("next_retry_at") or 0)
+        except (TypeError, ValueError):
+            next_retry = 0.0
+        if next_retry > time.time():
+            return {"processed": False, "reason": "backoff", "bundle_id": bundle_id}
+        try:
+            outcome = self._process_closed_topic(bundle)
+        except Exception as e:
+            attempts = int(bundle.get("attempts") or 0) + 1
+            max_attempts = max(1, int(
+                getattr(self.cfg, "router_agent_max_attempts", 3) or 3))
+            logger.warning("topic router failed (%s): %s", bundle.get("external_id"), e)
+            with self._lock:
+                cur = self._load_router_queue()
+                if cur:
+                    if attempts >= max_attempts:
+                        try:
+                            self._router_fallback_confirm_ticket(bundle, str(e))
+                            cur = [x for x in cur
+                                   if str(x.get("bundle_id") or "") != bundle_id]
+                        except Exception as fe:
+                            logger.warning("topic router fallback failed: %s", fe)
+                            bundle["attempts"] = attempts
+                            bundle["last_error"] = str(e)[:300]
+                            if cur:
+                                cur[0] = bundle
+                    else:
+                        bundle["attempts"] = attempts
+                        bundle["last_error"] = str(e)[:300]
+                        bundle["next_retry_at"] = time.time() + min(60.0, 5.0 * attempts)
+                        if cur:
+                            cur[0] = bundle
+                    self._save_router_queue(cur)
+            return {"processed": False, "bundle_id": bundle_id,
+                    "error": str(e), "attempts": attempts}
+        with self._lock:
+            cur = self._load_router_queue()
+            cur = [x for x in cur if str(x.get("bundle_id") or "") != bundle_id]
+            self._save_router_queue(cur)
+        return {"processed": True, **outcome}
+
+    def _process_closed_topic(self, bundle: dict) -> dict:
+        super_id = str(bundle.get("super_id") or "")
+        sup = self._require_super(super_id)
+        external_id = str(bundle.get("external_id") or bundle.get("topic_key") or "")
+        title = str(bundle.get("title") or "")
+        channel_ref = dict(bundle.get("channel_ref") or {})
+        channel_ref.setdefault("type", "feishu")
+        channel_ref["topic_key"] = external_id
+        if bundle.get("chat_id"):
+            channel_ref.setdefault("chat_id", str(bundle.get("chat_id")))
+        if bundle.get("chat_name"):
+            channel_ref.setdefault("chat_name", str(bundle.get("chat_name")))
+        if bundle.get("thread_id"):
+            channel_ref.setdefault("thread_id", str(bundle.get("thread_id")))
+        messages = [m for m in (bundle.get("messages") or []) if isinstance(m, dict)]
+        results: list[dict] = []
+        thread_id = ""
+        for msg in messages:
+            msg_id = str(msg.get("message_id") or msg.get("external_msg_id") or "").strip()
+            text = str(msg.get("text") or "").strip()
+            sender = str(msg.get("sender") or "feishu")
+            urgent = bool(msg.get("urgent"))
+            if not msg_id or not text:
+                continue
+            msg_ref = dict(channel_ref)
+            msg_ref["message_id"] = msg_id
+            if msg.get("thread_id"):
+                msg_ref["thread_id"] = str(msg.get("thread_id"))
+            if msg.get("reply_to_id"):
+                msg_ref["reply_to_id"] = str(msg.get("reply_to_id"))
+            if msg.get("trigger"):
+                msg_ref["trigger"] = str(msg.get("trigger"))
+            res = self.handle_source_message(
+                super_id=super_id, source="feishu", external_id=external_id,
+                title=title, channel_ref=msg_ref, text=text, sender=sender,
+                external_msg_id=msg_id, emit_events=False,
+                urgent=urgent, defer_dispatch=True)
+            if not res.get("thread_id"):
+                thread = self.store.find_thread_by_external(super_id, "feishu", external_id)
+                if thread:
+                    res["thread_id"] = thread["thread_id"]
+            res["_bundle_message"] = msg
+            results.append(res)
+            if res.get("thread_id"):
+                thread_id = str(res.get("thread_id"))
+        routed_ticket_ids: list[str] = []
+        needs: list[dict] = []
+        for res in results:
+            if res.get("duplicate"):
+                continue
+            if res.get("disposition") == "routed":
+                tid = str(res.get("target_ticket_id") or "")
+                if not tid:
+                    ticket = res.get("ticket") if isinstance(res.get("ticket"), dict) else {}
+                    tid = str(ticket.get("ticket_id") or "")
+                if tid and tid not in routed_ticket_ids:
+                    routed_ticket_ids.append(tid)
+            elif res.get("disposition") == "needs_routing":
+                needs.append(res)
+        for tid in routed_ticket_ids:
+            self._resume_or_reopen_ticket_for_input(tid, "thread message")
+        if routed_ticket_ids:
+            self._wake_dispatcher()
+        if not needs and thread_id:
+            # 重试/恢复场景：消息已入库但上次路由失败，仍需交给 Router agent 处理
+            db_msgs = self.store.list_thread_messages(thread_id, limit=200)
+            pending_by_msg = {
+                str(m.get("external_msg_id") or ""): m
+                for m in db_msgs if m.get("disposition") == "needs_routing"}
+            if pending_by_msg:
+                bundle_by_id = {
+                    str(m.get("message_id") or m.get("external_msg_id") or ""): m
+                    for m in messages}
+                res_by_id: dict[str, dict] = {}
+                for res in results:
+                    msg_obj = res.get("message") if isinstance(res.get("message"), dict) else {}
+                    mid = str(msg_obj.get("external_msg_id") or "")
+                    if mid:
+                        res_by_id[mid] = res
+                for mid, dbm in pending_by_msg.items():
+                    if not mid:
+                        continue
+                    need = dict(res_by_id.get(mid) or {})
+                    need["disposition"] = "needs_routing"
+                    need["thread_id"] = thread_id
+                    need["message"] = dbm
+                    need["message_seq"] = dbm.get("seq")
+                    need["_bundle_message"] = bundle_by_id.get(mid) or {
+                        "message_id": mid, "sender": dbm.get("sender") or "",
+                        "text": dbm.get("text") or ""}
+                    needs.append(need)
+        if not needs:
+            return {"mode": "deterministic", "thread_id": thread_id,
+                    "routed_tickets": routed_ticket_ids, "agent_called": False}
+        agent_res = self._run_topic_router_agent(
+            sup, bundle, thread_id, needs, results, routed_ticket_ids)
+        return {"mode": "router_agent", "thread_id": thread_id,
+                "routed_tickets": routed_ticket_ids, "agent_called": True,
+                "agent_result": str(agent_res.get("result") or "")[:500]}
+
+    def _build_topic_router_prompt(self, sup: dict, bundle: dict, thread_id: str,
+                                   needs: list[dict], rules_text: str,
+                                   inject_rules: bool) -> str:
+        lines: list[str] = []
+        if inject_rules:
+            lines.append("[Topic Router 会话规则 / 后台独立路由 Agent]")
+            lines.append(rules_text)
+            lines.append("")
+        else:
+            lines.append("[Topic Router 会话规则提醒] 继续严格按 superagent-router 技能规则处理以下话题。")
+        lines.append("[Topic Router Task]")
+        lines.append("这是后台独立话题路由任务，不属于主 superagent 事件；不要向用户汇报，不需要 ack_events。")
+        lines.append("请判断该完整话题对应哪个 openspec 变更/已有工单，并对每条待路由消息调用 route_thread_message 完成路由：")
+        lines.append(f"super_id: {sup.get('super_id') or ''}")
+        lines.append(f"thread_id: {thread_id or ''}")
+        lines.append(f"topic_key: {bundle.get('topic_key') or bundle.get('external_id')}")
+        lines.append(f"标题: {bundle.get('title') or ''}")
+        lines.append(f"触发类型: {bundle.get('trigger') or '-'} | urgent={bool(bundle.get('urgent'))}")
+        lines.append("话题完整消息（按时间顺序）：")
+        for msg in bundle.get("messages") or []:
+            if not isinstance(msg, dict):
+                continue
+            mid = msg.get("message_id") or msg.get("external_msg_id") or ""
+            lines.append(
+                f"- msg={mid} sender={msg.get('sender') or '-'} "
+                f"time={msg.get('create_time') or '-'}: {str(msg.get('text') or '')[:800]}")
+        lines.append("待路由消息（needs_routing）：")
+        for res in needs:
+            msg = res.get("_bundle_message") if isinstance(res.get("_bundle_message"), dict) else {}
+            msg_obj = res.get("message") if isinstance(res.get("message"), dict) else {}
+            mid = str(msg_obj.get("external_msg_id") or msg.get("message_id") or "")
+            lines.append(
+                f"- external_msg_id={mid} seq={res.get('message_seq')} "
+                f"sender={msg.get('sender') or '-'}: {str(msg.get('text') or '')[:800]}")
+        lines.append(
+            "对每条待路由消息调用 route_thread_message(thread_id, external_msg_id, ...) 完成路由；"
+            "查询候选可调用 list_openspec_changes / search_openspec_changes / "
+            "find_tickets_by_external_ref、get_thread。没有明确对应 openspec 变更时建 "
+            "dispatch_policy=confirm 的人工确认工单。处理完用一两句话给出路由结论即可。")
+        return "\n".join(lines)
+
+    def _run_topic_router_agent(self, sup: dict, bundle: dict, thread_id: str,
+                                needs: list[dict], results: list[dict],
+                                routed_ticket_ids: list[str]) -> dict:
+        cwd = os.path.abspath(sup.get("cwd") or self.default_cwd)
+        acp_cli = (str(getattr(self.cfg, "router_agent_acp_cli", "") or "").strip()
+                   or str(getattr(self.cfg, "acp_cli", "buddycn") or "buddycn"))
+        session = self.store.get_adapter_state(
+            self._ROUTER_ADAPTER, self._ROUTER_SESSION_KEY)
+        if not isinstance(session, dict):
+            session = {}
+        conversation_id = str(session.get("conversation_id") or "").strip()
+        inject_rules = not (conversation_id and session.get("prompt_injected_at"))
+        router_skill = str(getattr(self.cfg, "router_skill", "superagent-router")
+                           or "superagent-router")
+        prompt = self._build_topic_router_prompt(
+            sup, bundle, thread_id, needs,
+            load_router_skill_rules(cwd, router_skill), inject_rules)
+        turn = AcpTurn()
+        self._router_turn = turn
+        try:
+            res = run_turn(
+                prompt=prompt,
+                conversation_id=conversation_id or None,
+                cwd=cwd,
+                acp_cli=acp_cli,
+                turn=turn,
+                timeout=self._turn_timeout(),
+            )
+        finally:
+            if self._router_turn is turn:
+                self._router_turn = None
+        if res.get("cancelled") or res.get("is_error"):
+            raise RuntimeError(str(
+                res.get("error") or res.get("stop_reason") or "topic router turn failed"))
+        new_sid = str(res.get("session_id") or conversation_id or "").strip()
+        self.store.set_adapter_state(self._ROUTER_ADAPTER, self._ROUTER_SESSION_KEY, {
+            "conversation_id": new_sid,
+            "prompt_injected_at": session.get("prompt_injected_at") or _now(),
+            "last_used_at": _now(),
+            "last_topic": str(bundle.get("external_id") or ""),
+        })
+        return res
+
+    def _router_fallback_confirm_ticket(self, bundle: dict, error: str) -> None:
+        super_id = str(bundle.get("super_id") or "")
+        external_id = str(bundle.get("external_id") or "")
+        if not super_id or not external_id:
+            return
+        thread = self.store.find_thread_by_external(super_id, "feishu", external_id)
+        if not thread:
+            thread = self.register_thread(
+                super_id, "feishu", external_id, title=str(bundle.get("title") or ""))
+        msgs = self.store.list_thread_messages(thread["thread_id"], limit=100)
+        pending = [m for m in msgs if m.get("disposition") == "needs_routing"]
+        if not pending:
+            return
+        first = pending[0]
+        title = f"[待确认] {(bundle.get('chat_name') or bundle.get('title') or external_id)[:60]}"
+        routed = self.route_thread_message(
+            thread["thread_id"], str(first.get("external_msg_id") or ""),
+            new_ticket={
+                "title": title,
+                "kind": "task",
+                "summary": "Topic Router agent 处理失败，自动回退人工确认",
+                "workflow": str(getattr(self.cfg, "review_workflow", "sgr-review")
+                                or "sgr-review"),
+                "instructions": "后台 Topic Router agent 处理失败，请人工确认目标 openspec 变更/工单。\n"
+                                f"错误: {str(error)[:200]}",
+                "dispatch_policy": "confirm",
+                "source": "feishu",
+            })
+        tid = str(routed.get("target_ticket_id") or "")
+        if not tid:
+            return
+        for msg in pending[1:]:
+            self.route_thread_message(
+                thread["thread_id"], str(msg.get("external_msg_id") or ""), ticket_id=tid)
 
     @staticmethod
     def _ticket_policy_label(policy: str) -> str:

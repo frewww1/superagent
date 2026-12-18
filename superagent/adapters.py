@@ -1,9 +1,10 @@
-"""通用 Source 适配器（轮询式）：外部渠道消息/单据 → superagent 话题/工单。
+"""通用 Source 适配器（轮询式）：外部渠道消息/单据 → 话题/工单。
 
-设计约定（与 router/dispatcher 分工一致）：
-- 适配器只做“取数、协议解析、游标、去重、归一化成话题消息”，不做语义归因；
-- 通过 service.handle_source_message 进入话题/工单路由；
-- 外部语义研判（needs_routing）由事件唤醒 Superagent 完成；
+分层约定：
+- 飞书适配器只负责话题聚合管理：取数、游标、去重、触发识别、同话题归并、
+  5 分钟静默关闭，并通过 service.submit_closed_topics 把关闭的话题包移交给下一层；
+- 适配器不创建工单、不判定路由事件、不直接唤醒主 superagent；
+- Topic Router 层（service 内部独立后台 agent 会话）负责话题的路由规则与建单/追加；
 - 工单派发由 daemon 内的 Dispatcher 循环负责。
 """
 import hashlib
@@ -110,19 +111,16 @@ def _split_matcher_list(raw, lower: bool = False) -> list[str]:
 
 
 class FeishuWorkHubAdapter:
-    """通过 WorkHub 的 larkbridge（本机只读飞书消息库）拉取所有会话的新消息。
+    """飞书适配器：只负责话题聚合管理（触发识别、同话题归并、5 分钟静默关闭、移交）。
 
-    确定性话题聚合（不额外引入 LLM agent）：
-    - 话题开启：私聊 / 群内 @我 / 我 @别人 / 命中收窄后的紧急关键词；
-    - 同话题归并：优先 threadId、replyToId 引用链，其次并入群当前活跃话题；
-      私聊按会话窗口聚合；
-    - 话题内消息刷新静默计时，距最后一条满 `topic_idle_sec`（默认 300s）
-      无新增时关闭：无工单发 routing_request 交现有 Router 建单，已有工单
-      合并追加输入；waiting_human 的 confirm 工单静默追加、不重复唤醒。
+    路由规则属于另一层（Topic Router 层，通过 service.submit_closed_topics 移交）；
+    适配器不创建工单、不判定 routing_request/ticket_input，也不向主 superagent 发事件。
     """
 
     name = "feishu"
     _PENDING_KEY = "pending:routing"
+    _KNOWN_TOPIC_LIMIT = 500
+    _MESSAGE_TOPIC_LIMIT = 5000
 
     def __init__(self, service, super_id: str, cfg):
         self.service = service
@@ -210,12 +208,40 @@ class FeishuWorkHubAdapter:
                 return True
         return False
 
-    _KNOWN_TOPIC_LIMIT = 500
-
+    # ------------------------------------------------------------------
+    # 话题聚合状态（持久化在 adapter_state）
+    # ------------------------------------------------------------------
     @staticmethod
     def _empty_state() -> dict:
-        return {"version": 2, "topics": {}, "chat_topics": {},
-                "dm_sessions": {}, "known_topics": {}}
+        return {"version": 3, "topics": {}, "chat_topics": {},
+                "dm_sessions": {}, "known_topics": {}, "message_topics": {}}
+
+    @staticmethod
+    def _migrate_topic_messages(topic: dict) -> list[dict]:
+        messages: list[dict] = []
+        for item in topic.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            result = item.get("result") if isinstance(item.get("result"), dict) else {}
+            result = dict(result)
+            msg_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
+            msg_id = str(msg_obj.get("external_msg_id")
+                         or item.get("external_msg_id") or "").strip()
+            text = str(item.get("text") or msg_obj.get("text") or "").strip()
+            if not msg_id or not text:
+                continue
+            messages.append({
+                "message_id": msg_id,
+                "sender": str(item.get("sender") or msg_obj.get("sender") or "feishu"),
+                "text": text,
+                "thread_id": "",
+                "reply_to_id": "",
+                "create_time": "",
+                "urgent": bool(item.get("urgent")),
+                "is_self": False,
+                "trigger": "",
+            })
+        return messages
 
     def _load_state(self) -> dict:
         raw = self.store.get_adapter_state(self.name, self._PENDING_KEY)
@@ -233,10 +259,13 @@ class FeishuWorkHubAdapter:
                 if not isinstance(item, dict):
                     continue
                 result = item.get("result") if isinstance(item.get("result"), dict) else {}
-                thread_id = str(result.get("thread_id") or "")
-                key = thread_id or (
-                    "legacy:" + str(item.get("external_msg_id")
-                                     or len(state["topics"])))
+                msg_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
+                msg_id = str(msg_obj.get("external_msg_id")
+                             or item.get("external_msg_id") or "").strip()
+                text = str(item.get("text") or msg_obj.get("text") or "").strip()
+                if not msg_id or not text:
+                    continue
+                key = str(result.get("thread_id") or "") or f"legacy:{msg_id}"
                 topic = state["topics"].get(key)
                 if topic is None:
                     topic = {
@@ -244,25 +273,51 @@ class FeishuWorkHubAdapter:
                         "chat_name": "", "chat_type": 0, "thread_id": "",
                         "title": "", "trigger": "legacy",
                         "first_at": window_start, "last_active_at": window_start,
-                        "urgent": bool(item.get("urgent")), "items": [],
+                        "urgent": bool(item.get("urgent")), "messages": [],
                     }
                     state["topics"][key] = topic
-                topic["items"].append(item)
+                topic["messages"].append({
+                    "message_id": msg_id,
+                    "sender": str(item.get("sender") or msg_obj.get("sender") or "feishu"),
+                    "text": text, "thread_id": "", "reply_to_id": "",
+                    "create_time": "", "urgent": bool(item.get("urgent")),
+                    "is_self": False, "trigger": "",
+                })
+                state["message_topics"][msg_id] = {
+                    "topic_key": key, "chat_id": "", "at": window_start}
                 topic["urgent"] = bool(topic.get("urgent") or item.get("urgent"))
             return state
         state = dict(raw)
-        for key in ("topics", "chat_topics", "dm_sessions", "known_topics"):
+        for key in ("topics", "chat_topics", "dm_sessions", "known_topics",
+                    "message_topics"):
             if not isinstance(state.get(key), dict):
                 state[key] = {}
+        for topic_key, topic in list(state["topics"].items()):
+            if not isinstance(topic, dict):
+                state["topics"].pop(topic_key, None)
+                continue
+            if not isinstance(topic.get("messages"), list):
+                topic["messages"] = self._migrate_topic_messages(topic)
+                topic.pop("items", None)
+                for msg in topic["messages"]:
+                    mid = str(msg.get("message_id") or "")
+                    if mid and mid not in state["message_topics"]:
+                        state["message_topics"][mid] = {
+                            "topic_key": topic_key,
+                            "chat_id": str(topic.get("chat_id") or ""),
+                            "at": float(topic.get("last_active_at") or 0.0),
+                        }
+        state["version"] = 3
         return state
 
     def _save_state(self, state: dict) -> None:
         self.store.set_adapter_state(self.name, self._PENDING_KEY, {
-            "version": 2,
+            "version": 3,
             "topics": state.get("topics") or {},
             "chat_topics": state.get("chat_topics") or {},
             "dm_sessions": state.get("dm_sessions") or {},
             "known_topics": state.get("known_topics") or {},
+            "message_topics": state.get("message_topics") or {},
             "updated_at": _iso_local(datetime.now().astimezone()),
         })
 
@@ -294,21 +349,27 @@ class FeishuWorkHubAdapter:
             for key, _value in ordered[:overflow]:
                 known.pop(key, None)
 
-    def _lookup_topic_from_db(self, message_id: str, chat_id: str) -> str:
-        if not message_id:
+    def _remember_message_topic(self, state: dict, message_id: str,
+                                topic_key: str, chat_id: str, ts: float) -> None:
+        mapping = state.setdefault("message_topics", {})
+        mapping[message_id] = {"topic_key": topic_key, "chat_id": chat_id, "at": ts}
+        if len(mapping) > self._MESSAGE_TOPIC_LIMIT:
+            ordered = sorted(
+                mapping.items(),
+                key=lambda kv: float((kv[1] or {}).get("at") or 0))
+            overflow = len(mapping) - self._MESSAGE_TOPIC_LIMIT
+            for key, _value in ordered[:overflow]:
+                mapping.pop(key, None)
+
+    @staticmethod
+    def _message_topic(state: dict, message_id: str, chat_id: str) -> str:
+        entry = (state.get("message_topics") or {}).get(message_id)
+        if not isinstance(entry, dict):
             return ""
-        try:
-            thread = self.store.find_thread_by_message(
-                self.super_id, "feishu", message_id)
-        except Exception:
-            thread = None
-        if not thread:
-            return ""
-        channel_ref = thread.get("channel_ref") or {}
-        ref_chat = str(channel_ref.get("chat_id") or "")
+        ref_chat = str(entry.get("chat_id") or "")
         if chat_id and ref_chat and ref_chat != chat_id:
             return ""
-        return str(thread.get("external_id") or "")
+        return str(entry.get("topic_key") or "")
 
     @staticmethod
     def _has_mention(item: dict, text: str) -> bool:
@@ -320,6 +381,38 @@ class FeishuWorkHubAdapter:
             return False
         return "@" in str(text or "")
 
+    def _build_topic_bundle(self, topic_key: str, topic: dict, now: float) -> dict:
+        messages = [dict(m) for m in (topic.get("messages") or [])
+                    if isinstance(m, dict)]
+        channel_ref = {
+            "type": "feishu",
+            "topic_key": topic_key,
+            "chat_id": str(topic.get("chat_id") or ""),
+            "chat_name": str(topic.get("chat_name") or ""),
+            "trigger": str(topic.get("trigger") or "followup"),
+        }
+        if topic.get("thread_id"):
+            channel_ref["thread_id"] = str(topic.get("thread_id"))
+        return {
+            "bundle_id": f"{topic_key}:{int(float(topic.get('first_at') or 0) * 1000)}",
+            "super_id": self.super_id,
+            "source": "feishu",
+            "topic_key": topic_key,
+            "external_id": topic_key,
+            "title": str(topic.get("title") or ""),
+            "chat_id": str(topic.get("chat_id") or ""),
+            "chat_name": str(topic.get("chat_name") or ""),
+            "chat_type": int(topic.get("chat_type") or 0),
+            "thread_id": str(topic.get("thread_id") or ""),
+            "trigger": str(topic.get("trigger") or "followup"),
+            "urgent": bool(topic.get("urgent")),
+            "first_at": float(topic.get("first_at") or 0.0),
+            "last_active_at": float(topic.get("last_active_at") or 0.0),
+            "closed_at": now,
+            "channel_ref": channel_ref,
+            "messages": messages,
+        }
+
     def _flush_topics(self, stats: dict, state: dict) -> int:
         now = time.time()
         ready: list[tuple[str, dict]] = []
@@ -327,8 +420,8 @@ class FeishuWorkHubAdapter:
             if not isinstance(topic, dict):
                 state["topics"].pop(key, None)
                 continue
-            items = [x for x in (topic.get("items") or []) if isinstance(x, dict)]
-            if not items:
+            messages = [x for x in (topic.get("messages") or []) if isinstance(x, dict)]
+            if not messages:
                 state["topics"].pop(key, None)
                 continue
             try:
@@ -342,44 +435,23 @@ class FeishuWorkHubAdapter:
             ready.append((key, topic))
         if not ready:
             return 0
-        urgent_items: list[dict] = []
-        normal_items: list[dict] = []
-        silenced = 0
-        for _key, topic in ready:
-            is_urgent = bool(topic.get("urgent"))
-            for item in topic.get("items") or []:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("silent") and not item.get("urgent"):
-                    silenced += 1
-                    continue
-                if is_urgent:
-                    urgent_items.append(item)
-                else:
-                    normal_items.append(item)
-        if urgent_items:
-            self.service.emit_source_events(self.super_id, urgent_items, urgent=True)
-        if normal_items:
-            self.service.emit_source_events(self.super_id, normal_items)
+        bundles = [self._build_topic_bundle(key, topic, now) for key, topic in ready]
+        self.service.submit_closed_topics(self.super_id, bundles)
         closed_keys = {key for key, _ in ready}
-        for key in closed_keys:
+        handed_messages = 0
+        for key, topic in ready:
             state["topics"].pop(key, None)
+            handed_messages += len(topic.get("messages") or [])
         for cid, ck in list((state.get("chat_topics") or {}).items()):
             if ck in closed_keys and ck not in state["topics"]:
                 state["chat_topics"].pop(cid, None)
-        stats["flushed"] = (int(stats.get("flushed") or 0)
-                            + len(urgent_items) + len(normal_items) + silenced)
-        stats["silenced"] = int(stats.get("silenced") or 0) + silenced
         self._save_state(state)
-        emitted = urgent_items + normal_items
-        had_routed = any(
-            isinstance(item.get("result"), dict)
-            and item["result"].get("disposition") == "routed"
-            for item in emitted)
-        if had_routed:
-            self.service._wake_dispatcher()
+        stats["flushed"] = int(stats.get("flushed") or 0) + handed_messages
         return len(ready)
 
+    # ------------------------------------------------------------------
+    # 消息 -> 话题规整
+    # ------------------------------------------------------------------
     def _ingest_item(self, item: dict, stats: dict, state: dict) -> None:
         if not isinstance(item, dict):
             return
@@ -411,6 +483,11 @@ class FeishuWorkHubAdapter:
         has_mention = self._has_mention(item, text)
         if is_self and not is_dm and not has_mention and self.ignore_self:
             return
+        existing_entry = (state.get("message_topics") or {}).get(message_id)
+        if isinstance(existing_entry, dict):
+            stats["messages"] = int(stats.get("messages") or 0) + 1
+            stats["duplicates"] = int(stats.get("duplicates") or 0) + 1
+            return
         sender = from_name or from_id or "feishu"
         if thread_id and not is_dm:
             thread_title = f"{chat_name} · {thread_id}"
@@ -432,8 +509,8 @@ class FeishuWorkHubAdapter:
         if thread_id:
             explicit_key = f"{chat_id}:{thread_id}"
         elif reply_to_id:
-            candidate = self._lookup_topic_from_db(reply_to_id, chat_id)
-            if candidate and self._is_topic_known(state, candidate):
+            candidate = self._message_topic(state, reply_to_id, chat_id)
+            if candidate:
                 explicit_key = candidate
         explicit_bound = bool(thread_id or reply_to_id)
         now = time.time()
@@ -478,58 +555,34 @@ class FeishuWorkHubAdapter:
             return
 
         topic = state["topics"].get(topic_key)
-        created_now = topic is None
-        prev_last = 0.0
-        if created_now:
+        if topic is None:
             topic = {
                 "topic_key": topic_key, "external_id": topic_key,
                 "chat_id": chat_id, "chat_name": chat_name,
                 "chat_type": chat_type, "thread_id": thread_id,
                 "title": thread_title, "trigger": trigger or "followup",
                 "first_at": now, "last_active_at": now,
-                "urgent": bool(urgent), "items": [],
+                "urgent": bool(urgent), "messages": [],
             }
             state["topics"][topic_key] = topic
         else:
-            try:
-                prev_last = float(topic.get("last_active_at") or 0.0)
-            except (TypeError, ValueError):
-                prev_last = 0.0
-        channel_ref = {
-            "type": "feishu", "chat_id": chat_id, "chat_name": chat_name,
-            "message_id": message_id, "topic_key": topic_key,
-            "trigger": trigger or topic.get("trigger") or "followup",
-        }
-        if thread_id:
-            channel_ref["thread_id"] = thread_id
-        if reply_to_id:
-            channel_ref["reply_to_id"] = reply_to_id
-        try:
-            result = self.service.handle_source_message(
-                super_id=self.super_id, source="feishu",
-                external_id=topic_key, title=thread_title,
-                channel_ref=channel_ref, text=text, sender=sender,
-                external_msg_id=message_id, emit_events=False,
-                urgent=urgent, defer_dispatch=not urgent)
-        except Exception as e:
-            if created_now and not topic.get("items"):
-                state["topics"].pop(topic_key, None)
-            stats["errors"].append({"chat_id": chat_id, "message_id": message_id,
-                                    "error": str(e)})
-            logger.warning("feishu adapter ingest failed (%s/%s): %s",
-                           chat_id, message_id, e)
-            return
-        stats["messages"] = int(stats.get("messages") or 0) + 1
-        if result.get("duplicate"):
-            stats["duplicates"] = int(stats.get("duplicates") or 0) + 1
-            if created_now:
-                if not topic.get("items"):
-                    state["topics"].pop(topic_key, None)
-            else:
-                topic["last_active_at"] = prev_last
-            return
-        topic["last_active_at"] = now
-        topic["urgent"] = bool(topic.get("urgent") or urgent)
+            topic["last_active_at"] = now
+            topic["urgent"] = bool(topic.get("urgent") or urgent)
+            if trigger and not topic.get("trigger"):
+                topic["trigger"] = trigger
+        topic["messages"].append({
+            "message_id": message_id,
+            "sender": sender,
+            "from_id": from_id,
+            "from_name": from_name,
+            "text": text,
+            "thread_id": thread_id,
+            "reply_to_id": reply_to_id,
+            "create_time": item.get("createTime") or "",
+            "urgent": urgent,
+            "is_self": is_self,
+            "trigger": trigger,
+        })
         state["chat_topics"][chat_id] = topic_key
         if is_dm:
             state["dm_sessions"][chat_id] = {
@@ -537,28 +590,10 @@ class FeishuWorkHubAdapter:
         if trigger or topic_key in (state.get("known_topics") or {}):
             self._remember_topic(state, topic_key, chat_id, thread_title,
                                  trigger or topic.get("trigger") or "followup")
-        disposition = str(result.get("disposition") or "")
-        silent = False
-        if disposition == "needs_routing":
-            kind = "routing_request"
-            stats["needs_routing"] = int(stats.get("needs_routing") or 0) + 1
-        else:
-            ticket = result.get("ticket") if isinstance(result.get("ticket"), dict) else {}
-            policy = str(ticket.get("dispatch_policy") or "")
-            status = str(ticket.get("status") or "")
-            kind = ("ticket_attention"
-                    if policy == "confirm" and status in ("waiting_human", "open")
-                    else "ticket_input")
-            silent = bool(policy == "confirm"
-                          and status == "waiting_human" and not urgent)
-            stats["routed"] = int(stats.get("routed") or 0) + 1
+        self._remember_message_topic(state, message_id, topic_key, chat_id, now)
+        stats["messages"] = int(stats.get("messages") or 0) + 1
         if urgent:
             stats["urgent"] = int(stats.get("urgent") or 0) + 1
-        topic["items"].append({
-            "kind": kind, "result": result, "source": "feishu",
-            "sender": sender, "text": text, "external_msg_id": message_id,
-            "external_refs": None, "urgent": urgent, "silent": silent,
-        })
 
     def _poll_events(self, stats: dict, state: dict) -> int:
         status = self._get_status()
@@ -601,10 +636,9 @@ class FeishuWorkHubAdapter:
         return next_since
 
     def poll_once(self) -> dict:
-        stats = {"mode": "larkbridge", "messages": 0, "routed": 0,
-                 "needs_routing": 0, "duplicates": 0, "urgent": 0,
-                 "ignored": 0, "silenced": 0, "flushed": 0,
-                 "topics": 0, "errors": []}
+        stats = {"mode": "larkbridge", "messages": 0, "duplicates": 0,
+                 "ignored": 0, "urgent": 0, "flushed": 0, "topics": 0,
+                 "errors": []}
         state = self._load_state()
         try:
             self._poll_events(stats, state)
@@ -622,18 +656,19 @@ class FeishuWorkHubAdapter:
             stats["errors"].append({"stage": "save", "error": str(e)})
             logger.warning("feishu larkbridge save state failed: %s", e)
         pending_count = sum(
-            len(t.get("items") or [])
+            len(t.get("messages") or [])
             for t in (state.get("topics") or {}).values()
             if isinstance(t, dict))
         stats["topics"] = len(state.get("topics") or {})
         self.store.set_adapter_state(self.name, "__status__", {
             "mode": "larkbridge",
             "last_poll_at": _iso_local(datetime.now().astimezone()),
-            "messages": stats["messages"], "routed": stats["routed"],
-            "needs_routing": stats["needs_routing"],
-            "duplicates": stats["duplicates"], "urgent": stats["urgent"],
-            "ignored": stats["ignored"], "silenced": stats["silenced"],
-            "flushed": stats["flushed"], "pending": pending_count,
+            "messages": stats["messages"],
+            "duplicates": stats["duplicates"],
+            "ignored": stats["ignored"],
+            "urgent": stats["urgent"],
+            "flushed": stats["flushed"],
+            "pending": pending_count,
             "topics_open": stats["topics"],
             "errors": len(stats["errors"]),
         })

@@ -56,6 +56,10 @@ class Config:
     changes_dir: str = ""
     router_skill: str = "superagent-router"
     superagent_agent: str = "superagent"
+    router_agent_enabled: bool = True
+    router_agent_acp_cli: str = ""
+    router_agent_poll_interval_sec: float = 1.0
+    router_agent_max_attempts: int = 3
     feishu_adapter_enabled: bool = True
     feishu_adapter_poll_interval_sec: float = 60.0
     adapter_aggregate_window_sec: float = 300.0
@@ -115,6 +119,12 @@ class Config:
                 "SUPERAGENT_ROUTER_SKILL", "superagent-router").strip() or "superagent-router",
             superagent_agent=os.environ.get(
                 "SUPERAGENT_AGENT", "superagent").strip() or "superagent",
+            router_agent_enabled=_env_bool("SUPERAGENT_ROUTER_AGENT", True),
+            router_agent_acp_cli=os.environ.get(
+                "SUPERAGENT_ROUTER_AGENT_ACP_CLI", "").strip(),
+            router_agent_poll_interval_sec=_env_float(
+                "SUPERAGENT_ROUTER_AGENT_POLL_INTERVAL_SEC", 1.0),
+            router_agent_max_attempts=_env_int("SUPERAGENT_ROUTER_AGENT_MAX_ATTEMPTS", 3),
             feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", True),
             feishu_adapter_poll_interval_sec=_env_float(
                 "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),
