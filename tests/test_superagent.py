@@ -1434,13 +1434,15 @@ def test_threads_multi_thread_ticket_and_message_routing(tmp_path, monkeypatch):
         th3 = svc.get_thread(r3["thread_id"])
         assert any(x["ticket_id"] == tid for x in th3["tickets"])
 
-        # 已关闭工单被话题消息重新打开；waiting_human 被回答后恢复
+        # 已关闭工单不再自动续跑：话题消息进入待研判（交主 Superagent 决定新建/忽略）
         svc.close_ticket(tid, status="done", note="关闭")
-        reopened = svc.ingest_thread_message(
+        closed_msg = svc.ingest_thread_message(
             sup["super_id"], thread_id=th1["thread_id"], text="还有个问题",
             sender="alice", external_msg_id="om_4")
-        assert reopened["disposition"] == "routed" and reopened["reopened"] is True
-        assert svc.get_ticket(tid)["status"] == "open"
+        assert closed_msg["disposition"] == "needs_routing"
+        assert svc.get_ticket(tid)["status"] == "done"
+        assert "还有个问题" not in {i["text"] for i in svc.get_ticket(tid)["inputs"]}
+        # waiting_human 被回答后恢复
         svc.update_ticket(tid, status="waiting_human", open_question="确认口径？")
         resumed = svc.ingest_thread_message(
             sup["super_id"], thread_id=th1["thread_id"], text="口径选 A",
@@ -2715,6 +2717,40 @@ def test_self_message_can_be_backfill_context_for_later_topic(tmp_path, monkeypa
         svc.close()
 
 
+def test_closed_ticket_topic_excluded_from_candidates(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        topic_agent_enabled=True)
+    try:
+        sid = sup["super_id"]
+        th = svc.register_thread(sid, "feishu", "dm-zhu", title="朱毅坤")
+        ticket = svc.create_ticket(sid, title="已完成旧工单", dispatch_policy="auto",
+                                   thread_id=th["thread_id"])
+        tid = ticket["ticket_id"]
+        svc.update_ticket(tid, status="done")
+        svc.store.create_topic("tp-done", sid, chat_id="dm-zhu", chat_name="朱毅坤",
+                               title="旧话题", status="handed")
+        svc.store.update_topic("tp-done", ticket_id=tid, thread_ref_id=th["thread_id"])
+        svc.store.add_topic_message("tp-done", "old-1", sender="刘伟傑",
+                                    text="旧问题", dispatched=True)
+        seen_candidates = []
+
+        def fake_agent(super_id, messages, candidates):
+            seen_candidates.extend(candidates)
+            return {str(m.get("message_id")): {"action": "ignore"} for m in messages}
+
+        monkeypatch.setattr(svc, "_run_topic_agent", fake_agent)
+        res = svc.process_topic_messages(sid, [{
+            "message_id": "zhu-1", "chat_id": "dm-zhu", "chat_name": "朱毅坤",
+            "chat_type": 1, "sender": "朱毅坤", "from_id": "u_zhu",
+            "text": "我感觉都行吧，很难分发", "trigger": "dm",
+            "create_time": int(time.time())}], now=time.time())
+        assert res["created"] == 0 and res["ignored"] == 1, res
+        assert not any(c.get("topic_id") == "tp-done" for c in seen_candidates)
+    finally:
+        svc.close()
+
+
 def test_topic_cleanup_deletes_closed_ticket_and_overflow_oldest(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
@@ -3072,7 +3108,7 @@ def test_outbound_messages_marked_ai_reply_and_idempotent(tmp_path, monkeypatch)
         svc.close()
 
 
-def test_topic_retention_and_resume_original_worker_on_new_input(tmp_path, monkeypatch):
+def test_topic_retention_and_closed_ticket_new_input_goes_routing_request(tmp_path, monkeypatch):
     svc, _log_path, sup = _create(
         tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
         topic_agent_enabled=False,
@@ -3106,8 +3142,14 @@ def test_topic_retention_and_resume_original_worker_on_new_input(tmp_path, monke
         flush = svc.flush_topic_handoffs(sid)
         assert flush["handed"] == 1, flush
         ticket_after = svc.get_ticket(tid)
-        assert ticket_after["status"] == "open"
-        assert "继续问一下" in {i["text"] for i in ticket_after["inputs"]}
+        assert ticket_after["status"] == "done"
+        assert "继续问一下" not in {i["text"] for i in ticket_after["inputs"]}
+        thread_after = svc.get_thread(th["thread_id"])
+        pending_msgs = [m for m in thread_after["messages"]
+                        if m["text"] == "继续问一下"]
+        assert pending_msgs and pending_msgs[0]["disposition"] == "needs_routing"
+        events = [e for e in svc.list_events(sid) if e["type"] == "routing_request"]
+        assert len(events) == 1
 
         continued = []
         monkeypatch.setattr(
@@ -3115,9 +3157,8 @@ def test_topic_retention_and_resume_original_worker_on_new_input(tmp_path, monke
             lambda wid, prompt="": (continued.append((wid, prompt)) or
                                     {"ok": True, "worker_id": wid}))
         stats = svc._dispatcher_once(force=True)
-        assert any(x["ticket_id"] == tid and x["worker_id"] == "w-re1"
-                   for x in stats["dispatched"]), stats
-        assert [wid for wid, _ in continued] == ["w-re1"]
+        assert not stats["dispatched"]
+        assert not continued
     finally:
         svc.close()
 
