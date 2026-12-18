@@ -123,6 +123,11 @@ class SuperagentService:
         self._stop_event = threading.Event()
         self._shutting_down = False
         self._coordinator_thread: threading.Thread | None = None
+        self._dispatcher_thread: threading.Thread | None = None
+        self._dispatch_wakeup = threading.Event()
+        self._dispatch_errors: dict[str, str] = {}
+        self._feishu_adapter = None
+        self._meegle_adapter = None
 
     def _turn_timeout(self) -> float | None:
         value = float(getattr(self.cfg, "turn_timeout_sec", 0.0) or 0.0)
@@ -144,10 +149,20 @@ class SuperagentService:
         self._coordinator_thread = threading.Thread(
             target=self._coordinator_loop, daemon=True, name="superagent-coordinator")
         self._coordinator_thread.start()
+        if getattr(self.cfg, "dispatcher_enabled", True):
+            self._dispatcher_thread = threading.Thread(
+                target=self._dispatcher_loop, daemon=True, name="superagent-dispatcher")
+            self._dispatcher_thread.start()
+        try:
+            from .adapters import start_adapter_threads
+            start_adapter_threads(self)
+        except Exception:
+            logger.exception("start adapters failed")
 
     def stop(self) -> None:
         self._shutting_down = True
         self._stop_event.set()
+        self._dispatch_wakeup.set()
         with self._lock:
             turns = list(self._turns.values()) + list(self._wake_turns.values())
             keys = list(self._interactions.keys())
@@ -163,6 +178,8 @@ class SuperagentService:
             self._release_interaction(key, cancelled=True)
         if self._coordinator_thread and self._coordinator_thread.is_alive():
             self._coordinator_thread.join(timeout=2.0)
+        if self._dispatcher_thread and self._dispatcher_thread.is_alive():
+            self._dispatcher_thread.join(timeout=2.0)
         current = threading.current_thread()
         for t in threads:
             if t is not current and t.is_alive():
@@ -308,15 +325,21 @@ class SuperagentService:
             out.append(dict(item))
         return out
 
+    _TICKET_DISPATCH_POLICIES = ("auto", "confirm", "manual")
+
     def create_ticket(self, super_id: str | None, title: str, kind: str = "task",
                       summary: str = "", priority: int = 0, source: str = "superagent",
                       requester: str = "", cwd: str | None = None,
                       external_refs=None, deliverables=None,
-                      thread_id: str = "") -> dict:
+                      thread_id: str = "", workflow: str = "",
+                      instructions: str = "", dispatch_policy: str = "manual") -> dict:
         sup = self._require_super(super_id)
         title = str(title or "").strip()
         if not title:
             raise ServiceError("title is required")
+        policy = str(dispatch_policy or "manual").strip() or "manual"
+        if policy not in self._TICKET_DISPATCH_POLICIES:
+            raise ServiceError(f"invalid dispatch_policy: {dispatch_policy}")
         work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
         refs = self._normalize_external_refs(external_refs)
         dels = self._normalize_deliverables(deliverables)
@@ -333,16 +356,19 @@ class SuperagentService:
             kind=str(kind or "task").strip() or "task", summary=str(summary or ""),
             source=str(source or "superagent"), requester=str(requester or ""),
             cwd=work_cwd, priority=int(priority or 0), external_refs=refs, deliverables=dels,
-            origin_thread_id=origin_thread_id)
+            origin_thread_id=origin_thread_id, workflow=str(workflow or "").strip(),
+            instructions=str(instructions or ""), dispatch_policy=policy)
         self.store.add_ticket_history(
             ticket_id, "created",
-            f"created kind={kind or 'task'} source={source or 'superagent'}"
+            f"created kind={kind or 'task'} source={source or 'superagent'} policy={policy}"
+            + (f" workflow={workflow}" if workflow else "")
             + (f" thread={origin_thread_id}" if origin_thread_id else ""))
         if origin_thread_id:
             self.store.subscribe_thread(origin_thread_id, ticket_id, mode="active")
             self.store.add_ticket_history(
                 ticket_id, "thread_subscribed",
                 f"thread {origin_thread_id} subscribed mode=active (origin)")
+        self._wake_dispatcher()
         return self.get_ticket(ticket_id)
 
     def _ticket_view(self, ticket: dict, include_workers: bool = True,
@@ -389,7 +415,8 @@ class SuperagentService:
     def update_ticket(self, ticket_id: str, title=None, kind=None, summary=None,
                       priority=None, status=None, external_refs=None,
                       deliverables=None, open_question=None, waiting_on=None,
-                      note: str = "", add_deliverable=None) -> dict:
+                      note: str = "", add_deliverable=None, workflow=None,
+                      instructions=None, dispatch_policy=None) -> dict:
         ticket = self.store.get_ticket(str(ticket_id or "").strip())
         if not ticket:
             raise NotFound(f"ticket not found: {ticket_id}")
@@ -413,6 +440,15 @@ class SuperagentService:
             update["open_question"] = str(open_question)
         if waiting_on is not None:
             update["waiting_on"] = str(waiting_on)
+        if workflow is not None:
+            update["workflow"] = str(workflow).strip()
+        if instructions is not None:
+            update["instructions"] = str(instructions)
+        if dispatch_policy is not None:
+            policy = str(dispatch_policy).strip() or "manual"
+            if policy not in self._TICKET_DISPATCH_POLICIES:
+                raise ServiceError(f"invalid dispatch_policy: {dispatch_policy}")
+            update["dispatch_policy"] = policy
         old_status = ticket.get("status") or ""
         if status is not None:
             new_status = str(status).strip()
@@ -442,6 +478,9 @@ class SuperagentService:
             self.store.update_ticket(ticket["ticket_id"], **update)
         if note:
             self.store.add_ticket_history(ticket["ticket_id"], "note", str(note))
+        if any(k in update for k in ("status", "workflow", "instructions", "dispatch_policy")) \
+                or "deliverables" in update:
+            self._wake_dispatcher()
         return self.get_ticket(ticket["ticket_id"])
 
     def close_ticket(self, ticket_id: str, status: str = "done", note: str = "") -> dict:
@@ -491,7 +530,7 @@ class SuperagentService:
             question = (error_text or result_text or "worker failed")[:500]
             hist = f"worker {worker_id} failed: {(error_text or '')[:300]}"
         else:
-            new_status, waiting = "open", ""
+            new_status, waiting = "idle", ""
             question = ""
             hist = f"worker {worker_id} stopped: {(error_text or '')[:200]}"
         changed = (cur_status != new_status
@@ -506,6 +545,7 @@ class SuperagentService:
                 tid,
                 add_deliverable={"type": "worker_result", "worker_id": worker_id,
                                  "summary": result_text[:500]})
+        self._wake_dispatcher()
 
     def _ticket_on_worker_attention(self, worker_id: str, message: str) -> None:
         tid = self._ticket_id_for_worker(worker_id)
@@ -617,9 +657,21 @@ class SuperagentService:
         ticket_input = self.store.add_ticket_input(
             ticket["ticket_id"], str(thread_id or ""), str(external_msg_id or ""),
             str(sender or ""), text, status="pending")
+        old_status = ticket.get("status") or ""
+        if old_status in _TICKET_CLOSED_STATUSES:
+            self.store.update_ticket(ticket["ticket_id"], status="open", closed_at=None,
+                                     waiting_on="", open_question="")
+            self.store.add_ticket_history(
+                ticket["ticket_id"], "status", f"{old_status} -> open (reopened by input)")
+        elif old_status in ("waiting_human", "idle"):
+            self.store.update_ticket(ticket["ticket_id"], status="open",
+                                     waiting_on="", open_question="")
+            self.store.add_ticket_history(
+                ticket["ticket_id"], "status", f"{old_status} -> open (resumed by input)")
         self.store.add_ticket_history(
             ticket["ticket_id"], "input_added",
             f"source={source or 'manual'} sender={sender or '-'}: {text[:300]}")
+        self._wake_dispatcher()
         return {"ok": True, "ticket_id": ticket["ticket_id"], "input": ticket_input}
 
     def get_thread(self, thread_id: str) -> dict:
@@ -708,10 +760,11 @@ class SuperagentService:
                                      waiting_on="", open_question="")
             self.store.add_ticket_history(tid, "status", f"{old_status} -> open (reopened by thread message)")
             reopened = True
-        elif old_status == "waiting_human":
+        elif old_status in ("waiting_human", "idle"):
             self.store.update_ticket(tid, status="open", waiting_on="", open_question="")
             self.store.add_ticket_history(tid, "status", f"{old_status} -> open (resumed by thread message)")
             resumed = True
+        self._wake_dispatcher()
         return ticket_input, reopened, resumed
 
     def ingest_thread_message(self, super_id: str | None = None, source: str = "",
@@ -857,7 +910,8 @@ class SuperagentService:
                      acp_cli: str | None = None, ticket_id: str | None = None,
                      kind: str = "task", summary: str = "", external_refs=None,
                      deliverables=None, source: str = "superagent",
-                     thread_id: str = "") -> dict:
+                     thread_id: str = "", workflow: str = "",
+                     instructions: str = "", dispatch_policy: str = "manual") -> dict:
         if not task or not task.strip():
             raise ServiceError("task is required")
         sup = self._require_super(super_id)
@@ -880,7 +934,8 @@ class SuperagentService:
                 super_id=sup["super_id"], title=worker_title, kind=kind or "task",
                 summary=summary or task_text[:500], source=source or "superagent",
                 cwd=work_cwd, external_refs=external_refs, deliverables=deliverables,
-                thread_id=thread_id)
+                thread_id=thread_id, workflow=workflow, instructions=instructions,
+                dispatch_policy=dispatch_policy)
         self.store.create_worker(
             worker_id=worker_id, super_id=sup["super_id"], title=worker_title,
             prompt=task_text, backend=backend, cwd=work_cwd, model=model or "",
@@ -1258,6 +1313,218 @@ class SuperagentService:
             payload["source"] = source
         self.store.add_event(worker["super_id"], worker_id, event_type, summary, payload)
         return True
+
+    def _wake_dispatcher(self) -> None:
+        try:
+            self._dispatch_wakeup.set()
+        except Exception:
+            pass
+
+    def _emit_ticket_event(self, super_id: str, event_type: str, summary: str,
+                           payload: dict | None = None) -> int:
+        body = dict(payload or {})
+        body.setdefault("details", summary)
+        return self.store.add_event(super_id, None, event_type, summary, body)
+
+    def _ticket_has_active_worker(self, workers: list[dict]) -> bool:
+        for w in workers:
+            wid = w.get("worker_id")
+            with self._lock:
+                tracked = wid in self._turns
+            if tracked:
+                return True
+            if (w.get("status") or "") in ("queued", "starting", "running", "needs_attention"):
+                return True
+        return False
+
+    def _build_dispatch_prompt(self, ticket: dict) -> str:
+        lines = [
+            "[Ticket Dispatch]",
+            f"工单: {ticket.get('ticket_id') or ''} | {ticket.get('title') or ''}",
+        ]
+        if ticket.get("kind"):
+            lines.append(f"类型: {ticket.get('kind')}")
+        summary = str(ticket.get("summary") or "").strip()
+        if summary:
+            lines.append(f"任务: {summary}")
+        workflow = str(ticket.get("workflow") or "").strip()
+        if workflow:
+            lines.append(f"工作流/技能: {workflow}（请加载并遵循对应流程）")
+        instructions = str(ticket.get("instructions") or "").strip()
+        if instructions:
+            lines.append(f"要求/提示词:\n{instructions}")
+        refs = ticket.get("external_refs") or []
+        if refs:
+            lines.append("外部单据/引用:")
+            for ref in refs:
+                if not isinstance(ref, dict):
+                    continue
+                bits = [str(ref.get(k)) for k in ("type", "id", "title", "url") if ref.get(k)]
+                if bits:
+                    lines.append("- " + " | ".join(bits))
+        return "\n".join(lines)
+
+    def _dispatcher_loop(self) -> None:
+        interval = max(0.05, float(getattr(self.cfg, "dispatcher_poll_interval_sec", 2.0) or 2.0))
+        while not self._stop_event.is_set():
+            self._dispatch_wakeup.clear()
+            try:
+                self._dispatcher_once()
+            except Exception:
+                logger.exception("dispatcher tick failed")
+            if self._stop_event.is_set():
+                break
+            self._dispatch_wakeup.wait(interval)
+            if self._stop_event.is_set():
+                break
+
+    def _dispatcher_once(self, force: bool = False) -> dict:
+        """消费工单的确定性派发循环：只按工单状态/策略/workflow 派发，不做语义判断。"""
+        stats: dict = {"dispatched": [], "waiting_confirmation": [], "skipped": 0}
+        if not force and not getattr(self.cfg, "dispatcher_enabled", True):
+            return stats
+        limit = int(getattr(self.cfg, "dispatcher_max_concurrency", 0) or 0)
+        active_count = 0
+        if limit > 0:
+            for w in self.store.list_workers():
+                with self._lock:
+                    tracked = w["worker_id"] in self._turns
+                if tracked or (w.get("status") or "") in (
+                        "queued", "starting", "running", "needs_attention"):
+                    active_count += 1
+        tickets = self.store.list_tickets(include_closed=False, limit=500)
+        for ticket in reversed(tickets):
+            tid = ticket["ticket_id"]
+            policy = str(ticket.get("dispatch_policy") or "manual")
+            if policy not in ("auto", "confirm"):
+                continue
+            status = str(ticket.get("status") or "")
+            if status in ("working", "blocked", "waiting_human"):
+                continue
+            workers = self.store.list_ticket_workers(tid)
+            if self._ticket_has_active_worker(workers):
+                continue
+            pending = self.store.list_ticket_inputs(tid, pending_only=True, limit=10)
+            needs = (status == "open") or (status in ("ready", "failed") and bool(pending))
+            if not needs:
+                continue
+            if policy == "confirm":
+                question = f"确认执行工单「{ticket.get('title') or tid}」？"
+                self.store.update_ticket(tid, status="waiting_human", waiting_on="human",
+                                         open_question=question)
+                self.store.add_ticket_history(tid, "dispatch_confirmation_requested", question)
+                self._emit_ticket_event(
+                    ticket["super_id"], "ticket_attention",
+                    f"工单 {tid} ({ticket.get('title') or ''}) 等待确认是否派发",
+                    {"ticket_id": tid, "title": ticket.get("title") or "",
+                     "workflow": ticket.get("workflow") or "",
+                     "instructions": ticket.get("instructions") or "",
+                     "details": question})
+                stats["waiting_confirmation"].append(tid)
+                continue
+            if limit > 0 and active_count >= limit:
+                stats["skipped"] += 1
+                continue
+            prompt = self._build_dispatch_prompt(ticket)
+            existing_worker = None
+            for w in reversed(workers):
+                if w.get("conversation_id"):
+                    existing_worker = w
+                    break
+            try:
+                if existing_worker is not None:
+                    self.continue_worker(existing_worker["worker_id"], prompt)
+                    dispatched_worker = existing_worker["worker_id"]
+                else:
+                    res = self.spawn_worker(
+                        ticket["super_id"], prompt,
+                        title=ticket.get("title") or "",
+                        cwd=ticket.get("cwd") or None, ticket_id=tid)
+                    dispatched_worker = res["worker_id"]
+                self.store.update_ticket(
+                    tid, dispatch_attempts=int(ticket.get("dispatch_attempts") or 0) + 1,
+                    last_dispatched_at=_now())
+                self.store.add_ticket_history(
+                    tid, "dispatched",
+                    f"policy=auto worker={dispatched_worker} "
+                    f"workflow={ticket.get('workflow') or '-'} attempts="
+                    f"{int(ticket.get('dispatch_attempts') or 0) + 1}")
+                self._dispatch_errors.pop(tid, None)
+                stats["dispatched"].append({"ticket_id": tid,
+                                            "worker_id": dispatched_worker})
+                active_count += 1
+            except Exception as e:
+                err = str(e)
+                logger.warning("dispatch ticket %s failed: %s", tid, err)
+                if self._dispatch_errors.get(tid) != err:
+                    self._dispatch_errors[tid] = err
+                    self.store.add_ticket_history(tid, "dispatch_failed", err[:500])
+        return stats
+
+    def poll_feishu_once(self, super_id: str | None = None) -> dict:
+        from .adapters import FeishuWorkHubAdapter
+        adapter = self._feishu_adapter
+        if adapter is None:
+            sid = (super_id or getattr(self.cfg, "feishu_adapter_super_id", "")
+                   or self._require_super(None)["super_id"])
+            adapter = FeishuWorkHubAdapter(self, sid, self.cfg)
+            self._feishu_adapter = adapter
+        return adapter.poll_once()
+
+    def poll_meegle_once(self, super_id: str | None = None) -> dict:
+        from .adapters import MeegleAdapter
+        adapter = self._meegle_adapter
+        if adapter is None:
+            sid = (super_id or getattr(self.cfg, "meegle_adapter_super_id", "")
+                   or self._require_super(None)["super_id"])
+            adapter = MeegleAdapter(self, sid, self.cfg)
+            self._meegle_adapter = adapter
+        return adapter.poll_once()
+
+    def handle_source_message(self, super_id: str | None = None, source: str = "",
+                              external_id: str = "", thread_id: str = "",
+                              text: str = "", sender: str = "",
+                              external_msg_id: str = "", channel_ref: dict | None = None,
+                              ticket_id: str = "", title: str = "",
+                              external_refs=None) -> dict:
+        """适配器入口：幂等入库并按规则路由；needs_routing/手动单会发事件唤醒 Superagent。"""
+        sup = self._require_super(super_id or None)
+        result = self.ingest_thread_message(
+            super_id=sup["super_id"], source=source, external_id=external_id,
+            thread_id=thread_id, text=text, sender=sender,
+            external_msg_id=external_msg_id, channel_ref=channel_ref,
+            ticket_id=ticket_id, title=title)
+        result["super_id"] = sup["super_id"]
+        if result.get("duplicate"):
+            return result
+        if result.get("disposition") == "needs_routing":
+            refs = self._normalize_external_refs(external_refs) if external_refs else []
+            detail_text = (f"来源={source or '-'} 话题={result.get('thread_id') or '-'} "
+                           f"发送者={sender or '-'}: {str(text or '')[:400]}")
+            payload = {
+                "source": source, "thread_id": result.get("thread_id"),
+                "message_seq": result.get("message_seq"),
+                "external_msg_id": external_msg_id, "sender": sender,
+                "text": str(text or "")[:2000],
+                "candidates": result.get("candidates") or [],
+                "external_refs": refs,
+                "details": detail_text,
+            }
+            self._emit_ticket_event(
+                sup["super_id"], "routing_request",
+                f"来源 {source or '-'} 收到待研判消息（话题 {result.get('thread_id') or '-'}）",
+                payload)
+        elif result.get("disposition") == "routed":
+            ticket = result.get("ticket") or {}
+            if ticket.get("dispatch_policy") == "manual":
+                self._emit_ticket_event(
+                    sup["super_id"], "ticket_input",
+                    f"工单 {ticket.get('ticket_id') or '-'} 收到新输入（手动派发）",
+                    {"ticket_id": ticket.get("ticket_id"), "thread_id": result.get("thread_id"),
+                     "details": f"来自话题 {result.get('thread_id')} 发送者 {sender or '-'}: "
+                                f"{str(text or '')[:400]}"})
+            self._wake_dispatcher()
+        return result
 
     # ------------------------------------------------------------------
     # 启动恢复：daemon 重启后接管 DB 中残留的在途 worker
@@ -1800,7 +2067,8 @@ class SuperagentService:
             payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
             lines.append(
                 f"- event#{ev['seq']} type={ev['type']} worker={ev.get('worker_id') or '-'} | {ev.get('summary', '')}")
-            details = payload.get("result_excerpt") or payload.get("options") or ""
+            details = (payload.get("details") or payload.get("result_excerpt")
+                       or payload.get("options") or payload.get("text") or "")
             if details:
                 text = str(details)
                 if len(text) > 1200:

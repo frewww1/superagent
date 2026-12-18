@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS tickets (
     waiting_on TEXT NOT NULL DEFAULT '',
     active_worker_id TEXT NOT NULL DEFAULT '',
     origin_thread_id TEXT NOT NULL DEFAULT '',
+    workflow TEXT NOT NULL DEFAULT '',
+    instructions TEXT NOT NULL DEFAULT '',
+    dispatch_policy TEXT NOT NULL DEFAULT 'manual',
+    dispatch_attempts INTEGER NOT NULL DEFAULT 0,
+    last_dispatched_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     closed_at TEXT
@@ -127,6 +132,13 @@ CREATE TABLE IF NOT EXISTS ticket_inputs (
     delivered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ticket_inputs_ticket ON ticket_inputs(ticket_id, seq);
+CREATE TABLE IF NOT EXISTS adapter_state (
+    adapter TEXT NOT NULL,
+    state_key TEXT NOT NULL,
+    value TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (adapter, state_key)
+);
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     super_id TEXT NOT NULL,
@@ -166,6 +178,15 @@ class Store:
         if ticket_cols and "origin_thread_id" not in ticket_cols:
             self._conn.execute(
                 "ALTER TABLE tickets ADD COLUMN origin_thread_id TEXT NOT NULL DEFAULT ''")
+        for col, ddl in (
+            ("workflow", "ALTER TABLE tickets ADD COLUMN workflow TEXT NOT NULL DEFAULT ''"),
+            ("instructions", "ALTER TABLE tickets ADD COLUMN instructions TEXT NOT NULL DEFAULT ''"),
+            ("dispatch_policy", "ALTER TABLE tickets ADD COLUMN dispatch_policy TEXT NOT NULL DEFAULT 'manual'"),
+            ("dispatch_attempts", "ALTER TABLE tickets ADD COLUMN dispatch_attempts INTEGER NOT NULL DEFAULT 0"),
+            ("last_dispatched_at", "ALTER TABLE tickets ADD COLUMN last_dispatched_at TEXT"),
+        ):
+            if ticket_cols and col not in ticket_cols:
+                self._conn.execute(ddl)
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_workers_ticket ON workers(ticket_id)")
         self._conn.commit()
 
@@ -273,6 +294,52 @@ class Store:
         vals.append(worker_id)
         with self._lock, self._conn:
             self._conn.execute(f"UPDATE workers SET {', '.join(sets)} WHERE worker_id=?", vals)
+
+    # ---------------- adapter state ----------------
+    def get_adapter_state(self, adapter: str, state_key: str, default=None):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM adapter_state WHERE adapter=? AND state_key=?",
+                (adapter, state_key)).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value"])
+        except Exception:
+            return default
+
+    def set_adapter_state(self, adapter: str, state_key: str, value) -> None:
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO adapter_state (adapter,state_key,value,updated_at) VALUES (?,?,?,?) "
+                "ON CONFLICT(adapter,state_key) DO UPDATE SET value=excluded.value, "
+                "updated_at=excluded.updated_at",
+                (adapter, state_key, json.dumps(value, ensure_ascii=False), now))
+
+    def list_adapter_state(self, adapter: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM adapter_state WHERE adapter=? ORDER BY state_key",
+                (adapter,)).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["value"] = json.loads(item.get("value") or "null")
+            except Exception:
+                item["value"] = None
+            out.append(item)
+        return out
+
+    def delete_adapter_state(self, adapter: str, state_key: str | None = None) -> None:
+        with self._lock, self._conn:
+            if state_key is None:
+                self._conn.execute("DELETE FROM adapter_state WHERE adapter=?", (adapter,))
+            else:
+                self._conn.execute(
+                    "DELETE FROM adapter_state WHERE adapter=? AND state_key=?",
+                    (adapter, state_key))
 
     # ---------------- events ----------------
     def add_event(self, super_id: str, worker_id: str | None, event_type: str,
@@ -392,18 +459,20 @@ class Store:
                       summary: str, source: str, requester: str, cwd: str,
                       priority: int = 0, external_refs: list | None = None,
                       deliverables: list | None = None, status: str = "open",
-                      origin_thread_id: str = "") -> dict:
+                      origin_thread_id: str = "", workflow: str = "",
+                      instructions: str = "", dispatch_policy: str = "manual") -> dict:
         now = _now()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO tickets (ticket_id,super_id,title,kind,status,priority,summary,"
                 "source,requester,cwd,external_refs,deliverables,open_question,waiting_on,"
-                "active_worker_id,origin_thread_id,created_at,updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'','','',?,?,?)",
+                "active_worker_id,origin_thread_id,workflow,instructions,dispatch_policy,"
+                "dispatch_attempts,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'','','',?,?,?,?,0,?,?)",
                 (ticket_id, super_id, title, kind, status, int(priority), summary, source,
                  requester, cwd, json.dumps(external_refs or [], ensure_ascii=False),
                  json.dumps(deliverables or [], ensure_ascii=False), origin_thread_id or "",
-                 now, now))
+                 workflow or "", instructions or "", dispatch_policy or "manual", now, now))
         return self.get_ticket(ticket_id)
 
     def get_ticket(self, ticket_id: str) -> Optional[dict]:
@@ -436,7 +505,9 @@ class Store:
     def update_ticket(self, ticket_id: str, **fields) -> None:
         allowed = {"title", "kind", "status", "priority", "summary", "source", "requester",
                    "cwd", "external_refs", "deliverables", "open_question", "waiting_on",
-                   "active_worker_id", "closed_at", "origin_thread_id"}
+                   "active_worker_id", "closed_at", "origin_thread_id", "workflow",
+                   "instructions", "dispatch_policy", "dispatch_attempts",
+                   "last_dispatched_at"}
         sets, vals = [], []
         for k, v in fields.items():
             if k not in allowed:

@@ -49,6 +49,26 @@ class Config:
     recovery_poll_interval_sec: float = 2.0
     recovery_timeout_sec: float = 0.0
     recovery_pending_stale_sec: float = 120.0
+    dispatcher_enabled: bool = True
+    dispatcher_poll_interval_sec: float = 2.0
+    dispatcher_max_concurrency: int = 0
+    feishu_adapter_enabled: bool = False
+    feishu_adapter_poll_interval_sec: float = 60.0
+    feishu_adapter_initial_lookback_sec: float = 600.0
+    feishu_adapter_overlap_sec: float = 120.0
+    feishu_adapter_chat_refresh_sec: float = 600.0
+    feishu_adapter_cli: str = "larkcli-plus"
+    feishu_adapter_super_id: str = ""
+    feishu_adapter_ignore_self: bool = True
+    feishu_adapter_max_chats: int = 0
+    meegle_adapter_enabled: bool = False
+    meegle_adapter_poll_interval_sec: float = 120.0
+    meegle_adapter_cli: str = "meegle"
+    meegle_adapter_super_id: str = ""
+    meegle_adapter_action: str = "todo"
+    meegle_adapter_todo_scope: str = "all"
+    meegle_adapter_max_pages: int = 10
+    meegle_adapter_notify_existing: bool = False
 
     @classmethod
     def from_env(cls, **overrides) -> "Config":
@@ -73,6 +93,35 @@ class Config:
             recovery_timeout_sec=_env_float("SUPERAGENT_RECOVERY_TIMEOUT_SEC", 0.0),
             recovery_pending_stale_sec=_env_float(
                 "SUPERAGENT_RECOVERY_PENDING_STALE_SEC", 120.0),
+            dispatcher_enabled=_env_bool("SUPERAGENT_DISPATCHER", True),
+            dispatcher_poll_interval_sec=_env_float(
+                "SUPERAGENT_DISPATCHER_POLL_INTERVAL_SEC", 2.0),
+            dispatcher_max_concurrency=_env_int(
+                "SUPERAGENT_DISPATCHER_MAX_CONCURRENCY", 0),
+            feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", False),
+            feishu_adapter_poll_interval_sec=_env_float(
+                "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),
+            feishu_adapter_initial_lookback_sec=_env_float(
+                "SUPERAGENT_FEISHU_INITIAL_LOOKBACK_SEC", 600.0),
+            feishu_adapter_overlap_sec=_env_float(
+                "SUPERAGENT_FEISHU_OVERLAP_SEC", 120.0),
+            feishu_adapter_chat_refresh_sec=_env_float(
+                "SUPERAGENT_FEISHU_CHAT_REFRESH_SEC", 600.0),
+            feishu_adapter_cli=os.environ.get("SUPERAGENT_FEISHU_CLI", "larkcli-plus"),
+            feishu_adapter_super_id=os.environ.get("SUPERAGENT_FEISHU_SUPER_ID", "").strip(),
+            feishu_adapter_ignore_self=_env_bool("SUPERAGENT_FEISHU_IGNORE_SELF", True),
+            feishu_adapter_max_chats=_env_int("SUPERAGENT_FEISHU_MAX_CHATS", 0),
+            meegle_adapter_enabled=_env_bool("SUPERAGENT_MEEGLE_ADAPTER", False),
+            meegle_adapter_poll_interval_sec=_env_float(
+                "SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC", 120.0),
+            meegle_adapter_cli=os.environ.get("SUPERAGENT_MEEGLE_CLI", "meegle"),
+            meegle_adapter_super_id=os.environ.get("SUPERAGENT_MEEGLE_SUPER_ID", "").strip(),
+            meegle_adapter_action=os.environ.get("SUPERAGENT_MEEGLE_ACTION", "todo").strip() or "todo",
+            meegle_adapter_todo_scope=os.environ.get(
+                "SUPERAGENT_MEEGLE_TODO_SCOPE", "all").strip() or "all",
+            meegle_adapter_max_pages=_env_int("SUPERAGENT_MEEGLE_MAX_PAGES", 10),
+            meegle_adapter_notify_existing=_env_bool(
+                "SUPERAGENT_MEEGLE_NOTIFY_EXISTING", False),
         )
         for key, value in overrides.items():
             if value is not None and hasattr(cfg, key):

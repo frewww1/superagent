@@ -204,7 +204,10 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     cwd=body.get("cwd"),
                     external_refs=body.get("external_refs"),
                     deliverables=body.get("deliverables"),
-                    thread_id=str(body.get("thread_id") or ""))
+                    thread_id=str(body.get("thread_id") or ""),
+                    workflow=str(body.get("workflow") or ""),
+                    instructions=str(body.get("instructions") or ""),
+                    dispatch_policy=str(body.get("dispatch_policy") or "manual"))
                 return 200, {"ok": True, "ticket": ticket}
             if method == "GET" and len(parts) == 3:
                 return 200, {"ok": True, "ticket": svc.get_ticket(parts[2])}
@@ -212,7 +215,8 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                 kwargs = {}
                 for key in ("title", "kind", "summary", "priority", "status",
                             "external_refs", "deliverables", "open_question",
-                            "waiting_on", "note"):
+                            "waiting_on", "note", "workflow", "instructions",
+                            "dispatch_policy"):
                     if key in body and body[key] is not None:
                         kwargs[key] = body[key]
                 if "add_deliverable" in body and body["add_deliverable"] is not None:
@@ -259,6 +263,9 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     deliverables=body.get("deliverables"),
                     source=str(body.get("source") or "superagent"),
                     thread_id=str(body.get("thread_id") or ""),
+                    workflow=str(body.get("workflow") or ""),
+                    instructions=str(body.get("instructions") or ""),
+                    dispatch_policy=str(body.get("dispatch_policy") or "manual"),
                 )
                 return 200, {"ok": True, "worker": worker}
             if len(parts) == 3 and method == "GET":
@@ -302,6 +309,15 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         if method == "POST" and parts == ["api", "hooks", "event"]:
             result = svc.hook_event(body)
             return 200, result
+
+        if method == "POST" and parts == ["api", "adapters", "feishu", "poll"]:
+            return 200, {"ok": True, "result": svc.poll_feishu_once(body.get("super_id"))}
+        if method == "POST" and parts == ["api", "adapters", "meegle", "poll"]:
+            return 200, {"ok": True, "result": svc.poll_meegle_once(body.get("super_id"))}
+        if method == "GET" and parts == ["api", "adapters"]:
+            return 200, {"ok": True,
+                         "feishu": svc.store.list_adapter_state("feishu"),
+                         "meegle": svc.store.list_adapter_state("meegle")}
 
         if len(parts) == 2 and parts[:2] == ["api", "events"] and method == "GET":
             include = str(query.get("include_delivered", "1")).lower() not in ("0", "false", "no")

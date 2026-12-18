@@ -1616,6 +1616,266 @@ def test_store_migrates_legacy_workers_and_tickets_schema(tmp_path):
         st.close()
 
 
+def test_dispatcher_auto_dispatch_confirm_policy_and_followup(tmp_path, monkeypatch):
+    svc, log_path, sup = _create(tmp_path, monkeypatch, dispatcher_enabled=False)
+    try:
+        ticket = svc.create_ticket(
+            sup["super_id"], title="实现活动接口", kind="requirement",
+            summary="实现活动接口并产出报告",
+            workflow="sgr-lite-adversarial-pipeline",
+            instructions="按流水线完成实现、门禁与报告",
+            dispatch_policy="auto",
+            external_refs=[{"type": "meegle_story", "id": "7001"}])
+        tid = ticket["ticket_id"]
+        assert ticket["workflow"] == "sgr-lite-adversarial-pipeline"
+        assert ticket["dispatch_policy"] == "auto"
+        stats = svc._dispatcher_once(force=True)
+        assert len(stats["dispatched"]) == 1
+        assert stats["dispatched"][0]["ticket_id"] == tid
+        wid = stats["dispatched"][0]["worker_id"]
+        _wait_until(lambda: any(
+            r.get("type") == "prompt"
+            and "sgr-lite-adversarial-pipeline" in (r.get("text") or "")
+            and "按流水线完成实现、门禁与报告" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="dispatch prompt has workflow/instructions")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="auto dispatched worker complete")
+        t = svc.get_ticket(tid)
+        assert t["status"] == "ready" and t["dispatch_attempts"] == 1
+        # 无新输入时不会重复派发
+        stats2 = svc._dispatcher_once(force=True)
+        assert stats2["dispatched"] == []
+        # 追加输入后自动续跑同一个 worker，且把 inputs 注入 prompt
+        svc.add_ticket_input(tid, "把参数改成 30", sender="me")
+        stats3 = svc._dispatcher_once(force=True)
+        assert len(stats3["dispatched"]) == 1
+        assert stats3["dispatched"][0]["worker_id"] == wid
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "把参数改成 30" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="followup input delivered")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="auto followup complete")
+        t = svc.get_ticket(tid)
+        assert t["dispatch_attempts"] == 2
+        assert any(h["kind"] == "dispatched" for h in t["history"])
+
+        # confirm 策略：先置 waiting_human 发事件，确认后（改 auto/status open）才派发
+        c = svc.create_ticket(sup["super_id"], title="需要确认的任务", kind="research",
+                              workflow="research", dispatch_policy="confirm")
+        cid = c["ticket_id"]
+        s = svc._dispatcher_once(force=True)
+        assert cid in s["waiting_confirmation"]
+        c = svc.get_ticket(cid)
+        assert c["status"] == "waiting_human" and "确认执行工单" in c["open_question"]
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "ticket_attention" and e["payload"].get("ticket_id") == cid]
+        assert len(events) == 1
+        svc._dispatcher_once(force=True)
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "ticket_attention" and e["payload"].get("ticket_id") == cid]
+        assert len(events) == 1
+        assert not svc.store.list_ticket_workers(cid)
+        svc.update_ticket(cid, status="open", dispatch_policy="auto")
+        s2 = svc._dispatcher_once(force=True)
+        assert any(x["ticket_id"] == cid for x in s2["dispatched"])
+        wcid = svc.store.list_ticket_workers(cid)[0]["worker_id"]
+        _wait_until(lambda: svc.get_worker(wcid)["status"] == "completed",
+                    desc="confirmed ticket worker complete")
+
+        # manual 策略不会自动派发
+        m = svc.create_ticket(sup["super_id"], title="手动任务", kind="research",
+                              dispatch_policy="manual")
+        svc._dispatcher_once(force=True)
+        assert not svc.store.list_ticket_workers(m["ticket_id"])
+        assert svc.get_ticket(m["ticket_id"])["status"] == "open"
+
+        try:
+            svc.create_ticket(sup["super_id"], title="bad", dispatch_policy="whatever")
+            raise AssertionError("expected invalid dispatch_policy")
+        except Exception as e:
+            assert "invalid dispatch_policy" in str(e)
+    finally:
+        svc.close()
+
+
+def test_feishu_workhub_adapter_polls_all_chats_and_routes(tmp_path, monkeypatch):
+    fake_cli = tmp_path / "fake_lark.py"
+    fixture = tmp_path / "feishu_fixture.json"
+    fake_cli.write_text(
+        "import json, os, sys\n"
+        "d = json.load(open(os.environ['FAKE_FEISHU_FIXTURE'], encoding='utf-8'))\n"
+        "a = sys.argv[1:]\n"
+        "if a[:1] == ['whoami']:\n"
+        "    print(json.dumps({'ok': True, 'onBehalfOf': {'openId': 'ou_self'}})); sys.exit(0)\n"
+        "if a[:2] == ['im', '+chat-list']:\n"
+        "    print(json.dumps({'ok': True, 'data': {'chats': d.get('chats', []), 'has_more': False}})); sys.exit(0)\n"
+        "if a[:2] == ['im', '+chat-messages-list']:\n"
+        "    cid = a[a.index('--chat-id') + 1]\n"
+        "    msgs = d.get('messages', {}).get(cid, [])\n"
+        "    print(json.dumps({'ok': True, 'data': {'messages': msgs, 'has_more': False}})); sys.exit(0)\n"
+        "print(json.dumps({'ok': False, 'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
+        encoding="utf-8")
+    monkeypatch.setenv("FAKE_FEISHU_FIXTURE", str(fixture))
+    monkeypatch.setenv("MSYS_NO_PATHCONV", "1")
+    cli = json.dumps([sys.executable, str(fake_cli)])
+    svc, log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False,
+        feishu_adapter_cli=cli, feishu_adapter_enabled=False,
+        feishu_adapter_ignore_self=True)
+    try:
+        chats = [
+            {"chat_id": "oc_chat1", "name": "研发群", "chat_mode": "group"},
+            {"chat_id": "oc_chat2", "name": "私聊", "chat_mode": "p2p"},
+        ]
+        msg1 = {"message_id": "om_1", "content": "第一条需求消息",
+                "sender": {"id": "ou_alice", "name": "alice", "sender_type": "user"}}
+        msg_self = {"message_id": "om_self", "content": "我自己发的",
+                    "sender": {"id": "ou_self", "name": "me", "sender_type": "user"}}
+        msg_bot = {"message_id": "om_bot", "content": "机器人消息",
+                   "sender": {"id": "ou_bot", "name": "bot", "sender_type": "bot"}}
+        msg2 = {"message_id": "om_2", "content": "私聊内容",
+                "sender": {"id": "ou_bob", "name": "bob", "sender_type": "user"}}
+        fixture.write_text(json.dumps({
+            "chats": chats,
+            "messages": {"oc_chat1": [msg1, msg_self, msg_bot], "oc_chat2": [msg2]},
+        }, ensure_ascii=False), encoding="utf-8")
+
+        r1 = svc.poll_feishu_once()
+        assert r1["chats"] == 2 and r1["messages"] == 2, r1
+        assert r1["needs_routing"] == 2 and r1["routed"] == 0
+        assert not r1["errors"]
+        threads = {t["external_id"]: t for t in svc.list_threads(sup["super_id"])}
+        assert set(threads) == {"oc_chat1", "oc_chat2"}
+        th1 = threads["oc_chat1"]
+        assert th1["source"] == "feishu"
+        th1_full = svc.get_thread(th1["thread_id"])
+        assert th1_full["messages"][0]["sender"] == "alice"
+        assert th1_full["messages"][0]["text"] == "第一条需求消息"
+        events = [e for e in svc.list_events(sup["super_id"]) if e["type"] == "routing_request"]
+        assert len(events) == 2
+        ev1 = [e for e in events if e["payload"].get("thread_id") == th1["thread_id"]][0]
+        assert "第一条需求消息" in ev1["payload"]["text"]
+
+        # 建单（挂 th1 + 订阅 th2），新消息应自动路由到同一工单并自动派发
+        ticket = svc.create_ticket(
+            sup["super_id"], title="实现需求", kind="requirement",
+            workflow="dev-workflow", instructions="完成需求并自测",
+            dispatch_policy="auto", thread_id=th1["thread_id"])
+        tid = ticket["ticket_id"]
+        svc.subscribe_thread(threads["oc_chat2"]["thread_id"], tid, mode="active")
+        msg3 = {"message_id": "om_3", "content": "补充说明A",
+                "sender": {"id": "ou_alice", "name": "alice", "sender_type": "user"}}
+        msg4 = {"message_id": "om_4", "content": "补充说明B",
+                "sender": {"id": "ou_bob", "name": "bob", "sender_type": "user"}}
+        fixture.write_text(json.dumps({
+            "chats": chats,
+            "messages": {"oc_chat1": [msg1, msg_self, msg_bot, msg3],
+                         "oc_chat2": [msg2, msg4]},
+        }, ensure_ascii=False), encoding="utf-8")
+        r2 = svc.poll_feishu_once()
+        assert r2["routed"] == 2 and r2["duplicates"] == 2, r2
+        t = svc.get_ticket(tid)
+        assert len([i for i in t["inputs"] if i["status"] == "pending"]) == 2
+        stats = svc._dispatcher_once(force=True)
+        assert any(x["ticket_id"] == tid for x in stats["dispatched"])
+        wid = svc.store.list_ticket_workers(tid)[0]["worker_id"]
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "补充说明A" in (r.get("text") or "")
+            and "补充说明B" in (r.get("text") or "")
+            and "dev-workflow" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="feishu inputs in dispatch prompt")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="feishu dispatched worker complete")
+    finally:
+        svc.close()
+
+
+def test_meegle_adapter_baseline_change_and_existing_ticket(tmp_path, monkeypatch):
+    fake_cli = tmp_path / "fake_meegle.py"
+    fixture = tmp_path / "meegle_fixture.json"
+    fake_cli.write_text(
+        "import json, os, sys\n"
+        "d = json.load(open(os.environ['FAKE_MEEGLE_FIXTURE'], encoding='utf-8'))\n"
+        "a = sys.argv[1:]\n"
+        "if a[:2] == ['mywork', 'todo']:\n"
+        "    page = a[a.index('--page-num') + 1] if '--page-num' in a else '1'\n"
+        "    items = d.get('pages', {}).get(page, [])\n"
+        "    print(json.dumps({'list': items, 'total': len(items)}, ensure_ascii=False)); sys.exit(0)\n"
+        "print(json.dumps({'error': 'unsupported ' + ' '.join(a)})); sys.exit(1)\n",
+        encoding="utf-8")
+    monkeypatch.setenv("FAKE_MEEGLE_FIXTURE", str(fixture))
+    cli = json.dumps([sys.executable, str(fake_cli)])
+    svc, log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False,
+        meegle_adapter_cli=cli, meegle_adapter_enabled=False,
+        meegle_adapter_notify_existing=False)
+    try:
+        def item(node_name, node_state):
+            return {
+                "project_key": "p1", "project_name": "Dragon",
+                "node_info": {"node_name": node_name, "node_state_key": node_state},
+                "work_item_info": {"work_item_id": 1001, "work_item_name": "商队活动",
+                                   "work_item_type_key": "story"},
+            }
+        fixture.write_text(json.dumps({"pages": {"1": [item("服务器开发", "n1")]}},
+                                      ensure_ascii=False), encoding="utf-8")
+        # 第一次只建立基线，不把存量待办全部当新事件
+        r1 = svc.poll_meegle_once()
+        assert r1["baselined"] == 1 and r1["events"] == 0, r1
+        assert not [e for e in svc.list_events(sup["super_id"]) if e["type"] == "routing_request"]
+
+        # 节点变化 -> 产生待研判事件（带 external_refs 供 Superagent 建单）
+        fixture.write_text(json.dumps({"pages": {"1": [item("测试中", "n2")]}},
+                                      ensure_ascii=False), encoding="utf-8")
+        r2 = svc.poll_meegle_once()
+        assert r2["events"] == 1 and r2["needs_routing"] == 1, r2
+        events = [e for e in svc.list_events(sup["super_id"]) if e["type"] == "routing_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["external_refs"][0]["type"] == "meegle_workitem"
+        assert payload["external_refs"][0]["id"] == "1001"
+        assert "商队活动" in payload["text"] and "测试中" in payload["text"]
+
+        # 同样的节点状态不重复产生事件
+        r2b = svc.poll_meegle_once()
+        assert r2b["events"] == 0
+
+        # Superagent 按 event 建单并路由该消息
+        ticket = svc.create_ticket(
+            sup["super_id"], title="实现商队活动", kind="requirement",
+            external_refs=payload["external_refs"], workflow="sgr-lite",
+            instructions="按流水线实现并测试", dispatch_policy="auto")
+        tid = ticket["ticket_id"]
+        routed = svc.route_thread_message(
+            payload["thread_id"], payload["external_msg_id"], ticket_id=tid)
+        assert routed["disposition"] == "routed" and routed["target_ticket_id"] == tid
+        t = svc.get_ticket(tid)
+        assert any(x["thread_id"] == payload["thread_id"] for x in t["threads"])
+        assert any("商队活动" in (i["text"] or "") and "测试中" in (i["text"] or "")
+                   for i in t["inputs"])
+
+        # 后续节点变化通过 external_ref 找到已有工单，直接 routed 成追加输入
+        fixture.write_text(json.dumps({"pages": {"1": [item("merge回trunk", "n3")]}},
+                                      ensure_ascii=False), encoding="utf-8")
+        r3 = svc.poll_meegle_once()
+        assert r3["events"] == 1 and r3["routed"] == 1 and r3["needs_routing"] == 0, r3
+        t = svc.get_ticket(tid)
+        assert any("merge回trunk" in (i["text"] or "") for i in t["inputs"])
+        # dispatcher 自动派发，prompt 带 workflow/instructions 与所有 pending inputs
+        stats = svc._dispatcher_once(force=True)
+        assert any(x["ticket_id"] == tid for x in stats["dispatched"])
+        wid = svc.store.list_ticket_workers(tid)[0]["worker_id"]
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and "sgr-lite" in (r.get("text") or "")
+            and "按流水线实现并测试" in (r.get("text") or "")
+            and "merge回trunk" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="meegle dispatch prompt")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="meegle dispatched worker complete")
+    finally:
+        svc.close()
+
+
 def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
     from superagent import autostart
 

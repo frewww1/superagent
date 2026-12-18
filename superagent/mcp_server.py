@@ -130,17 +130,20 @@ def get_worker(worker_id: str) -> str:
 def spawn_worker(task: str, title: str = "", cwd: str = "", model: str = "",
                  super_id: str = "", ticket_id: str = "", kind: str = "task",
                  summary: str = "", external_refs: list[dict] | None = None,
-                 thread_id: str = "") -> str:
+                 thread_id: str = "", workflow: str = "",
+                 instructions: str = "", dispatch_policy: str = "manual") -> str:
     """派发一个新的后台 worker 会话执行任务。
 
     ticket_id 留空时会自动新建一张工单（kind 区分 requirement/bug/acceptance/research/ops/task 等），
     传入已有 ticket_id 则把本次执行挂到该工单下（同一件事的后续尝试/续跑）。
-    thread_id 可把外部话题（飞书等）关联到这工单。
+    thread_id 可把外部话题（飞书等）关联到这工单；workflow/instructions/dispatch_policy 写入自动建单的规格。
     """
     payload = {"super_id": _sid(super_id) or None, "task": task,
                "title": title, "cwd": cwd, "model": model,
                "ticket_id": ticket_id or None, "kind": kind, "summary": summary,
-               "external_refs": external_refs, "thread_id": thread_id or None}
+               "external_refs": external_refs, "thread_id": thread_id or None,
+               "workflow": workflow, "instructions": instructions,
+               "dispatch_policy": dispatch_policy}
     return json.dumps(_request("POST", "/api/workers", payload, timeout=120), ensure_ascii=False)
 
 
@@ -149,14 +152,17 @@ def create_ticket(title: str, kind: str = "task", summary: str = "", priority: i
                   source: str = "superagent", requester: str = "", cwd: str = "",
                   external_refs: list[dict] | None = None,
                   deliverables: list[dict] | None = None, thread_id: str = "",
-                  super_id: str = "") -> str:
+                  workflow: str = "", instructions: str = "",
+                  dispatch_policy: str = "manual", super_id: str = "") -> str:
     """新建一张工单（一件事的持久容器）。external_refs 可挂 0~N 个外部单据（Meego/飞书等）；
-    自发任务（无单据无话题）external_refs 留空即可；thread_id 可把外部话题作为来源关联。"""
+    自发任务（无单据无话题）external_refs 留空即可；thread_id 可把外部话题作为来源关联；
+    workflow/instructions 写清该单要怎么执行，dispatch_policy=auto|confirm|manual 决定自动派发/先确认/手动。"""
     payload = {"super_id": _sid(super_id) or None, "title": title, "kind": kind,
                "summary": summary, "priority": int(priority), "source": source,
                "requester": requester, "cwd": cwd,
                "external_refs": external_refs, "deliverables": deliverables,
-               "thread_id": thread_id or None}
+               "thread_id": thread_id or None, "workflow": workflow,
+               "instructions": instructions, "dispatch_policy": dispatch_policy}
     return json.dumps(_request("POST", "/api/tickets", payload), ensure_ascii=False)
 
 
@@ -185,8 +191,10 @@ def update_ticket(ticket_id: str, status: str = "", summary: str = "",
                   title: str = "", kind: str = "", priority: int | None = None,
                   external_refs: list[dict] | None = None,
                   deliverables: list[dict] | None = None,
-                  add_deliverable: list[dict] | None = None) -> str:
-    """更新工单：状态/摘要/待人回答的问题/等待对象/关联单据/产出/备注（追加历史）。"""
+                  add_deliverable: list[dict] | None = None,
+                  workflow: str = "", instructions: str = "",
+                  dispatch_policy: str = "") -> str:
+    """更新工单：状态/摘要/待人回答的问题/等待对象/关联单据/产出/备注/派发规格/策略。"""
     payload: dict = {}
     if status:
         payload["status"] = status
@@ -210,6 +218,12 @@ def update_ticket(ticket_id: str, status: str = "", summary: str = "",
         payload["deliverables"] = deliverables
     if add_deliverable is not None:
         payload["add_deliverable"] = add_deliverable
+    if workflow != "":
+        payload["workflow"] = workflow
+    if instructions != "":
+        payload["instructions"] = instructions
+    if dispatch_policy:
+        payload["dispatch_policy"] = dispatch_policy
     return json.dumps(_request("POST", f"/api/tickets/{ticket_id}/update", payload),
                       ensure_ascii=False)
 
