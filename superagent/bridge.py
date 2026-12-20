@@ -1,14 +1,11 @@
-"""只读探测 CodeBuddy IDE 窗口的命名管道：列出会话 / 取当前活跃会话。
+"""只读探测 CodeBuddy IDE 窗口的命名管道：解析已注册的工作区 cwd。
 
-用于 MCP 工具在拿不到对话身份时（MCP 进程环境与对话无绑定）推断当前 IDE 标签页。
-会话内 Bash 工具可通过 CODEBUDDY_SESSION_ID 精确取自身会话，优先用那个。
+buddycn ACP 需要传入 IDE 已注册的工作区路径（盘符大小写/分隔符可能不同），
+由 `registered_cwd` 从 IDE ACP 注册端点中匹配等价 cwd。
 """
 import glob
 import json
 import os
-import queue
-import threading
-import time
 
 
 def _alive(pid: int) -> bool:
@@ -74,98 +71,6 @@ def _registry_endpoints(cwd: str | None = None) -> list[dict]:
         entries.append(data)
     entries.sort(key=lambda d: d.get("updatedAt") or 0, reverse=True)
     return entries
-
-
-def _pipe_conversations(endpoint: dict, pid: int | None = None,
-                        limit: int = 50, timeout: float = 2.5) -> dict:
-    f = open(endpoint["socket"], "r+b", buffering=0)
-    q: queue.Queue = queue.Queue()
-
-    def reader():
-        buf = b""
-        try:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        q.put(json.loads(line.decode("utf-8", errors="replace")))
-                    except Exception:
-                        continue
-        except Exception:
-            pass
-        q.put(None)
-
-    threading.Thread(target=reader, daemon=True, name="bridge-reader").start()
-
-    def send(obj: dict) -> None:
-        f.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-
-    def wait_response(req_id: int, wait: float) -> dict:
-        deadline = time.time() + wait
-        while True:
-            remain = deadline - time.time()
-            if remain <= 0:
-                raise TimeoutError("bridge timeout")
-            item = q.get(timeout=remain)
-            if item is None:
-                raise RuntimeError("bridge closed")
-            if isinstance(item, dict) and item.get("id") == req_id:
-                if "error" in item:
-                    err = item.get("error") or {}
-                    raise RuntimeError(str(err.get("message") if isinstance(err, dict) else err))
-                return item.get("result") if isinstance(item.get("result"), dict) else {}
-
-    try:
-        send({"jsonrpc": "2.0", "id": 1, "method": "bridge/initialize",
-              "params": {"token": endpoint["token"], "protocolVersion": 1,
-                         "client": {"name": "superagent-promote", "version": "0.1"}}})
-        wait_response(1, timeout)
-        send({"jsonrpc": "2.0", "id": 2, "method": "conversation/list",
-              "params": {"limit": limit}})
-        res = wait_response(2, timeout)
-        return res
-    finally:
-        try:
-            f.close()
-        except Exception:
-            pass
-
-
-def list_conversations(cwd: str | None = None, limit: int = 50) -> dict:
-    """返回 {"activeConversationId": str, "conversations": [...], "cwd": ...}。"""
-    entries = _registry_endpoints(cwd)
-    last_error = ""
-    for ep in entries[:5]:
-        try:
-            data = _pipe_conversations(ep, limit=limit)
-            convs = [c for c in (data.get("conversations") or [])
-                     if isinstance(c, dict) and isinstance(c.get("conversationId"), str)]
-            active = data.get("activeConversationId")
-            if not isinstance(active, str):
-                active = ""
-            if not active and convs:
-                convs_sorted = sorted(convs, key=lambda c: c.get("updatedAt") or 0, reverse=True)
-                active = convs_sorted[0]["conversationId"]
-            return {"conversations": convs, "activeConversationId": active,
-                    "cwd": ep.get("cwd") or ""}
-        except Exception as e:
-            last_error = str(e)
-            continue
-    if last_error:
-        raise RuntimeError(f"cannot connect to IDE bridge: {last_error}")
-    raise RuntimeError("no live CodeBuddy IDE window found for this workspace")
-
-
-def active_conversation(cwd: str | None = None) -> str:
-    data = list_conversations(cwd)
-    return str(data.get("activeConversationId") or "")
 
 
 def registered_cwd(cwd: str) -> str:

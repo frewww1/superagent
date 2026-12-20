@@ -30,31 +30,6 @@ class NotFound(ServiceError):
 SUPERAGENT_BOOTSTRAP_SUFFIX = "请回复“Superagent 已就绪”，然后等待用户或事件。"
 
 
-PROMOTE_INSTRUCTIONS = """[Superagent 已激活]
-
-你当前所在的会话刚刚被升级为 Superagent（常驻协调者）。用户只与你对话，你负责管理其他会话（worker）。
-
-工作方式：
-1. 用户提出需求时，用 MCP 工具 spawn_worker 派发后台 worker 会话，不要自己直接执行耗时/编码任务（除非用户明确要求你直接做）。
-2. 系统会在 worker 完成 / 失败 / 停止 / 待审批时，自动把事件摘要作为新消息发到本会话（以 "[Superagent event digest]" 开头）。
-3. 收到事件后，根据摘要用工具决定下一步：
-   - list_workers / get_worker：查看 worker 状态与结果
-   - spawn_worker：派发新 worker
-   - continue_worker：让某个 worker 继续/追问
-   - stop_worker：停止某个 worker
-   - resolve_interaction：处理 worker 的审批/提问（worker_id / request_id / decision）
-   - list_recent_sessions：查看最近的会话（标题/状态/在做什么），用于挑选要接管的会话
-   - get_session_detail：查看某个会话的详情（首条诉求、最近用户消息与回复）
-   - adopt_session：接管已有会话（conversation_id）
-   - unbind_worker / unbind_superagent：解绑某个 worker 或整个 superagent
-   - list_events / ack_events：查看/确认事件
-   - noop：本次事件无需动作
-4. 每次决策后用一两句话向用户汇报：当前进展 + 你的决定。不要编造未发生的工具调用。
-5. 若 MCP 工具暂不可见，请提示用户检查 superagent MCP 配置（见 superagent/mcp.example.json）。
-
-现在请回复用户“已升级为 Superagent，请告诉我需要安排的任务”，然后等待用户指令或 worker 事件。"""
-
-
 def _now() -> str:
     return datetime.now().isoformat()
 
@@ -220,73 +195,47 @@ class SuperagentService:
     # ------------------------------------------------------------------
     def create_superagent(self, name: str = "main", cwd: str | None = None,
                           acp_cli: str | None = None,
-                          bind_conversation_id: str | None = None,
                           auto_wake: bool | None = None) -> dict:
+        """创建全新的 Superagent ACP 会话（强制 bootstrap 系统规则 + agent 配置）。
+
+        Superagent 必须通过创建得到（新 ACP 会话 + agent 配置 + 引导规则），
+        不支持把已有会话升级/绑定为 Superagent。
+        """
         work_cwd = os.path.abspath(cwd or self.default_cwd)
         backend = acp_cli or self.cfg.acp_cli
         super_id = "s-" + uuid.uuid4().hex[:9]
-        bootstrap_reply = ""
         agent_name = str(getattr(self.cfg, "superagent_agent", "") or "superagent")
         router_skill = str(getattr(self.cfg, "router_skill", "") or "superagent-router")
-        if bind_conversation_id:
-            conversation_id = str(bind_conversation_id).strip()
-            if self.store.get_super_by_conversation(conversation_id):
-                raise ServiceError("conversation already bound to a superagent")
-        else:
-            rules = load_superagent_rules(work_cwd, agent_name, router_skill)
-            bootstrap_prompt = "[Superagent bootstrap]\n\n" + rules + "\n\n" + SUPERAGENT_BOOTSTRAP_SUFFIX
-            res = run_turn(
-                prompt=bootstrap_prompt,
-                conversation_id=None,
-                cwd=work_cwd,
-                acp_cli=backend,
-                timeout=self._turn_timeout(),
-                agent=agent_name,
-            )
-            if res.get("cancelled") or res.get("is_error"):
-                raise ServiceError(f"failed to create superagent conversation: "
-                                   f"{res.get('error') or res.get('stop_reason')}")
-            conversation_id = str(res.get("session_id") or "").strip()
-            if not conversation_id:
-                raise ServiceError("ACP session/new returned no sessionId")
-            bootstrap_reply = (res.get("result") or "").strip()
+        rules = load_superagent_rules(work_cwd, agent_name, router_skill)
+        bootstrap_prompt = ("[Superagent bootstrap]\n\n" + rules + "\n\n"
+                            + SUPERAGENT_BOOTSTRAP_SUFFIX)
+        res = run_turn(
+            prompt=bootstrap_prompt,
+            conversation_id=None,
+            cwd=work_cwd,
+            acp_cli=backend,
+            timeout=self._turn_timeout(),
+            agent=agent_name,
+        )
+        if res.get("cancelled") or res.get("is_error"):
+            raise ServiceError(f"failed to create superagent conversation: "
+                               f"{res.get('error') or res.get('stop_reason')}")
+        conversation_id = str(res.get("session_id") or "").strip()
+        if not conversation_id:
+            raise ServiceError("ACP session/new returned no sessionId")
+        if not res.get("agent_applied"):
+            logger.warning("superagent agent config %r was not applied by ACP session %s; "
+                           "bootstrap rules are still injected", agent_name, conversation_id)
+        bootstrap_reply = (res.get("result") or "").strip()
         sup = self.store.create_super(
             super_id=super_id, name=name or conversation_id[:8],
             conversation_id=conversation_id, cwd=work_cwd, acp_cli=backend,
             auto_wake=self.cfg.auto_wake if auto_wake is None else bool(auto_wake))
-        if not bind_conversation_id:
-            # 新建会话已用 bootstrap prompt 启动；绑定已有会话则在首次唤醒时注入会话规则
-            self.store.update_super(super_id, prompt_injected_at=_now())
-            sup = self.store.get_super(super_id) or sup
+        # 新建会话已用 bootstrap prompt 启动，后续唤醒只发事件摘要
+        self.store.update_super(super_id, prompt_injected_at=_now())
+        sup = self.store.get_super(super_id) or sup
         out = self._super_view(sup)
         out["bootstrap_reply"] = bootstrap_reply
-        return out
-
-    def promote_superagent(self, conversation_id: str, name: str = "",
-                           cwd: str | None = None,
-                           auto_wake: bool | None = None) -> dict:
-        """把已有会话（当前对话）升级/绑定为 superagent，不新建对话、不注入回合。"""
-        conv = str(conversation_id or "").strip()
-        if not conv:
-            raise ServiceError("conversation_id is required")
-        existing = self.store.get_super_by_conversation(conv)
-        if existing:
-            out = self._super_view(existing)
-            out["already"] = True
-            out["instructions"] = PROMOTE_INSTRUCTIONS
-            return out
-        worker = self.store.find_worker_by_conversation(conv)
-        if worker:
-            raise ServiceError("conversation is already managed as a worker; cannot promote")
-        super_id = "s-" + uuid.uuid4().hex[:9]
-        work_cwd = os.path.abspath(cwd or self.default_cwd)
-        sup = self.store.create_super(
-            super_id=super_id, name=name or conv[:8],
-            conversation_id=conv, cwd=work_cwd, acp_cli=self.cfg.acp_cli,
-            auto_wake=self.cfg.auto_wake if auto_wake is None else bool(auto_wake))
-        out = self._super_view(sup)
-        out["already"] = False
-        out["instructions"] = PROMOTE_INSTRUCTIONS
         return out
 
     def _require_super(self, super_id: str | None) -> dict:

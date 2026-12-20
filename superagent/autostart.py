@@ -1,6 +1,6 @@
 """按需自动拉起 superagent 协调服务（detached 后台进程）。
 
-供 MCP server / promote 脚本 / CLI 使用：健康检查失败时自动 `python -m superagent serve`
+供 MCP server / CLI 使用：健康检查失败时自动 `python -m superagent serve`
 以脱离父进程的方式启动，然后等待 /health 就绪。已运行则直接复用。
 """
 import json
@@ -40,7 +40,7 @@ def _same_path(a: str, b: str) -> bool:
 def configured_data_dir(cwd: str | None = None) -> str:
     """解析应使用的数据目录：env > ~/.codebuddy/mcp.json 的 superagent.env > <cwd>/superagent_data。
 
-    与 MCP 配置保持同一数据目录，避免 promote_self（无 env）与 mcp_server（有 env）各自起一个 daemon/DB。
+    与 MCP 配置保持同一数据目录，避免不同入口各自起一个 daemon/DB。
     """
     raw = (os.environ.get("SUPERAGENT_DATA_DIR") or "").strip()
     if raw:

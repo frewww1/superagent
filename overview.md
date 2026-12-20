@@ -33,14 +33,13 @@ superagent/
   adapters.py    FeishuWorkHubAdapter、MeegleAdapter、outbound 发送、echo/chat_map、
                  AI 回复前缀、适配器线程启动
   transcript.py  读取 ~/.codebuddy/projects 会话记录（recovery/结果兜底）
-  promote.py     将当前 IDE 会话升级/绑定为 superagent
   hook.py        外部 hook stdin → HTTP /api/hooks/event
   autostart.py   健康检查 + detached 启动协调服务
   bridge.py      会话桥接辅助
   http_api.py    ThreadingHTTPServer + 路由分发（health/state/superagents/
                  tickets/threads/workers/sessions/openspec/hooks/adapters/events）
   mcp_server.py  FastMCP stdio 工具表（全部经 HTTP API 调服务）
-  cli.py         命令行（serve/state/create-super/promote/spawn/continue/stop/
+  cli.py         命令行（serve/state/create-super/spawn/continue/stop/
                  unbind-*/adopt/workers/worker/events/ack/resolve/recent/session/mcp/hook）
   dashboard.py   内置只读 HTML Dashboard（工单/待办/话题）
 tests/
@@ -132,7 +131,7 @@ AGENTS.md / overview.md / README.md
   - event#13 type=worker_completed worker=w-xxx ticket=t-xxx
   ```
   最多带 `ticket/ticket_id`、`worker/worker_id`、`thread/thread_id` 与 `[紧急]` 标记；**不带 summary/details**。
-- 首次唤醒（`prompt_injected_at` 为空）时把工作区 `superagent.md` 规则拼在 digest 前注入，成功后记录 `prompt_injected_at`；promote 已有会话也按此机制首次注入。
+- 创建 Superagent 时通过 bootstrap prompt 注入工作区 `superagent.md` 规则并设置 `agent=superagent`、写入 `prompt_injected_at`；正常唤醒只发 digest（`prompt_injected_at` 为空的旧/异常记录首次唤醒会补注规则）。Superagent 只能创建，不支持升级/绑定已有会话（`POST /api/superagents` 拒绝 `bind_conversation_id`/`conversation_id`）。
 - 唤醒失败 `release_events(seqs)` 释放回队列按 attempts 重试；成功 `last_wake_at` 更新。
 - 事件语义类型：`routing_request`（待路由消息/话题）、`ticket_input`、`ticket_attention`（confirm 待批准/等待确认期间新消息）、`worker_completed/worker_failed/worker_stopped`、`worker_needs_attention`、`interaction_request`、`outbound_dead`、`ticket_completed/ticket_failed`（历史 Runner 遗留事件类型，当前主路径为 worker_* 事件 + 进程写工单）。
 
@@ -202,9 +201,9 @@ AGENTS.md / overview.md / README.md
 
 ### 4.8 接口面
 
-- HTTP（`http_api.py`）：`GET /health`、`/api/state`、`/api/pending_actions`、`/api/topics`；`/api/superagents` CRUD + promote/auto-wake/unbind；`/api/threads` + messages/route/subscribe/unsubscribe；`/api/tickets` + update/close/inputs/continue/outbound；`/api/workers` + continue/stop/unbind/interactions；`/api/sessions/recent|detail|adopt`；`/api/openspec/changes` + search；`/api/hooks/event`；`/api/adapters` + feishu/meegle poll；`/api/events` + ack；Dashboard。
-- MCP（`mcp_server.py`）：`list_workers/get_worker/spawn_worker/continue_worker/stop_worker`；`create_ticket/list_tickets/get_ticket/update_ticket/add_ticket_input/continue_ticket/close_ticket/find_tickets_by_external_ref`；`register_thread/list_threads/get_thread/subscribe_thread/ingest_thread_message/route_thread_message`；`list_openspec_changes/search_openspec_changes`；`add_ticket_outbound`；`list_recent_sessions/get_session_detail/adopt_session/unbind_worker/unbind_superagent/resolve_interaction`；`list_events/ack_events/noop/promote_superagent/list_pending_actions`。
-- CLI（`cli.py`）：`serve`、`state`、`create-super`、`promote`、`spawn/continue/stop`、`unbind-worker/unbind-super`、`adopt`、`workers/worker/events/ack/resolve/recent/session`、`mcp`、`hook`。
+- HTTP（`http_api.py`）：`GET /health`、`/api/state`、`/api/pending_actions`、`/api/topics`；`/api/superagents`（仅创建新会话）+ auto-wake/unbind；`/api/threads` + messages/route/subscribe/unsubscribe；`/api/tickets` + update/close/inputs/continue/outbound；`/api/workers` + continue/stop/unbind/interactions；`/api/sessions/recent|detail|adopt`；`/api/openspec/changes` + search；`/api/hooks/event`；`/api/adapters` + feishu/meegle poll；`/api/events` + ack；Dashboard。
+- MCP（`mcp_server.py`）：`list_workers/get_worker/spawn_worker/continue_worker/stop_worker`；`create_ticket/list_tickets/get_ticket/update_ticket/add_ticket_input/continue_ticket/close_ticket/find_tickets_by_external_ref`；`register_thread/list_threads/get_thread/subscribe_thread/ingest_thread_message/route_thread_message`；`list_openspec_changes/search_openspec_changes`；`add_ticket_outbound`；`list_recent_sessions/get_session_detail/adopt_session/unbind_worker/unbind_superagent/resolve_interaction`；`create_superagent/list_events/ack_events/noop/list_pending_actions`。
+- CLI（`cli.py`）：`serve`、`state`、`create-super`、`spawn/continue/stop`、`unbind-worker/unbind-super`、`adopt`、`workers/worker/events/ack/resolve/recent/session`、`mcp`、`hook`。
 
 ## 五、端到端链路
 
@@ -250,7 +249,7 @@ MeegleAdapter.poll_once（meegle mywork todo）
 ### 5.4 主 Superagent 直接派发（用户对话）
 
 ```
-用户 → 主 Superagent（promote/create）
+用户 → 主 Superagent（create_superagent 创建新 ACP 会话 + bootstrap 系统规则）
   → spawn_worker/ticket 创建（自动建 ticket）
   → Worker 执行完成 → worker_completed 事件 → digest 唤醒 → 主 Superagent 决策
 ```

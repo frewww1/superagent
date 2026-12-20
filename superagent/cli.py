@@ -84,7 +84,6 @@ def _cmd_serve(args) -> int:
 def _cmd_create_super(args) -> int:
     payload = {
         "name": args.name, "cwd": args.cwd, "acp_cli": args.acp_cli,
-        "bind_conversation_id": args.bind_conversation_id,
         "auto_wake": False if args.no_auto_wake else None,
     }
     res = _call(args, "POST", "/api/superagents", payload, timeout=None)
@@ -195,22 +194,6 @@ def _cmd_resolve(args) -> int:
     return 0 if res.get("ok") else 1
 
 
-def _cmd_promote(args) -> int:
-    from . import promote
-    argv = []
-    if args.conversation_id:
-        argv += ["--conversation-id", args.conversation_id]
-    if args.name:
-        argv += ["--name", args.name]
-    if args.cwd:
-        argv += ["--cwd", args.cwd]
-    if args.url:
-        argv += ["--url", args.url]
-    if args.json:
-        argv += ["--json"]
-    return promote.main(argv)
-
-
 def _cmd_mcp(args) -> int:
     from .mcp_server import run
     run()
@@ -249,22 +232,13 @@ def build_parser() -> argparse.ArgumentParser:
         c.add_argument("--url", default="")
         c.set_defaults(func=func)
 
-    c = sub.add_parser("create-super", help="创建（或绑定已有会话为）superagent 对话")
+    c = sub.add_parser("create-super", help="创建全新的 superagent 会话（新 ACP 会话 + 系统规则）")
     c.add_argument("--url", default="")
     c.add_argument("--name", default="main")
     c.add_argument("--cwd", default="")
     c.add_argument("--acp-cli", default="")
-    c.add_argument("--bind-conversation-id", default="", help="绑定已有 conversationId（不新建对话）")
     c.add_argument("--no-auto-wake", action="store_true")
     c.set_defaults(func=_cmd_create_super)
-
-    c = sub.add_parser("promote", help="把当前会话（环境变量里的 session id）升级为 superagent")
-    c.add_argument("--conversation-id", default="")
-    c.add_argument("--name", default="")
-    c.add_argument("--cwd", default="")
-    c.add_argument("--url", default="")
-    c.add_argument("--json", action="store_true")
-    c.set_defaults(func=_cmd_promote)
 
     # 客户端通用 --url
     for name, help_text, func in (("spawn", "派发 worker 会话", _cmd_spawn),

@@ -24,7 +24,7 @@
 
 - [`AGENTS.md`](./AGENTS.md)：Agent 手册（工件管理、命令、分层、核心机制、修改约定、坑位、配置）
 - [`overview.md`](./overview.md)：设计文档（架构、数据模型、链路、并发与边界）
-- [`doc/需求.md`](./doc/需求.md)：需求与验收标准（R1~R11）
+- [`doc/需求.md`](./doc/需求.md)：需求与验收标准（R1~R13）
 - [`doc/技术抉择.md`](./doc/技术抉择.md)：ADR 索引 → [`notes/implemented/decision/`](./notes/implemented/decision/)
 
 ## 安装与依赖
@@ -58,23 +58,30 @@
 
 **MCP 服务会自动拉起协调进程**：首次调用服务类工具时，若 `SUPERAGENT_URL` 不健康，MCP server 会自动以脱离父进程的方式（detached）启动 `python -m superagent serve` 并等待就绪，IDE 退出后协调服务仍常驻。`SUPERAGENT_AUTO_START=0` 可关闭自动启动（需要自己手动 `python -m superagent serve`）。`SUPERAGENT_ACP_CLI`：`buddycn`=通过 IDE 窗口运行会话（默认），`codebuddy`=独立 CLI 会话。
 
-### 2. 在任意会话里"一键升级"成 Superagent
+### 2. 创建 Superagent 会话
 
-方式 A（斜杠命令，推荐）：把 `commands/superagent.md` 复制到 `<项目根目录>/.codebuddy/commands/superagent.md`（路径可按需改脚本绝对路径），然后在任意已有会话输入框中输入 `/superagent` 发送。模型会做两件事：运行 `promote_self.py` 把当前会话绑定为 superagent 并拿到职责说明，然后回复“已升级为 Superagent…”。之后你就在这个会话里聊。
+**Superagent 必须通过创建得到**：创建时会新建一个 ACP 会话，设置 `agent=superagent` 配置并注入 `superagent.md` 中的系统规则（bootstrap 提示词）。**不支持把已有会话“升级”或绑定为 Superagent**（那样缺少系统提示词/agent 配置）。
 
-方式 B（让模型直接调工具）：对会话说“调用 MCP 工具 promote_superagent 把当前会话升级为 superagent”，模型调用 `promote_superagent`（会话 ID 可显式传入；留空时脚本/工具会尝试从会话环境变量或 IDE 当前活跃标签页获取）。
+方式 A（推荐，MCP）：在任意会话让模型调用 MCP 工具：
 
-方式 C（命令行新建/绑定对话）：
-```bash
-python -m superagent create-super --name main --cwd <项目目录>
-# 或绑定已有对话：
-python -m superagent create-super --name main --bind-conversation-id <conversationId> --cwd <项目目录>
 ```
-脚本 `promote_self.py` 从 Bash 环境变量 `CODEBUDDY_SESSION_ID` / `CLAUDE_SESSION_ID` 读取当前会话的精确 ID，并通过 `POST /api/superagents/promote` 绑定；无需新建对话、无需注入额外回合。
+create_superagent(name="main", cwd="<项目目录>")
+```
+
+会自动拉起协调服务并创建新的 Superagent 会话，返回 `conversation_id` 与 `bootstrap_reply`；之后打开该 Superagent 会话对话。
+
+方式 B（命令行，需协调服务已启动）：
+
+```bash
+python -m superagent serve --host 127.0.0.1 --port 8765 --cwd <项目目录> --data-dir <数据目录>
+python -m superagent create-super --name main --cwd <项目目录>
+```
+
+> `POST /api/superagents` 传入 `bind_conversation_id`/`conversation_id` 会被拒绝；旧的 `promote_superagent` / `promote_self.py` / `/api/superagents/promote` / CLI `promote` 已移除。
 
 ### 3. 体验完整闭环
 
-升级后在会话里直接说需求，superagent 会调用 `spawn_worker` 派发后台 worker；worker 完成后服务把 `[Superagent event digest]` 注入回该会话，superagent 调用 `continue_worker` / `stop_worker` / `spawn_worker` / `noop` 做决定。
+在 Superagent 会话里直接说需求，它会调用 `spawn_worker` 派发后台 worker；worker 完成后服务把 `[Superagent event digest]` 注入回该会话，superagent 调用 `continue_worker` / `stop_worker` / `spawn_worker` / `noop` 做决定。
 
 也可以命令行模拟：
 
@@ -133,16 +140,16 @@ python -m superagent events --super-id <id>
 | `get_session_detail(conversation_id)` | 查看单个会话在做什么（标题、状态、首条诉求、最近用户消息与回复） |
 | `unbind_worker(worker_id)` | 解绑 worker（取消进行中回合并移除受管关系/事件；会话保留在 IDE） |
 | `unbind_superagent(super_id or conversation_id)` | 解绑 superagent 并释放其所有受管 workers（会话保留在 IDE） |
-| `resolve_interaction(worker_id, request_id, decision?, option_id?)` | 决策挂起的审批 |
+| `resolve_interaction(worker_id, request_id, decision?, option_id?, action?, content?)` | 决策挂起的 permission/elicitation 交互 |
 | `list_events(super_id?, include_delivered?, limit?)` | 查看事件收件箱 |
 | `ack_events(up_to_seq, super_id?)` | 标记事件已读 |
 | `noop(reason?)` | 声明本次事件无需动作 |
-| `promote_superagent(conversation_id?, name?)` | 把当前会话升级/绑定为 superagent 并返回职责说明 |
+| `create_superagent(name?, cwd?, acp_cli?, auto_wake?)` | 创建全新 Superagent 会话（新 ACP 会话 + agent 配置 + bootstrap 系统规则） |
 
 ## HTTP API（供 MCP/CLI/Hook 共用）
 
 - `GET /health`、`GET /api/state`
-- `GET/POST /api/superagents`、`POST /api/superagents/promote`、`GET /api/superagents/{id}`、`POST /api/superagents/{id}/auto-wake`、`POST /api/superagents/{id}/unbind`
+- `GET/POST /api/superagents`（仅创建新会话；拒绝 bind/promote）、`GET /api/superagents/{id}`、`POST /api/superagents/{id}/auto-wake`、`POST /api/superagents/{id}/unbind`
 - `GET/POST /api/workers`、`GET /api/workers/{id}`、`POST /api/workers/{id}/continue`、`POST /api/workers/{id}/stop`、`POST /api/workers/{id}/unbind`
 - `POST /api/workers/{id}/interactions/{request_id}`
 - `GET /api/sessions/recent?cwd=&limit=&all_workspaces=0|1`、`GET /api/sessions/{conversation_id}`

@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-014）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-015）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -65,7 +65,6 @@ superagent/
   cli.py         命令行入口（serve / 操作命令 / mcp / hook）
   dashboard.py   内置只读 Web Dashboard
   transcript.py  读取 IDE/CLI 会话 transcript（恢复与结果兜底）
-  promote.py     升级当前会话为 superagent
   hook.py        Hook stdin → HTTP /api/hooks/event
   autostart.py   按需拉起 detached 协调服务（MCP/CLI 共用）
   bridge.py      外部会话桥接辅助
@@ -113,7 +112,7 @@ http_api / mcp_server / cli / hook
 
 - 事件入 `events` 表 → Coordinator 按 `wake_debounce_sec` 合并 → `_build_digest` 生成 `[Superagent event digest]`，**只含事件 id/类型与关联 id（ticket/worker/thread、紧急标记）**，不含详情摘要 → 注入主 Superagent ACP 会话。
 - 主 Superagent 需要详情时自己调 MCP 工具（`get_ticket` / `get_worker` / `get_thread` / `list_events` / `list_pending_actions` 等）。
-- 首次唤醒（或 promote 后未注入时）注入 `superagent.md` 规则；成功唤醒后推进 `last_wake_at`，失败释放事件按退避重试。
+- 创建会话时通过 bootstrap prompt 注入 `superagent.md` 规则并设置 `prompt_injected_at`；正常唤醒只发摘要（`prompt_injected_at` 为空的旧/异常记录首次唤醒会补注规则）。成功唤醒推进 `last_wake_at`，失败释放事件按退避重试。
 - 主 Superagent 处理完事件需 `ack_events`。
 
 ### 4.3 话题 → 路由 → 工单链路
@@ -165,8 +164,9 @@ Dispatcher 循环只看工单状态与策略，不做语义判断：
 
 按第 1 节写 `doc/需求.md` / ADR / `doc/技术抉择.md` / `overview.md`，然后才动代码。
 
-### 5.1 Agent 边界
+### 5.1 Agent 边界与创建约束
 
+- **Superagent 只能创建，不能升级/绑定已有会话**：必须经 `create_superagent`（CLI/HTTP/MCP）新建 ACP 会话，设置 `agent=superagent` 并 bootstrap 系统规则；`POST /api/superagents` 传 `bind_conversation_id`/`conversation_id` 会被拒绝；不要恢复 `promote_superagent`/`promote_self.py`。
 - 新增/修改 ACP agent 角色、提示词注入、事件摘要字段、模型配置 → 先写 ADR。
 - 主 Superagent 契约保持「digest 只给 id + 技能详情自取」；不要往 digest 塞长摘要/详情（会重新引入提示词膨胀与漂移）。
 - 进程确定性逻辑优先放 service/adapters，不要为了判断状态多加一个后台 ACP agent。
@@ -223,6 +223,7 @@ python -m pytest tests -q          # 当前 71 项全过才算过
 - **elicitation 响应格式**：worker 的 `elicitation/create` 期望 `{"action":"accept","content":{...}}`（或 decline/cancel）；主 Superagent 用 `resolve_interaction(action="accept", content={...})` 回填，`content` 需按 `get_worker` 里 `pending_interactions[].requested_schema` 字段组织。若只 `allow` 不填 `content` 会提交空对象，worker 可能继续追问。
 - **等待回答时保留 waiter**：elicitation/permission 挂起后工单为 `waiting_human`；用户在该工单话题回复不会自动 resume（`_ticket_waits_for_human_input` 拦住），只会发 `ticket_input` 事件让主 Superagent 把回复转成 `resolve_interaction`；不要直接 `resolve_interaction` 之外强行改状态。
 - **`SUPERAGENT_OWNER_FEISHU_*` 未配置**：`notify_user`/`ask_user` 会回退到来源话题的 `reply_target`；若希望只通知 owner 不打扰来源群，必须显式配置 owner，否则审批提示可能发到同事 DM。
+- **Superagent 不能升级已有会话**：普通会话没有 `agent=superagent` 配置且缺少 bootstrap 系统规则；绑定已有会话已移除，尝试通过 `bind_conversation_id` 会报错。需要新 Superagent 时调用 `create_superagent` 创建新会话。
 - **真实 ACP 慢/依赖 IDE**：`test_superagent.py` 的 ACP 调用全走 fake server；不要把测试改成连真实 `buddycn`。
 
 ## 7. 配置体系

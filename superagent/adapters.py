@@ -956,7 +956,7 @@ def start_adapter_threads(service) -> list:
     """按配置启动适配器后台轮询线程（由 SuperagentService.start() 调用）。
 
     superagent 在线程内按轮次惰性解析：daemon 启动时还没有 superagent 也不会永久禁用适配器，
-    等 promote/create 后下一次轮询自动绑定并开始工作。
+    等 create 后下一次轮询自动绑定并开始工作。
     """
     import threading
 

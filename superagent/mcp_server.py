@@ -3,7 +3,7 @@
 特点：
   - 首次调用服务类工具时，若协调服务未运行，自动 detachment 拉起 `python -m superagent serve`
     （不需要用户手动先启动服务；`SUPERAGENT_AUTO_START=0` 可关闭）。
-  - 提供 promote_superagent 工具：把当前会话绑定升级为 superagent。
+  - 提供 create_superagent 工具：创建带系统规则的全新 superagent 会话。
 
 启动方式（加入 CodeBuddy / Claude 等 MCP 配置）：
     python -m superagent.mcp_server
@@ -36,10 +36,10 @@ _READY_TTL = 15.0
 mcp = FastMCP(
     "superagent",
     instructions=(
-        "Superagent 协调工具：管理后台 worker 会话（spawn/continue/stop/adopt/list/get）、"
+        "Superagent 协调工具：创建 superagent 会话（create_superagent）、"
+        "管理后台 worker 会话（spawn/continue/stop/adopt/list/get）、"
         "查看最近会话及内容（list_recent_sessions/get_session_detail）、"
         "读取事件与审批挂起。收到 [Superagent event digest] 时据此决定继续/停止/忽略。"
-        "可在任意会话调用 promote_superagent（或运行 promote_self.py）把当前会话升级为 superagent。"
     ),
 )
 
@@ -459,39 +459,18 @@ def ack_events(up_to_seq: int, super_id: str = "") -> str:
 
 
 @mcp.tool()
-def promote_superagent(conversation_id: str = "", name: str = "") -> str:
-    """把当前会话升级（绑定）为 superagent，返回职责说明 instructions。
+def create_superagent(name: str = "main", cwd: str = "", acp_cli: str = "",
+                      auto_wake: bool | None = None) -> str:
+    """创建全新的 Superagent 会话（新 ACP 会话 + superagent agent 配置 + bootstrap 系统规则）。
 
-    conversation_id 可留空：会优先从环境变量 CODEBUDDY_SESSION_ID / CLAUDE_SESSION_ID 读取，
-    否则通过 IDE 会话列表取当前活跃会话。推荐在会话里运行 promote_self.py 以获得精确会话 ID。
+    注意：Superagent 只能通过创建得到，不支持把已有会话升级/绑定为 Superagent。
+    返回创建好的 superagent（含 conversation_id / bootstrap_reply）。
     """
-    cid = (conversation_id or "").strip()
-    if not cid:
-        for key in ("CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID", "CODEBUDDY_CONVERSATION_ID"):
-            val = (os.environ.get(key) or "").strip()
-            if val:
-                cid = val
-                break
-    if not cid:
-        try:
-            from .bridge import active_conversation
-            cwd = (os.environ.get("SUPERAGENT_CWD") or os.environ.get("CODEBUDDY_PROJECT_DIR")
-                   or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-            cid = active_conversation(cwd) or ""
-        except Exception:
-            cid = ""
-    if not cid:
-        return json.dumps({
-            "ok": False,
-            "error": "无法确定当前会话 ID；请在会话 Bash 中运行 promote_self.py，"
-                     "或显式传 conversation_id",
-        }, ensure_ascii=False)
-    cwd = (os.environ.get("SUPERAGENT_CWD") or os.environ.get("CODEBUDDY_PROJECT_DIR")
-           or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-    payload = {"conversation_id": cid, "name": name or "", "cwd": cwd}
-    return json.dumps(_request("POST", "/api/superagents/promote", payload, timeout=120),
+    payload: dict = {"name": name or "main", "cwd": cwd, "acp_cli": acp_cli}
+    if auto_wake is not None:
+        payload["auto_wake"] = bool(auto_wake)
+    return json.dumps(_request("POST", "/api/superagents", payload, timeout=300),
                       ensure_ascii=False)
-
 
 @mcp.tool()
 def list_pending_actions(super_id: str = "") -> str:

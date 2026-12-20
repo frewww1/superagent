@@ -126,25 +126,15 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         if len(parts) >= 2 and parts[:2] == ["api", "superagents"]:
             if method == "GET" and len(parts) == 2:
                 return 200, {"ok": True, "superagents": svc.list_superagents()}
-            if method == "POST" and len(parts) == 3 and parts[2] == "promote":
-                sup = svc.promote_superagent(
-                    conversation_id=str(body.get("conversation_id")
-                                        or body.get("session_id") or ""),
-                    name=str(body.get("name") or ""),
-                    cwd=body.get("cwd"),
-                    auto_wake=body.get("auto_wake"),
-                )
-                return 200, {"ok": True, "superagent": {
-                    k: v for k, v in sup.items() if k not in ("instructions", "already")
-                }, "already": bool(sup.get("already")),
-                    "instructions": sup.get("instructions", "")}
             if method == "POST" and len(parts) == 2:
+                if body.get("bind_conversation_id") or body.get("conversation_id"):
+                    raise ServiceError(
+                        "superagent must be created as a new conversation with its system "
+                        "prompt; binding/promoting an existing conversation is not supported")
                 sup = svc.create_superagent(
                     name=str(body.get("name") or "main"),
                     cwd=body.get("cwd"),
                     acp_cli=body.get("acp_cli"),
-                    bind_conversation_id=(body.get("bind_conversation_id")
-                                          or body.get("conversation_id")),
                     auto_wake=body.get("auto_wake"),
                 )
                 return 200, {"ok": True, "superagent": sup}

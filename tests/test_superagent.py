@@ -448,10 +448,19 @@ def test_http_api_and_mcp_tools(tmp_path, monkeypatch):
 
     try:
         assert http("GET", "/health")["service"] == "superagent"
-        # 绑定已有会话作为 superagent，避免触发 bootstrap 回合
+        # 绑定/升级已有会话被拒绝：Superagent 必须新建会话以获得系统规则
+        try:
+            http("POST", "/api/superagents",
+                 {"name": "bad", "bind_conversation_id": "conv-http-super"})
+            raise AssertionError("expected bind rejection")
+        except urllib.error.HTTPError as e:
+            body = json.loads(e.read().decode("utf-8"))
+            assert e.code == 400 and "not supported" in body["error"], body
         sup_res = http("POST", "/api/superagents",
-                       {"name": "http-main", "bind_conversation_id": "conv-http-super"})
-        assert sup_res["ok"] and sup_res["superagent"]["conversation_id"] == "conv-http-super"
+                       {"name": "http-main", "cwd": str(tmp_path)})
+        assert sup_res["ok"] and sup_res["superagent"]["conversation_id"].startswith("conv-")
+        assert sup_res["superagent"]["bootstrap_reply"] == "Superagent 已就绪"
+        assert sup_res["superagent"]["prompt_injected_at"]
         super_id = sup_res["superagent"]["super_id"]
 
         workers_res = http("POST", "/api/workers", {"task": "http task"})
@@ -485,17 +494,8 @@ def test_http_api_and_mcp_tools(tmp_path, monkeypatch):
         gw = json.loads(mcp_server.get_worker(wid))
         assert gw.get("ok") and gw["worker"]["worker_id"] == wid
 
-        # MCP promote_superagent：显式 conversation_id 绑定并返回职责说明
-        promo = json.loads(mcp_server.promote_superagent("conv-mcp-promoted", "mcp-promo"))
-        assert promo.get("ok") and not promo.get("already")
-        assert promo["superagent"]["conversation_id"] == "conv-mcp-promoted"
-        assert "[Superagent 已激活]" in promo.get("instructions", "")
-        promo2 = json.loads(mcp_server.promote_superagent("conv-mcp-promoted"))
-        assert promo2.get("ok") and promo2.get("already") is True
-        # /api/superagents/promote 路由：重复绑定幂等
-        again = http("POST", "/api/superagents/promote",
-                     {"conversation_id": "conv-mcp-promoted", "name": "x"})
-        assert again.get("ok") and again.get("already") is True
+        # 旧的 promote 入口已移除；MCP 只提供创建
+        assert not hasattr(mcp_server, "promote_superagent")
         # SessionEnd（切换/清空会话也会触发）不应把 idle worker 误判为已完成
         ext = http("POST", "/api/sessions/adopt",
                    {"super_id": super_id, "conversation_id": "conv-session-end"})
@@ -504,6 +504,12 @@ def test_http_api_and_mcp_tools(tmp_path, monkeypatch):
                   {"session_id": "conv-session-end", "event": "SessionEnd"})
         assert se.get("ignored") is True
         assert http("GET", "/api/workers/" + ext["worker"]["worker_id"])["worker"]["status"] == "idle"
+        # MCP create_superagent：创建全新会话（bootstrap 规则 + agent 配置）
+        created = json.loads(mcp_server.create_superagent(
+            "mcp-created", cwd=str(tmp_path), auto_wake=False))
+        assert created.get("ok") and created["superagent"]["bootstrap_reply"] == "Superagent 已就绪"
+        assert created["superagent"]["prompt_injected_at"]
+        assert len(http("GET", "/api/superagents")["superagents"]) == 2
     finally:
         try:
             server.shutdown()
@@ -513,7 +519,7 @@ def test_http_api_and_mcp_tools(tmp_path, monkeypatch):
         svc.close()
 
 
-def test_autostart_service_and_promote_self_script(tmp_path):
+def test_autostart_service_and_mcp_create_superagent(tmp_path):
     import signal
     import socket
     import subprocess
@@ -528,20 +534,13 @@ def test_autostart_service_and_promote_self_script(tmp_path):
         "SUPERAGENT_URL": url,
         "SUPERAGENT_DATA_DIR": str(tmp_path / "state"),
         "SUPERAGENT_CWD": str(tmp_path),
-        "SUPERAGENT_ACP_CLI": "buddycn",
-        "CODEBUDDY_SESSION_ID": "conv-self-1",
-        "CODEBUDDY_PROJECT_DIR": str(tmp_path),
+        "SUPERAGENT_ACP_CLI": json.dumps([sys.executable, FAKE_SERVER]),
+        "SUPERAGENT_AUTO_START": "1",
+        "FAKE_ACP_LOG": str(tmp_path / "acp_create.jsonl"),
         "PYTHONIOENCODING": "utf-8",
     })
     paths = [ROOT] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
     env["PYTHONPATH"] = os.pathsep.join(paths)
-
-    def post(path, payload=None):
-        data = json.dumps(payload or {}).encode("utf-8")
-        req = urllib.request.Request(url + path, data=data, method="POST",
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
 
     def get(path):
         with urllib.request.urlopen(url + path, timeout=30) as resp:
@@ -549,34 +548,36 @@ def test_autostart_service_and_promote_self_script(tmp_path):
 
     pid = None
     try:
-        # 仅靠 promote_self.py（模拟会话 Bash 中执行），自动拉起服务并升级当前会话
+        code = (
+            "import json; from superagent import mcp_server; "
+            f"print(mcp_server.create_superagent('auto-main', cwd={str(tmp_path)!r}, auto_wake=False))"
+        )
         proc = subprocess.run(
-            [sys.executable, os.path.join(ROOT, "promote_self.py")],
-            env=env, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=90)
+            [sys.executable, "-c", code], cwd=ROOT, env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=90)
         assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-        assert "已升级当前会话" in proc.stdout
-        assert "[Superagent 已激活]" in proc.stdout
+        lines = [x for x in proc.stdout.splitlines() if x.strip()]
+        res = json.loads(lines[-1])
+        assert res.get("ok"), res
+        sup = res["superagent"]
+        assert sup["bootstrap_reply"] == "Superagent 已就绪"
+        assert sup["conversation_id"].startswith("conv-")
+        assert sup["prompt_injected_at"]
 
         health = get("/health")
         assert health["ok"] and health["pid"]
         pid = health["pid"]
         supers = get("/api/superagents")["superagents"]
-        assert len(supers) == 1
-        assert supers[0]["conversation_id"] == "conv-self-1"
-
-        # 再执行一次（读 env 同一会话）应幂等复用，不新建第二个 superagent
-        proc2 = subprocess.run(
-            [sys.executable, os.path.join(ROOT, "promote_self.py")],
-            env=env, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=60)
-        assert proc2.returncode == 0, proc2.stderr
-        assert "已绑定过" in proc2.stdout
-        assert len(get("/api/superagents")["superagents"]) == 1
+        assert len(supers) == 1 and supers[0]["conversation_id"] == sup["conversation_id"]
     finally:
         if pid:
             try:
-                os.kill(int(pid), signal.SIGTERM)
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                                   capture_output=True)
+                else:
+                    os.kill(int(pid), signal.SIGTERM)
             except Exception:
                 pass
             time.sleep(0.4)
@@ -1911,37 +1912,35 @@ def test_superagent_uses_agent_md_and_selects_agent_config(tmp_path, monkeypatch
         svc.close()
 
 
-def test_promote_existing_conversation_injects_superagent_rules_once(tmp_path, monkeypatch):
+def test_superagent_created_with_bootstrap_rules_and_no_promote(tmp_path, monkeypatch):
     svc, log_path = _make_service(
         tmp_path, monkeypatch, auto_wake=True, wake_debounce_sec=0.05,
         poll_interval_sec=0.05)
     try:
-        sup = svc.promote_superagent("conv-existing", name="promoted")
-        assert not sup.get("prompt_injected_at")
+        assert not hasattr(svc, "promote_superagent")
+        sup = svc.create_superagent("main")
+        assert sup["bootstrap_reply"] == "Superagent 已就绪"
+        assert sup["prompt_injected_at"]
+        logs = _read_log(str(log_path))
+        boot = [r for r in logs if r.get("type") == "prompt"
+                and (r.get("text") or "").startswith("[Superagent bootstrap]")]
+        assert len(boot) == 1
+        assert "Superagent 会话规则" in boot[0]["text"]
+        assert any(r.get("type") == "set_config" and r.get("configId") == "agent"
+                   and r.get("value") == "superagent" for r in logs)
+
         svc._emit_ticket_event(
             sup["super_id"], "ticket_attention", "first-event",
             {"details": "first-event-details"})
         _wait_until(lambda: any(
-            r.get("type") == "prompt" and r.get("sessionId") == "conv-existing"
-            and "Superagent 会话规则" in (r.get("text") or "")
+            r.get("type") == "prompt" and r.get("sessionId") == sup["conversation_id"]
             and "type=ticket_attention" in (r.get("text") or "")
-            for r in _read_log(str(log_path))), desc="rules injected in first wake")
-        _wait_until(lambda: svc.store.get_super(sup["super_id"]).get("prompt_injected_at"),
-                    desc="prompt_injected_at persisted")
-        row = svc.store.get_super(sup["super_id"])
-        assert row.get("prompt_injected_at")
-        svc._emit_ticket_event(
-            sup["super_id"], "ticket_attention", "second-event",
-            {"details": "second-event-details"})
-        _wait_until(lambda: any(
-            r.get("type") == "prompt" and "type=ticket_attention" in (r.get("text") or "")
-            and "event#2" in (r.get("text") or "")
-            for r in _read_log(str(log_path))), desc="second wake delivered")
+            for r in _read_log(str(log_path))), desc="event wake delivered")
         prompts = [r.get("text", "") for r in _read_log(str(log_path))
-                   if r.get("type") == "prompt" and r.get("sessionId") == "conv-existing"]
-        assert sum(1 for t in prompts if "Superagent 会话规则" in t) == 1
-        assert all("first-event-details" not in t and "second-event-details" not in t
-                   for t in prompts)
+                   if r.get("type") == "prompt"
+                   and r.get("sessionId") == sup["conversation_id"]]
+        assert sum(1 for t in prompts if t.startswith("[Superagent bootstrap]")) == 1
+        assert all("first-event-details" not in t for t in prompts)
     finally:
         svc.close()
 
