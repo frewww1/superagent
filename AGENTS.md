@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-013）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-014）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -157,7 +157,7 @@ Dispatcher 循环只看工单状态与策略，不做语义判断：
 - 每个 ACP turn 起一个 `acp_runner` 子进程；worker 会话状态由 IDE/CLI 持久化，按 `conversation_id` 续轮。
 - 启动时 `recover_orphaned_workers` 扫描 DB 中在途 worker：能判定终态则补终态与事件，不能则派 recovery watch 线程轮询；`_repair_terminal_events` 修复终态事件。
 - `hook_event` 支持外部/被接管会话的 `Stop / SessionEnd / Notification` 上报；服务驱动的 worker turn 忽略 hook 防重复；`SessionEnd` 不作为完成信号。
-- 审批策略 `approval_policy=auto|ask`：`ask` 时权限请求挂起 worker 为 `needs_attention`，发 `interaction_request` 事件，`resolve_interaction` 决议。
+- 审批/交互策略：`approval_policy=auto` 对 ACP permission 自动放行，`ask` 时挂起 worker 为 `needs_attention`，发 `interaction_request` 事件，`resolve_interaction` 决议；ACP `elicitation/create`（worker 提问）不自动取消，始终挂起并转发 `interaction_request`（kind=elicitation），主 Superagent 优先自行查证后 `resolve_interaction(action="accept", content={...})`，确实需要用户时才 `ask_user`。
 
 ## 5. 修改代码的强制约定
 
@@ -220,6 +220,8 @@ python -m pytest tests -q          # 当前 71 项全过才算过
 - **`topic_router` 旧 adapter_state 行**：已废弃；清理 state 时勿误删 `topic_agent` 会话与 `feishu` 游标。
 - **Feishu cursor 重叠 2s**：`feishu_adapter_overlap_sec` 会重复拉到旧消息，靠 `topic_seen` / `thread_messages` 唯一键幂等去重；改去重逻辑别破坏幂等。
 - **测试里 superagent 规则文件缺失**：测试 cwd 是 tmp_path，会回退 `SUPERAGENT_SESSION_RULES`；测 `.codebuddy/agents/superagent.md` 要自己写临时文件。
+- **elicitation 响应格式**：worker 的 `elicitation/create` 期望 `{"action":"accept","content":{...}}`（或 decline/cancel）；主 Superagent 用 `resolve_interaction(action="accept", content={...})` 回填，`content` 需按 `get_worker` 里 `pending_interactions[].requested_schema` 字段组织。若只 `allow` 不填 `content` 会提交空对象，worker 可能继续追问。
+- **等待回答时保留 waiter**：elicitation/permission 挂起后工单为 `waiting_human`；用户在该工单话题回复不会自动 resume（`_ticket_waits_for_human_input` 拦住），只会发 `ticket_input` 事件让主 Superagent 把回复转成 `resolve_interaction`；不要直接 `resolve_interaction` 之外强行改状态。
 - **`SUPERAGENT_OWNER_FEISHU_*` 未配置**：`notify_user`/`ask_user` 会回退到来源话题的 `reply_target`；若希望只通知 owner 不打扰来源群，必须显式配置 owner，否则审批提示可能发到同事 DM。
 - **真实 ACP 慢/依赖 IDE**：`test_superagent.py` 的 ACP 调用全走 fake server；不要把测试改成连真实 `buddycn`。
 

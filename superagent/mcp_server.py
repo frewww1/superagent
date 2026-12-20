@@ -424,9 +424,15 @@ def adopt_session(conversation_id: str, title: str = "", cwd: str = "",
 
 @mcp.tool()
 def resolve_interaction(worker_id: str, request_id: str, decision: str = "allow",
-                        option_id: str = "") -> str:
-    """决策 worker 挂起的审批请求（decision: allow | deny | cancel，或传 option_id）。"""
-    payload = {"decision": decision, "option_id": option_id}
+                        option_id: str = "", action: str = "",
+                        content: dict | str | None = None) -> str:
+    """决策 worker 挂起的交互请求：
+    - permission：decision=allow|deny|cancel，或传 option_id；
+    - elicitation（worker 提问）：action=accept|decline|cancel（或 decision=accept/decline/cancel），
+      accept 时 content 填按 requestedSchema 的回答对象（如 {"plan":"A"}）。
+    """
+    payload = {"decision": decision, "option_id": option_id,
+               "action": action, "content": content}
     return json.dumps(_request(
         "POST", f"/api/workers/{worker_id}/interactions/{request_id}", payload),
         ensure_ascii=False)

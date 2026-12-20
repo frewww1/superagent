@@ -212,6 +212,127 @@ def test_ask_policy_interaction_suspends_and_resolves(tmp_path, monkeypatch):
         svc.close()
 
 
+def test_elicitation_forwarded_to_superagent_and_resolved(tmp_path, monkeypatch):
+    svc, log_path = _make_service(tmp_path, monkeypatch, auto_wake=False)
+    try:
+        sup = svc.create_superagent("main")
+        worker = svc.spawn_worker(
+            sup["super_id"], "ELICIT_PROMPT choose plan", title="询问方案")
+        wid = worker["worker_id"]
+        tid = svc.store.list_ticket_workers(worker["ticket_id"])[0]["ticket_id"]
+
+        def pending():
+            w = svc.get_worker(wid)
+            if w["status"] == "needs_attention" and w.get("pending_interactions"):
+                return w
+            return None
+
+        w = _wait_until(pending, desc="worker elicitation pending")
+        interaction = w["pending_interactions"][0]
+        assert interaction["kind"] == "elicitation"
+        assert interaction["message"] == "请选择方案 A 还是 B"
+        assert interaction["requested_schema"]["required"] == ["plan"]
+        rid = interaction["request_id"]
+
+        events = [e for e in svc.list_events(sup["super_id"])
+                  if e["type"] == "interaction_request"]
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["worker_id"] == wid and payload["request_id"] == rid
+        assert payload["kind"] == "elicitation" and payload["ticket_id"] == tid
+        digest = svc._build_digest(sup, events)
+        assert f"worker={wid}" in digest and f"ticket={tid}" in digest
+        ticket = svc.get_ticket(tid)
+        assert ticket["status"] == "waiting_human"
+        assert ticket["waiting_on"] == "human"
+        assert "请选择方案" in ticket["open_question"]
+
+        svc.resolve_interaction(wid, rid, action="accept", content={"plan": "B"})
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="worker complete after elicitation accept")
+        result = svc.get_worker(wid)["result"]
+        assert 'answered:{"action": "accept"' in result
+        assert '"plan": "B"' in result
+        assert svc.get_worker(wid)["pending_interactions"] == []
+        logs = _read_log(str(log_path))
+        elicit = [r for r in logs if r.get("type") == "elicitation_result"]
+        assert elicit and elicit[-1]["action"] == "accept"
+        assert elicit[-1]["content"] == {"plan": "B"}
+        assert svc.get_ticket(tid)["status"] == "ready"
+    finally:
+        svc.close()
+
+
+def test_elicitation_accepts_decline_and_rejects_invalid_action(tmp_path, monkeypatch):
+    svc, log_path = _make_service(tmp_path, monkeypatch, auto_wake=False)
+    try:
+        sup = svc.create_superagent("main")
+        worker = svc.spawn_worker(sup["super_id"], "ELICIT_PROMPT decline case")
+        wid = worker["worker_id"]
+        w = _wait_until(
+            lambda: (svc.get_worker(wid)
+                     if svc.get_worker(wid)["status"] == "needs_attention"
+                     and svc.get_worker(wid).get("pending_interactions") else None),
+            desc="worker elicitation pending")
+        rid = w["pending_interactions"][0]["request_id"]
+        with pytest.raises(Exception) as exc:
+            svc.resolve_interaction(wid, rid, action="whatever")
+        assert "invalid elicitation action" in str(exc.value)
+        svc.resolve_interaction(wid, rid, decision="decline")
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="worker complete after decline")
+        assert 'answered:{"action": "decline"' in svc.get_worker(wid)["result"]
+        logs = _read_log(str(log_path))
+        elicit = [r for r in logs if r.get("type") == "elicitation_result"]
+        assert elicit and elicit[-1]["action"] == "decline"
+    finally:
+        svc.close()
+
+
+def test_user_reply_while_worker_waits_emits_ticket_input(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
+    try:
+        sid = sup["super_id"]
+        th = svc.register_thread(sid, "feishu", "c-ask:m1", title="询问群")
+        ticket = svc.create_ticket(
+            sid, title="等待用户回答的任务", dispatch_policy="manual",
+            thread_id=th["thread_id"])
+        tid = ticket["ticket_id"]
+        worker = svc.spawn_worker(sid, "ELICIT_PROMPT need user", ticket_id=tid)
+        wid = worker["worker_id"]
+        w = _wait_until(
+            lambda: (svc.get_worker(wid)
+                     if svc.get_worker(wid)["status"] == "needs_attention"
+                     and svc.get_worker(wid).get("pending_interactions") else None),
+            desc="worker elicitation pending")
+        rid = w["pending_interactions"][0]["request_id"]
+
+        svc.create_ticket_outbound(tid, "ask_user", "请回复方案 A 或 B")
+        assert svc.get_ticket(tid)["waiting_on"] == "user"
+
+        svc.submit_closed_topics(sid, [_topic_bundle(
+            sid, "c-ask:m1",
+            [("u-reply-1", "刘伟傑", "选 B 吧")],
+            chat_name="询问群", trigger="dm")])
+        ticket_after = svc.get_ticket(tid)
+        assert ticket_after["status"] == "waiting_human"
+        assert ticket_after["waiting_on"] == "user"
+        inputs = [e for e in svc.list_events(sid)
+                  if e["type"] == "ticket_input" and e["payload"].get("ticket_id") == tid]
+        assert len(inputs) == 1
+        assert inputs[0]["payload"]["messages"][0]["text"] == "选 B 吧"
+        assert inputs[0]["payload"]["thread_id"] == th["thread_id"]
+
+        svc.resolve_interaction(wid, rid, decision="accept", content={"plan": "B"})
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="worker complete after user reply")
+        assert '"plan": "B"' in svc.get_worker(wid)["result"]
+        assert svc.get_ticket(tid)["status"] == "ready"
+    finally:
+        svc.close()
+
+
 def test_continue_and_stop_worker(tmp_path, monkeypatch):
     svc, log_path, sup = _create(tmp_path, monkeypatch)
     try:

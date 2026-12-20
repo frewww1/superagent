@@ -47,6 +47,8 @@ state = {
     "cancel_event": None,
     "perm_event": None,
     "perm_option": None,
+    "elicit_event": None,
+    "elicit_result": None,
 }
 
 
@@ -60,6 +62,7 @@ def finish_prompt(stop_reason="end_turn"):
     pid = state.get("prompt_id")
     state["prompt_id"] = None
     state["perm_event"] = None
+    state["elicit_event"] = None
     if pid is not None:
         send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": stop_reason}})
 
@@ -110,6 +113,41 @@ def prompt_worker(sid, prompt_text, prompt_id):
         log({"type": "permission_result", "optionId": chosen, "sessionId": sid})
         emit_update({"sessionUpdate": "agent_message_chunk",
                      "content": {"type": "text", "text": f"approved:{chosen}"}})
+        finish_prompt("end_turn")
+        return
+
+    if "ELICIT_PROMPT" in prompt_text:
+        emit_update({"sessionUpdate": "agent_thought_chunk",
+                     "content": {"type": "text", "text": "need answer"}})
+        elicit_ev = threading.Event()
+        state["elicit_event"] = elicit_ev
+        state["elicit_result"] = None
+        send({"jsonrpc": "2.0", "id": "srv-elicit-1",
+              "method": "elicitation/create",
+              "params": {
+                  "sessionId": sid,
+                  "message": "请选择方案 A 还是 B",
+                  "requestedSchema": {
+                      "type": "object",
+                      "properties": {"plan": {"type": "string", "description": "方案"}},
+                      "required": ["plan"],
+                  },
+              }})
+        while not elicit_ev.is_set() and not cancel_ev.is_set():
+            time.sleep(0.05)
+        if cancel_ev.is_set():
+            finish_prompt("cancelled")
+            return
+        result = state.get("elicit_result") or {}
+        log({"type": "elicitation_result",
+             "action": (result or {}).get("action") if isinstance(result, dict) else "",
+             "content": (result or {}).get("content") if isinstance(result, dict) else None,
+             "sessionId": sid})
+        action = result.get("action") if isinstance(result, dict) else ""
+        content = result.get("content") if isinstance(result, dict) else None
+        answer = json.dumps({"action": action, "content": content}, ensure_ascii=False)
+        emit_update({"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": f"answered:{answer}"}})
         finish_prompt("end_turn")
         return
 
@@ -169,6 +207,14 @@ for raw in sys.stdin:
         outcome = (result.get("outcome") or {}) if isinstance(result, dict) else {}
         state["perm_option"] = outcome.get("optionId") or ""
         ev = state.get("perm_event")
+        if ev is not None:
+            ev.set()
+        continue
+    if method is None and mid == "srv-elicit-1":
+        result = msg.get("result") or {}
+        log({"type": "elicitation_response", "result": result})
+        state["elicit_result"] = result
+        ev = state.get("elicit_event")
         if ev is not None:
             ev.set()
         continue

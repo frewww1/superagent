@@ -168,7 +168,7 @@ AGENTS.md / overview.md / README.md
   - 恰好 1 张 → `_apply_thread_input` 投递该工单（`ticket_inputs` + 状态恢复/延后策略）；
   - 0 或 ≥2 张 → 记录 `thread_messages(disposition=needs_routing)`，返回 `needs_routing` + 候选工单 brief。
 - `route_thread_message(thread_id, external_msg_id, ticket_id= | new_ticket={...})`：主 Superagent 研判后路由；new_ticket 走 `create_ticket(thread_id=...)` 并订阅；旧消息 disposition 更新为 routed；`_apply_thread_input` 幂等防重复。
-- `_resume_or_reopen_ticket_for_input`：closed → reopen open（但已关闭工单的自动订阅路由已被过滤，见安全护栏）；waiting_human + confirm 保持等待；waiting_human/idle → open 清问题。
+- `_resume_or_reopen_ticket_for_input`：closed → reopen open（但已关闭工单的自动订阅路由已被过滤，见安全护栏）；waiting_human + confirm 保持等待；工单 `waiting_on=user` 或 worker 有 pending interaction 时保持等待（`_ticket_waits_for_human_input`）；waiting_human/idle → open 清问题。等待中工单收到路由输入时 `submit_closed_topics` 发 `ticket_input` 事件唤醒主 Superagent。
 
 ### 4.5 工单与 Dispatcher
 
@@ -195,7 +195,7 @@ AGENTS.md / overview.md / README.md
 
 ### 4.7 ACP、恢复与 Hook
 
-- `acp_runner.run_turn`：每轮起 ACP server（`buddycn`/`codebuddy` 或 JSON 命令），按 `session/load` 续会话；处理 permission：`approval_policy=auto` 自动 allow，`ask` 挂起 `_handle_interaction` 写 `interaction_request` 事件并等 `resolve_interaction`，超时按配置；支持 `turn_timeout_sec`（0=不限）。
+- `acp_runner.run_turn`：每轮起 ACP server（`buddycn`/`codebuddy` 或 JSON 命令），按 `session/load` 续会话；处理 permission：`approval_policy=auto` 自动 allow，`ask` 挂起 `_handle_interaction` 写 `interaction_request` 事件并等 `resolve_interaction`，超时按配置；处理 `elicitation/create`（worker 提问）：不自动取消，挂起 worker（`needs_attention`）、工单 `waiting_human`、写 `interaction_request`（kind=elicitation，含 message/requested_schema/ticket_id），等 `resolve_interaction(action="accept|decline|cancel", content=...)` 回填 ACP `{"action":"accept","content":{...}}`；主 Superagent 优先自行查证/决策回答，只有确实需要用户时才 `ask_user`。支持 `turn_timeout_sec`（0=不限）。
 - `acp_runner` 也用于 Topic Agent 与主 Superagent 唤醒；所有 turn 可通过 `AcpTurn.cancel()` 取消（service.stop）。
 - `recover_orphaned_workers`：启动扫描 queued/starting/running/needs_attention worker；通过 `session_detail`、transcript 状态、`acp-terminal-state`、pending tool call staleness 判定 completed/failed/running/watch；补终态或起 recovery watch 线程；`_repair_terminal_events` 补缺失终态事件（幂等 since 检查）。
 - `hook_event`：`adopt_session` 接管的外部会话通过 Stop/SessionEnd/Notification hook 上报；服务驱动的活跃 turn 忽略 hook；`SessionEnd` 用于去重/忽略不当完成。
@@ -269,6 +269,7 @@ MeegleAdapter.poll_once（meegle mywork todo）
 - 真实 ACP smoke 可用 `buddycn` 连真实 IDE 窗口验证，但测试套件不依赖真实 ACP/网络。
 - 当前限制/未决：
   - `ask_user`/`notify_user` 在未配置 `SUPERAGENT_OWNER_FEISHU_*` 时回退来源话题 `reply_target`，审批提示可能发到来源会话；
+  - worker 的 ACP `elicitation/create` 现已转发为 `interaction_request` 并等待主 Superagent 回答；主 Superagent 需加载最新技能规则（自答优先，只有确实需要用户才 ask_user），长等待可配置 `approval_timeout_sec` 或在合适时 `cancel`；
   - Topic Agent 规则仍作为 `service.py` 常量维护，未外置为 workspace skill；
   - `runner_jobs` 表、`tickets.runner_pushes` 字段与 `topic_router` 状态是已废弃兼容遗留；
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。

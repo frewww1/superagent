@@ -330,7 +330,9 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                 result = svc.resolve_interaction(
                     worker_id=parts[2], request_id=parts[4],
                     decision=str(body.get("decision") or ""),
-                    option_id=str(body.get("option_id") or body.get("optionId") or ""))
+                    option_id=str(body.get("option_id") or body.get("optionId") or ""),
+                    action=str(body.get("action") or ""),
+                    content=body.get("content"))
                 return 200, result
 
         if parts[:2] == ["api", "sessions"]:

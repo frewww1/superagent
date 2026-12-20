@@ -94,7 +94,7 @@ SUPERAGENT_SESSION_RULES = """[Superagent 会话规则 / ACP session rules]
 你是 Superagent（常驻协调者），通过 MCP 工具管理后台 worker、工单和外部话题。
 1. 用户提出需求时用 MCP 工具派发/管理后台 worker，不自己做耗时/编码任务（除非用户明确要求）。
 2. 事件以 [Superagent event digest] 发到本会话，只含事件类型与 id；需要详情自己用 MCP 工具拉取（get_ticket / get_worker / get_thread / list_events / list_pending_actions 等）。
-3. 按 `{router_skill}` 技能处理事件：routing_request 先 get_thread 读待路由消息，再用 route_thread_message 建单/追加（咨询→auto 咨询工单；sgr-review→confirm 等批准；无匹配→confirm 待确认）；工单事件用 add_ticket_outbound / close_ticket / continue_ticket 等操作工单；confirm 工单必须等用户批准后才 update_ticket(dispatch_policy="auto", status="open") 派发。
+3. 按 `{router_skill}` 技能处理事件：routing_request 先 get_thread 读待路由消息，再用 route_thread_message 建单/追加（咨询→auto 咨询工单；sgr-review→confirm 等批准；无匹配→confirm 待确认）；工单事件用 add_ticket_outbound / close_ticket / continue_ticket 等操作工单；confirm 工单必须等用户批准后才 update_ticket(dispatch_policy="auto", status="open") 派发；worker 询问（interaction_request）优先自己查证并用 resolve_interaction 回答，只有确实需要用户提供信息/决策才用 ask_user 问用户。
 4. 每次决策简短中文汇报，不编造未发生的工具调用；处理完 ack_events。"""
 
 
@@ -702,6 +702,18 @@ class SuperagentService:
             tid, "inputs_delivered", f"{len(inputs)} input(s) delivered")
         return "\n".join(lines)
 
+    def _ticket_waits_for_human_input(self, ticket_id: str) -> bool:
+        ticket = self.store.get_ticket(str(ticket_id or "").strip())
+        if not ticket or str(ticket.get("status") or "") in _TICKET_CLOSED_STATUSES:
+            return False
+        if (str(ticket.get("status") or "") == "waiting_human"
+                and str(ticket.get("waiting_on") or "") == "user"):
+            return True
+        for worker in self.store.list_ticket_workers(ticket["ticket_id"]):
+            if self._pending_interactions_for(worker["worker_id"]):
+                return True
+        return False
+
     def _resume_or_reopen_ticket_for_input(self, ticket_id: str,
                                            reason: str = "thread message") -> tuple[bool, bool]:
         """按新输入恢复工单状态；waiting_human 的 confirm 工单保持等待人工确认。"""
@@ -710,6 +722,8 @@ class SuperagentService:
             return False, False
         ticket = self.store.get_ticket(tid)
         if not ticket:
+            return False, False
+        if self._ticket_waits_for_human_input(tid):
             return False, False
         old_status = str(ticket.get("status") or "")
         policy = str(ticket.get("dispatch_policy") or "manual")
@@ -2846,6 +2860,7 @@ class SuperagentService:
             if not thread_id:
                 continue
             routed_ids: list[str] = []
+            routed_entries: dict[str, list[tuple[dict, dict]]] = {}
             needs: list[tuple[dict, dict]] = []
             for msg, res in results:
                 if res.get("duplicate"):
@@ -2855,13 +2870,23 @@ class SuperagentService:
                     if not tid:
                         snap = res.get("ticket") if isinstance(res.get("ticket"), dict) else {}
                         tid = str(snap.get("ticket_id") or "")
-                    if tid and tid not in routed_ids:
-                        routed_ids.append(tid)
+                    if tid:
+                        routed_entries.setdefault(tid, []).append((msg, res))
+                        if tid not in routed_ids:
+                            routed_ids.append(tid)
                 elif res.get("disposition") == "needs_routing":
                     needs.append((msg, res))
+            awaiting_ids: list[str] = []
             for tid in routed_ids:
+                if self._ticket_waits_for_human_input(tid):
+                    awaiting_ids.append(tid)
                 self._resume_or_reopen_ticket_for_input(tid, "thread message")
             self._link_topic_bundle(bundle, thread_id, routed_ids)
+            for tid in awaiting_ids:
+                entries = routed_entries.get(tid) or []
+                urgent_any = any(bool(m.get("urgent")) for m, _r in entries)
+                self._emit_awaiting_ticket_input_event(sid, tid, thread_id, entries,
+                                                       urgent=urgent_any)
             payloads = self._pending_routing_payloads(sid, thread_id, needs)
             if payloads:
                 urgent_any = bool(bundle.get("urgent")) or any(
@@ -2871,6 +2896,39 @@ class SuperagentService:
                 self._wake_dispatcher()
             processed += 1
         return processed
+
+    def _emit_awaiting_ticket_input_event(self, super_id: str, ticket_id: str,
+                                          thread_id: str,
+                                          entries: list[tuple[dict, dict]],
+                                          urgent: bool = False) -> None:
+        ticket = self.store.get_ticket(ticket_id) or {}
+        messages: list[dict] = []
+        details: list[str] = []
+        for msg, res in entries:
+            msg_obj = res.get("message") if isinstance(res.get("message"), dict) else {}
+            mid = str(msg_obj.get("external_msg_id") or msg.get("message_id")
+                      or msg.get("external_msg_id") or "")
+            sender = str(msg.get("sender") or "")
+            text = str(msg.get("text") or "")
+            detail = (f"来自话题 {thread_id or '-'} 发送者 {sender or '-'}: "
+                      f"{text[:400]}")
+            messages.append({
+                "ticket_id": ticket_id, "thread_id": thread_id,
+                "external_msg_id": mid, "sender": sender, "text": text[:2000],
+                "details": detail, "urgent": bool(msg.get("urgent")),
+            })
+            details.append(detail)
+        payload = {
+            "ticket_id": ticket_id, "ticket_title": ticket.get("title") or "",
+            "title": ticket.get("title") or "", "thread_id": thread_id,
+            "thread_ids": [thread_id] if thread_id else [],
+            "count": len(messages), "messages": messages, "items": messages,
+            "details": "\n".join(details), "urgent": bool(urgent),
+        }
+        self._emit_ticket_event(
+            super_id, "ticket_input",
+            f"工单 {ticket_id} ({ticket.get('title') or ''}) 等待回答期间收到 "
+            f"{len(messages)} 条新输入", payload)
 
     def _ingest_closed_topic_bundle(self, sid: str, bundle: dict, external_id: str,
                                     messages: list[dict]) -> tuple[str, list[tuple[dict, dict]]]:
@@ -3527,38 +3585,88 @@ class SuperagentService:
 
     def _handle_interaction(self, worker_id: str, kind: str, payload: dict):
         if kind == "elicitation":
-            return {"action": "cancel"}
+            return self._handle_elicitation(worker_id, payload)
         if kind != "permission":
             return {}
         options = list(payload.get("options") or [])
         title = str(payload.get("title") or "Approval")
         if self.cfg.approval_policy != "ask":
             return auto_permission_response(options)
+        waiter, request_id = self._open_interaction(
+            worker_id, "permission",
+            {"request_id": "", "kind": "permission", "title": title,
+             "options": options, "created_at": _now()})
+        self._emit_interaction_event(worker_id, request_id, kind="permission",
+                                     title=title,
+                                     summary=f"worker {worker_id} 等待审批: {title}")
+        result = self._wait_interaction(worker_id, request_id, waiter)
+        if not isinstance(result, dict):
+            return self._permission_response("deny", options)
+        return result
 
-        request_id = uuid.uuid4().hex[:8]
-        key = (worker_id, request_id)
-        waiter = {
-            "event": threading.Event(), "result": None,
-            "record": {"request_id": request_id, "kind": "permission",
-                       "title": title, "options": options,
-                       "created_at": _now()},
+    def _handle_elicitation(self, worker_id: str, payload: dict):
+        request = payload.get("request") if isinstance(payload.get("request"), dict) else {}
+        message = str(payload.get("title") or payload.get("message")
+                      or request.get("message") or "question")
+        schema = (request.get("requestedSchema") or request.get("requested_schema")
+                  or {})
+        mode = str(request.get("mode") or "")
+        record = {
+            "request_id": "", "kind": "elicitation", "title": message,
+            "message": message, "mode": mode,
+            "requested_schema": schema if isinstance(schema, dict) else {},
+            "request": request, "created_at": _now(),
         }
+        waiter, request_id = self._open_interaction(worker_id, "elicitation", record)
+        self._emit_interaction_event(
+            worker_id, request_id, kind="elicitation", title=message,
+            summary=f"worker {worker_id} 需要回答: {message[:200]}",
+            extra={"message": message, "mode": mode,
+                   "requested_schema": record["requested_schema"]})
+        result = self._wait_interaction(worker_id, request_id, waiter)
+        if not isinstance(result, dict):
+            return {"action": "cancel"}
+        return result
+
+    def _open_interaction(self, worker_id: str, kind: str, record: dict) -> tuple[dict, str]:
+        request_id = uuid.uuid4().hex[:8]
+        record = dict(record)
+        record["request_id"] = request_id
+        record.setdefault("kind", kind)
+        record.setdefault("created_at", _now())
+        waiter = {"event": threading.Event(), "result": None, "record": record}
         with self._lock:
-            self._interactions[key] = waiter
-        worker = self.store.get_worker(worker_id) or {}
-        self.store.add_event(
-            worker.get("super_id", ""), worker_id, "interaction_request",
-            f"worker {worker_id} ({worker.get('title', '')[:60]}) 等待审批: {title}",
-            {"worker_id": worker_id, "request_id": request_id,
-             "title": title, "options": options})
+            self._interactions[(worker_id, request_id)] = waiter
         self.store.update_worker(worker_id, status="needs_attention")
         self._live.setdefault(worker_id, {})["phase"] = "needs_attention"
-        self._ticket_on_worker_attention(worker_id, title)
+        self._ticket_on_worker_attention(worker_id, str(record.get("title") or kind))
+        return waiter, request_id
+
+    def _emit_interaction_event(self, worker_id: str, request_id: str, *,
+                                kind: str, title: str, summary: str,
+                                extra: dict | None = None) -> None:
+        worker = self.store.get_worker(worker_id) or {}
+        ticket_id = str(worker.get("ticket_id") or self._ticket_id_for_worker(worker_id) or "")
+        payload = {"worker_id": worker_id, "request_id": request_id,
+                   "kind": kind, "title": title}
+        if ticket_id:
+            payload["ticket_id"] = ticket_id
+        if extra:
+            payload.update(extra)
+        self.store.add_event(worker.get("super_id", ""), worker_id,
+                             "interaction_request", summary[:2000], payload)
+
+    def _wait_interaction(self, worker_id: str, request_id: str,
+                          waiter: dict) -> dict | None:
         timeout = self.cfg.approval_timeout_sec
         answered = waiter["event"].wait(timeout=timeout if timeout > 0 else None)
+        if not answered:
+            with self._lock:
+                self._interactions.pop((worker_id, request_id), None)
+            return None
         with self._lock:
             result = waiter.get("result")
-            self._interactions.pop(key, None)
+            self._interactions.pop((worker_id, request_id), None)
         current = self.store.get_worker(worker_id) or {}
         if current.get("status") == "needs_attention":
             self.store.update_worker(worker_id, status="running")
@@ -3568,35 +3676,67 @@ class SuperagentService:
         tid = self._ticket_id_for_worker(worker_id)
         if tid:
             ticket = self.store.get_ticket(tid)
-            if (ticket and ticket.get("status") == "waiting_human"
+            if (ticket and ticket.get("status") in ("waiting_human", "open")
                     and (ticket.get("active_worker_id") or "") == worker_id):
                 self.store.update_ticket(tid, status="working", waiting_on="worker",
                                          open_question="")
                 self.store.add_ticket_history(
-                    tid, "note", f"worker {worker_id} permission resolved")
-        if not answered or not isinstance(result, dict):
-            return self._permission_response("deny", options)
-        return result
+                    tid, "note", f"worker {worker_id} interaction resolved")
+        return result if isinstance(result, dict) else None
 
     def resolve_interaction(self, worker_id: str, request_id: str,
-                            decision: str = "", option_id: str = "") -> dict:
+                            decision: str = "", option_id: str = "",
+                            action: str = "", content=None) -> dict:
         key = (worker_id, request_id)
         with self._lock:
             waiter = self._interactions.get(key)
         if not waiter:
             raise NotFound("interaction not found")
         record = waiter["record"]
-        options = list(record.get("options") or [])
-        if option_id:
-            response = {"outcome": {"outcome": "selected", "optionId": option_id}}
+        kind = str(record.get("kind") or "permission")
+        if kind == "elicitation":
+            response = self._elicitation_response(decision, action, content)
         else:
-            mode = "deny" if str(decision or "").lower() in (
-                "deny", "reject", "cancel", "cancelled") else "allow"
-            response = self._permission_response(mode, options)
+            options = list(record.get("options") or [])
+            if option_id:
+                response = {"outcome": {"outcome": "selected", "optionId": option_id}}
+            else:
+                mode = "deny" if str(decision or "").lower() in (
+                    "deny", "reject", "cancel", "cancelled") else "allow"
+                response = self._permission_response(mode, options)
         waiter["result"] = response
         waiter["event"].set()
         return {"ok": True, "worker_id": worker_id,
                 "request_id": request_id, "response": response}
+
+    @staticmethod
+    def _elicitation_response(decision: str, action: str, content) -> dict:
+        raw = str(action or decision or "").strip().lower()
+        if not raw:
+            raw = "accept" if content is not None else "cancel"
+        if raw in ("accept", "allow", "approve", "yes", "ok", "answer", "submit"):
+            resolved = "accept"
+        elif raw in ("decline", "deny", "reject", "no"):
+            resolved = "decline"
+        elif raw in ("cancel", "cancelled", "canceled", "abort"):
+            resolved = "cancel"
+        else:
+            raise ServiceError(f"invalid elicitation action: {raw}")
+        if resolved != "accept":
+            return {"action": resolved}
+        if content is None:
+            payload = {}
+        elif isinstance(content, dict):
+            payload = content
+        elif isinstance(content, str):
+            try:
+                parsed = json.loads(content)
+                payload = parsed if isinstance(parsed, dict) else {"answer": content}
+            except Exception:
+                payload = {"answer": content}
+        else:
+            raise ServiceError("elicitation content must be an object or string")
+        return {"action": "accept", "content": payload}
 
     def _release_interaction(self, key: tuple[str, str], cancelled: bool = True) -> None:
         with self._lock:
