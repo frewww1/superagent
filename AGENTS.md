@@ -155,7 +155,7 @@ Dispatcher 循环只看工单状态与策略，不做语义判断：
 
 - 每个 ACP turn 起一个 `acp_runner` 子进程；worker 会话状态由 IDE/CLI 持久化，按 `conversation_id` 续轮。
 - 启动时 `recover_orphaned_workers` 扫描 DB 中在途 worker：能判定终态则补终态与事件，不能则派 recovery watch 线程轮询；`_repair_terminal_events` 修复终态事件。
-- `hook_event` 支持外部/被接管会话的 `Stop / SessionEnd / Notification` 上报；服务驱动的 worker turn 忽略 hook 防重复；`SessionEnd` 不作为完成信号。
+- `hook_event` 支持外部/被接管会话的 `Stop / SessionEnd / Notification` 上报；服务驱动的 worker turn 忽略 hook 防重复；`SessionEnd` 不作为完成信号；空闲通知与终态 worker 的通知类事件不改状态；closed 工单不受 worker 生命周期影响；重复 Stop 归一/前缀/高相似（120s 内）去重；spawn 瞬态错误按配置退避重试（D-016）。
 - 审批/交互策略：`approval_policy=auto` 对 ACP permission 自动放行，`ask` 时挂起 worker 为 `needs_attention`，发 `interaction_request` 事件，`resolve_interaction` 决议；ACP `elicitation/create`（worker 提问）不自动取消，始终挂起并转发 `interaction_request`（kind=elicitation），主 Superagent 优先自行查证后 `resolve_interaction(action="accept", content={...})`，确实需要用户时才 `ask_user`。
 
 ## 5. 修改代码的强制约定
@@ -238,7 +238,7 @@ python -m pytest tests -q          # 当前 71 项全过才算过
 | 唤醒 | `SUPERAGENT_AUTO_WAKE` / `SUPERAGENT_WAKE_DEBOUNCE_SEC` / `SUPERAGENT_MAX_DELIVERY_ATTEMPTS` | `1` / `1.0` / `5` | 事件合并与重试 |
 | 审批 | `SUPERAGENT_APPROVAL_POLICY` / `SUPERAGENT_APPROVAL_TIMEOUT_SEC` / `SUPERAGENT_TURN_TIMEOUT_SEC` | `auto` / `0` / `0` | `0` 表示不限时 |
 | 恢复 | `SUPERAGENT_RECOVERY` 等 | `1` | 启动恢复/轮询 |
-| 派发 | `SUPERAGENT_DISPATCHER` / `_POLL_INTERVAL_SEC` / `_MAX_CONCURRENCY` | `1` / `2.0` / `0` | 工单派发循环 |
+| 派发 | `SUPERAGENT_DISPATCHER` / `_POLL_INTERVAL_SEC` / `_MAX_CONCURRENCY` / `SUPERAGENT_WORKER_SPAWN_RETRIES` / `_WORKER_SPAWN_RETRY_BACKOFF_SEC` | `1` / `2.0` / `0` / `1` / `1.5` | 工单派发循环与 spawn 瞬态失败退避重试 |
 | 路由/openspec | `SUPERAGENT_ROUTER_SKILL` / `SUPERAGENT_AGENT` / `SUPERAGENT_REVIEW_WORKFLOW` / `SUPERAGENT_OPENSPEC_CHANGES_DIR` | `superagent-router` / `superagent` / `sgr-review` / 空 | 技能名、agent md 名、评审工作流、变更目录 |
 | Topic | `SUPERAGENT_TOPIC_AGENT` / `_MAX_BATCH` / `SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC` / `SUPERAGENT_TOPIC_CANDIDATE_*` / `SUPERAGENT_TOPIC_MAX_PENDING` / `SUPERAGENT_TOPIC_CLEANUP_INTERVAL_SEC` / `SUPERAGENT_TOPIC_RESOLVED_RETENTION_SEC` / `SUPERAGENT_TOPIC_BACKFILL_*` | 开启 / 30 / 300s / … / 500 / 3600 / 86400 / 开启 | 话题归属、静默交接、清理与回溯 |
 | 外发 | `SUPERAGENT_OUTBOUND` / `_POLL_INTERVAL_SEC` / `SUPERAGENT_FEISHU_SEND_CLI` / `SUPERAGENT_OWNER_FEISHU_OPEN_ID` / `_OWNER_FEISHU_CHAT_ID` / `_MAX_ATTEMPTS` / `_ECHO_TTL_SEC` | `1` / 2.0 / `larkcli-plus` / 空 / 空 / 5 / 600 | 工单 outbound 发送与目标解析 |

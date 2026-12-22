@@ -3469,3 +3469,325 @@ def test_topic_llm_can_merge_different_chat_topic(tmp_path, monkeypatch):
         assert len(_all_topics(svc, sid)) == 1
     finally:
         svc.close()
+
+
+def test_hook_idle_notification_ignored_and_terminal_worker_not_flipped(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        transcript_home=str(tmp_path / "cb"))
+    try:
+        sid = sup["super_id"]
+        ticket = svc.create_ticket(sid, title="已完成工单", dispatch_policy="manual")
+        tid = ticket["ticket_id"]
+        svc.store.create_worker(
+            "w-b1", sid, "已完成任务", "p", "fake", str(tmp_path),
+            conversation_id="conv-b1", status="completed", ticket_id=tid)
+        completed_at = "2026-12-22T00:00:00"
+        svc.store.update_worker("w-b1", status="completed", result="all done",
+                                completed_at=completed_at)
+        svc.store.update_ticket(tid, status="ready", waiting_on="human", open_question="")
+
+        res = svc.hook_event({"session_id": "conv-b1", "event": "Notification",
+                              "message": "CodeBuddy is waiting for your input",
+                              "notification_type": "idle"})
+        assert res["ok"] and res["ignored"] is True and not res.get("deduped")
+        assert svc.get_worker("w-b1")["status"] == "completed"
+        assert svc.get_worker("w-b1")["completed_at"] == completed_at
+        assert svc.get_ticket(tid)["status"] == "ready"
+        assert svc.get_ticket(tid)["waiting_on"] == "human"
+        assert not any(e["type"] == "worker_needs_attention"
+                       for e in svc.list_events(sid))
+
+        res_cn = svc.hook_event({"session_id": "conv-b1", "event": "Notification",
+                                 "message": "CodeBuddy 等待你的输入"})
+        assert res_cn["ignored"] is True
+
+        res_perm = svc.hook_event({
+            "session_id": "conv-b1", "event": "Notification",
+            "notification_type": "permission_request",
+            "message": "CodeBuddy needs your permission"})
+        assert res_perm["ok"] and res_perm["ignored"] is True
+        assert svc.get_worker("w-b1")["status"] == "completed"
+        assert svc.get_worker("w-b1")["completed_at"] == completed_at
+        assert svc.get_ticket(tid)["status"] == "ready"
+        events = svc.list_events(sid)
+        assert not any(e["type"] == "worker_needs_attention" for e in events)
+        assert any(e["type"] == "worker_event" and e["worker_id"] == "w-b1"
+                   and e["payload"].get("notification_type") == "permission_request"
+                   for e in events)
+        res_approval = svc.hook_event({"session_id": "conv-b1", "event": "approval",
+                                       "message": "approve?"})
+        assert res_approval["ignored"] is True
+        assert svc.get_worker("w-b1")["status"] == "completed"
+
+        t2 = svc.create_ticket(sid, title="活跃工单", dispatch_policy="manual")
+        tid2 = t2["ticket_id"]
+        svc.store.create_worker(
+            "w-b1b", sid, "活跃任务", "p", "fake", str(tmp_path),
+            conversation_id="conv-b1b", status="running", ticket_id=tid2)
+        svc.store.update_ticket(tid2, status="working", active_worker_id="w-b1b",
+                                waiting_on="worker")
+        res_active = svc.hook_event({
+            "session_id": "conv-b1b", "event": "Notification",
+            "notification_type": "permission_request",
+            "message": "CodeBuddy needs your permission"})
+        assert res_active["ok"] and not res_active.get("ignored")
+        assert svc.get_worker("w-b1b")["status"] == "needs_attention"
+        t2_after = svc.get_ticket(tid2)
+        assert t2_after["status"] == "waiting_human"
+        assert t2_after["waiting_on"] == "human"
+        assert any(e["type"] == "worker_needs_attention" and e["worker_id"] == "w-b1b"
+                   for e in svc.list_events(sid))
+    finally:
+        svc.close()
+
+
+def test_closed_ticket_not_reopened_by_worker_lifecycle(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
+    try:
+        sid = sup["super_id"]
+        ticket = svc.create_ticket(sid, title="关闭工单", dispatch_policy="manual")
+        tid = ticket["ticket_id"]
+        worker = svc.spawn_worker(sid, "first turn", ticket_id=tid)
+        wid = worker["worker_id"]
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                    desc="first turn complete")
+        assert svc.get_ticket(tid)["status"] == "ready"
+        closed = svc.update_ticket(tid, status="done", note="closed")
+        assert closed["status"] == "done"
+        assert closed["waiting_on"] == "" and closed["open_question"] == ""
+        closed_at = closed["closed_at"]
+        events = [e for e in svc.list_events(sid)
+                  if e["type"] == "worker_completed" and e["worker_id"] == wid]
+        assert len(events) == 1
+
+        svc.continue_worker(wid, "second turn")
+        _wait_until(lambda: ("done: second turn" in svc.get_worker(wid)["result"]
+                             and svc.get_worker(wid)["status"] == "completed"),
+                    desc="second turn complete")
+        after = svc.get_ticket(tid)
+        assert after["status"] == "done"
+        assert after["waiting_on"] == "" and after["open_question"] == ""
+        assert after["closed_at"] == closed_at
+        events = [e for e in svc.list_events(sid)
+                  if e["type"] == "worker_completed" and e["worker_id"] == wid]
+        assert len(events) == 2
+
+        svc._ticket_on_worker_attention(wid, "needs help")
+        assert svc.get_ticket(tid)["status"] == "done"
+
+        cancelled_ticket = svc.create_ticket(sid, title="取消工单", dispatch_policy="manual")
+        cid = cancelled_ticket["ticket_id"]
+        svc.store.create_worker(
+            "w-c2", sid, "c", "p", "fake", str(tmp_path), status="completed",
+            ticket_id=cid)
+        svc.update_ticket(cid, status="cancelled")
+        svc._ticket_on_worker_started("w-c2")
+        svc._ticket_on_worker_finalized("w-c2", "completed", "x", "")
+        assert svc.get_ticket(cid)["status"] == "cancelled"
+    finally:
+        svc.close()
+
+
+def test_hook_duplicate_stop_results_deduped(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        transcript_home=str(tmp_path / "cb"))
+    try:
+        sid = sup["super_id"]
+        svc.store.create_worker(
+            "w-b3", sid, "重复 Stop", "p", "fake", str(tmp_path),
+            conversation_id="conv-b3", status="running")
+        res = svc.hook_event({"session_id": "conv-b3", "event": "Stop",
+                              "result": "最终结果：完成 A 和 B"})
+        assert res["ok"] and not res.get("deduped")
+        done = svc.get_worker("w-b3")
+        assert done["status"] == "completed"
+        completed_at = done["completed_at"]
+
+        for ev, text in (("SubagentStop", "最终结果：完成 A 和 B  "),
+                         ("Stop", "最终结果：完成 A 和 B"),
+                         ("subagent_stop", "   ")):
+            dup = svc.hook_event({"session_id": "conv-b3", "event": ev,
+                                  "result": text})
+            assert dup["deduped"] is True, (ev, text, dup)
+        prefix_dup = svc.hook_event({"session_id": "conv-b3",
+                                     "event": "SubagentStop",
+                                     "result": "最终结果：完成 A"})
+        assert prefix_dup["deduped"] is True
+        assert svc.get_worker("w-b3")["completed_at"] == completed_at
+        events = [e for e in svc.list_events(sid)
+                  if e["type"] == "worker_completed" and e["worker_id"] == "w-b3"]
+        assert len(events) == 1
+
+        svc.store.update_worker("w-b3", completed_at="2026-12-22T00:00:00")
+        fresh = svc.hook_event({"session_id": "conv-b3", "event": "Stop",
+                                "result": "全新的回合结果：完成 C 和 D 并提交"})
+        assert fresh["ok"] and not fresh.get("deduped")
+        events = [e for e in svc.list_events(sid)
+                  if e["type"] == "worker_completed" and e["worker_id"] == "w-b3"]
+        assert len(events) == 2
+        assert svc.get_worker("w-b3")["completed_at"] != "2026-12-22T00:00:00"
+    finally:
+        svc.close()
+
+
+def test_list_pending_actions_skips_stale_completed_attention(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
+    try:
+        sid = sup["super_id"]
+        svc.store.create_worker(
+            "w-stale", sid, "陈旧", "p", "fake", str(tmp_path),
+            conversation_id="conv-stale", status="completed")
+        svc.store.update_worker("w-stale", status="needs_attention",
+                                completed_at="2026-12-22T00:00:00")
+        svc.store.create_worker(
+            "w-active", sid, "活跃", "p", "fake", str(tmp_path),
+            conversation_id="conv-active", status="needs_attention")
+        svc.store.create_worker(
+            "w-inter", sid, "交互", "p", "fake", str(tmp_path),
+            conversation_id="conv-inter", status="completed")
+        svc.store.update_worker("w-inter", status="needs_attention",
+                                completed_at="2026-12-22T00:00:00")
+        svc._open_interaction("w-inter", "elicitation",
+                              {"title": "选哪个", "kind": "elicitation"})
+
+        pending = svc.list_pending_actions(sid)
+        ids = [w["worker_id"] for w in pending["workers"]]
+        assert "w-stale" not in ids
+        assert "w-active" in ids
+        assert "w-inter" in ids
+        inter = next(w for w in pending["workers"] if w["worker_id"] == "w-inter")
+        assert inter["pending_interactions"][0]["kind"] == "elicitation"
+    finally:
+        svc.close()
+
+
+def test_update_ticket_closed_clears_waiting_fields(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False)
+    try:
+        sid = sup["super_id"]
+        t = svc.create_ticket(sid, title="关闭清字段", dispatch_policy="manual")
+        tid = t["ticket_id"]
+        svc.update_ticket(tid, status="waiting_human", waiting_on="human",
+                          open_question="确认？")
+        done = svc.update_ticket(tid, status="done")
+        assert done["status"] == "done"
+        assert done["waiting_on"] == "" and done["open_question"] == ""
+
+        t2 = svc.create_ticket(sid, title="取消清字段", dispatch_policy="manual")
+        tid2 = t2["ticket_id"]
+        svc.update_ticket(tid2, status="waiting_human", waiting_on="human",
+                          open_question="卡住")
+        cancelled = svc.update_ticket(tid2, status="cancelled", waiting_on="owner",
+                                      open_question="显式保留")
+        assert cancelled["status"] == "cancelled"
+        assert cancelled["waiting_on"] == "owner"
+        assert cancelled["open_question"] == "显式保留"
+
+        t3 = svc.create_ticket(sid, title="close_ticket 清字段", dispatch_policy="manual")
+        tid3 = t3["ticket_id"]
+        svc.update_ticket(tid3, status="waiting_human", waiting_on="human",
+                          open_question="q")
+        closed = svc.close_ticket(tid3, status="done")
+        assert closed["waiting_on"] == "" and closed["open_question"] == ""
+    finally:
+        svc.close()
+
+
+def test_spawn_worker_retries_transient_errors(tmp_path, monkeypatch):
+    import superagent.service as service_mod
+    for idx, error in enumerate((
+            "CodeBuddy IDE did not answer conversation/create",
+            "Sandbox startup failed: exit 1")):
+        with monkeypatch.context() as mp:
+            case_dir = tmp_path / f"case{idx}"
+            case_dir.mkdir()
+            svc, _log_path = _make_service(
+                case_dir, mp, dispatcher_enabled=False, auto_wake=False,
+                worker_spawn_retries=1, worker_spawn_retry_backoff_sec=0.01)
+            try:
+                sup = svc.create_superagent("main")
+                calls = []
+
+                def fake_run_turn(**kwargs):
+                    calls.append(kwargs)
+                    if len(calls) == 1:
+                        raise RuntimeError(error)
+                    return {"result": "retry success", "session_id": "conv-retry-1",
+                            "is_error": False, "cancelled": False}
+
+                mp.setattr(service_mod, "run_turn", fake_run_turn)
+                worker = svc.spawn_worker(sup["super_id"], "retry task")
+                wid = worker["worker_id"]
+                _wait_until(lambda: svc.get_worker(wid)["status"] == "completed",
+                            desc="retried worker complete")
+                w = svc.get_worker(wid)
+                assert "retry success" in w["result"]
+                assert len(calls) == 2
+                events = svc.list_events(sup["super_id"])
+                assert len([e for e in events
+                            if e["type"] == "worker_completed" and e["worker_id"] == wid]) == 1
+                assert not any(e["type"] == "worker_failed" and e["worker_id"] == wid
+                               for e in events)
+                assert svc.get_ticket(w["ticket_id"])["status"] == "ready"
+            finally:
+                svc.close()
+
+
+def test_spawn_worker_does_not_retry_deterministic_error(tmp_path, monkeypatch):
+    import superagent.service as service_mod
+    svc, _log_path = _make_service(
+        tmp_path, monkeypatch, dispatcher_enabled=False, auto_wake=False,
+        worker_spawn_retries=1, worker_spawn_retry_backoff_sec=0.01)
+    try:
+        sup = svc.create_superagent("main")
+        calls = []
+
+        def fake_run_turn(**kwargs):
+            calls.append(kwargs)
+            raise RuntimeError("invalid model name")
+
+        monkeypatch.setattr(service_mod, "run_turn", fake_run_turn)
+        worker = svc.spawn_worker(sup["super_id"], "fail task")
+        wid = worker["worker_id"]
+        _wait_until(lambda: svc.get_worker(wid)["status"] == "failed",
+                    desc="worker failed")
+        assert len(calls) == 1
+        assert "invalid model name" in svc.get_worker(wid)["error"]
+    finally:
+        svc.close()
+
+
+def test_hook_script_forwards_notification_type(monkeypatch):
+    import io
+    from superagent import hook as hook_mod
+    captured = {}
+
+    class FakeResponse:
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=2):
+        captured["url"] = req.full_url
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return FakeResponse()
+
+    monkeypatch.setattr(hook_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "session_id": "conv-hook-1",
+        "hook_event_name": "Notification",
+        "message": "CodeBuddy is waiting for your input",
+        "notificationType": "idle",
+    })))
+    monkeypatch.setattr(sys, "argv", ["hook.py", "--url=http://127.0.0.1:9"])
+    with pytest.raises(SystemExit) as exc:
+        hook_mod.main()
+    assert exc.value.code == 0
+    assert captured["payload"]["conversation_id"] == "conv-hook-1"
+    assert captured["payload"]["event"] == "Notification"
+    assert captured["payload"]["notification_type"] == "idle"
+    assert captured["url"].endswith("/api/hooks/event")

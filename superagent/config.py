@@ -52,6 +52,8 @@ class Config:
     dispatcher_enabled: bool = True
     dispatcher_poll_interval_sec: float = 2.0
     dispatcher_max_concurrency: int = 0
+    worker_spawn_retries: int = 1
+    worker_spawn_retry_backoff_sec: float = 1.5
     review_workflow: str = "sgr-review"
     changes_dir: str = ""
     router_skill: str = "superagent-router"
@@ -133,6 +135,9 @@ class Config:
                 "SUPERAGENT_DISPATCHER_POLL_INTERVAL_SEC", 2.0),
             dispatcher_max_concurrency=_env_int(
                 "SUPERAGENT_DISPATCHER_MAX_CONCURRENCY", 0),
+            worker_spawn_retries=_env_int("SUPERAGENT_WORKER_SPAWN_RETRIES", 1),
+            worker_spawn_retry_backoff_sec=_env_float(
+                "SUPERAGENT_WORKER_SPAWN_RETRY_BACKOFF_SEC", 1.5),
             review_workflow=os.environ.get(
                 "SUPERAGENT_REVIEW_WORKFLOW", "sgr-review").strip() or "sgr-review",
             changes_dir=os.environ.get("SUPERAGENT_OPENSPEC_CHANGES_DIR", "").strip(),

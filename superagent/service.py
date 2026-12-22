@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from difflib import SequenceMatcher
 
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
 from .config import Config
@@ -62,6 +63,34 @@ _IN_FLIGHT_RECORD_TYPES = ("function_call", "function_call_result", "reasoning",
 _TICKET_STATUSES = ("open", "working", "waiting_human", "ready", "blocked", "failed",
                     "idle", "done", "cancelled")
 _TICKET_CLOSED_STATUSES = ("done", "cancelled")
+_WORKER_ACTIVE_STATUSES = ("queued", "starting", "running", "idle", "needs_attention")
+_IDLE_NOTIFICATION_TYPES = ("idle", "idle_waiting", "waiting_input", "waiting_for_input")
+_IDLE_NOTIFICATION_RE = re.compile(
+    r"(waiting for (your )?input|waiting for your response|等待你的输入|等待输入)", re.I)
+_TRANSIENT_SPAWN_ERROR_PATTERNS = (
+    "codebuddy ide did not answer conversation/create",
+    "sandbox startup failed",
+)
+_RESULT_DEDUPE_WINDOW_SEC = 120.0
+
+
+def _normalize_result_text(text: str) -> str:
+    """归一结果文本：压缩空白并去首尾，用于判断重复的 Stop/SubagentStop 上报。"""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _is_idle_notification(message: str, notification_type: str = "") -> bool:
+    """判断是否为空闲等待提示（不是真正需要人工处理的通知）。"""
+    nt = str(notification_type or "").strip().lower()
+    if nt in _IDLE_NOTIFICATION_TYPES:
+        return True
+    return bool(_IDLE_NOTIFICATION_RE.search(str(message or "")))
+
+
+def _is_transient_spawn_error(error_text: str) -> bool:
+    """仅识别已知的并发 spawn 瞬态错误；确定性错误不重试。"""
+    msg = str(error_text or "").lower()
+    return any(pattern in msg for pattern in _TRANSIENT_SPAWN_ERROR_PATTERNS)
 
 
 SUPERAGENT_SESSION_RULES = """[Superagent 会话规则 / ACP session rules]
@@ -463,6 +492,11 @@ class SuperagentService:
                 raise ServiceError(f"invalid ticket status: {status}")
             update["status"] = new_status
             update["closed_at"] = _now() if new_status in _TICKET_CLOSED_STATUSES else None
+            if new_status in _TICKET_CLOSED_STATUSES:
+                if waiting_on is None:
+                    update["waiting_on"] = ""
+                if open_question is None:
+                    update["open_question"] = ""
             if new_status != old_status:
                 self.store.add_ticket_history(
                     ticket["ticket_id"], "status", f"{old_status} -> {new_status}")
@@ -508,6 +542,11 @@ class SuperagentService:
         if not ticket:
             return
         old_status = ticket.get("status") or ""
+        if old_status in _TICKET_CLOSED_STATUSES:
+            self.store.add_ticket_history(
+                tid, "worker_started",
+                f"worker {worker_id} started (ticket already {old_status})")
+            return
         self.store.update_ticket(
             tid, status="working", active_worker_id=worker_id, waiting_on="worker",
             open_question="", closed_at=None)
@@ -1341,52 +1380,82 @@ class SuperagentService:
         def on_interaction(kind: str, payload: dict):
             return self._handle_interaction(worker_id, kind, payload)
 
+        worker = self.store.get_worker(worker_id) or {}
+        conv_id = None if is_new else worker.get("conversation_id")
+        retry_limit = 0
+        backoff = 0.0
+        if is_new:
+            retry_limit = max(0, int(getattr(self.cfg, "worker_spawn_retries", 1) or 0))
+            backoff = max(0.0, float(
+                getattr(self.cfg, "worker_spawn_retry_backoff_sec", 1.5) or 0.0))
+        attempt = 0
         status = "failed"
         result_text = ""
         error_text = ""
-        try:
-            worker = self.store.get_worker(worker_id) or {}
-            conv_id = None if is_new else worker.get("conversation_id")
-            self.store.update_worker(worker_id, status="running")
-            live["phase"] = "running"
-            res = run_turn(
-                prompt=prompt,
-                conversation_id=conv_id,
-                cwd=worker.get("cwd") or self.default_cwd,
-                acp_cli=worker.get("backend") or self.cfg.acp_cli,
-                model=worker.get("model") or None,
-                turn=turn,
-                on_event=on_event,
-                on_interaction=on_interaction,
-                timeout=self._turn_timeout(),
-            )
-            final_sid = str(res.get("session_id") or conv_id or "")
-            if is_new and final_sid:
-                self.store.update_worker(worker_id, conversation_id=final_sid)
-            result_text = (res.get("result") or "").strip()
-            if not result_text and final_sid:
-                try:
-                    result_text = last_assistant_text(
-                        final_sid, self.cfg.transcript_home)
-                except Exception:
-                    result_text = ""
-            cancelled = bool(res.get("cancelled"))
-            if cancelled:
-                status = "stopped"
-                error_text = "cancelled"
-            elif res.get("is_error"):
-                status = "failed"
-                error_text = str(res.get("error") or res.get("stop_reason") or "failed")
-            else:
-                status = "completed"
-        except Exception as e:
-            if turn.cancelled:
-                status = "stopped"
-                error_text = "cancelled"
-            else:
-                status = "failed"
-                error_text = str(e)
-                logger.warning("worker %s turn failed: %s", worker_id, error_text)
+        while True:
+            attempt += 1
+            status = "failed"
+            result_text = ""
+            error_text = ""
+            try:
+                self.store.update_worker(worker_id, status="running")
+                live["phase"] = "running"
+                live["current_tool"] = ""
+                res = run_turn(
+                    prompt=prompt,
+                    conversation_id=conv_id,
+                    cwd=worker.get("cwd") or self.default_cwd,
+                    acp_cli=worker.get("backend") or self.cfg.acp_cli,
+                    model=worker.get("model") or None,
+                    turn=turn,
+                    on_event=on_event,
+                    on_interaction=on_interaction,
+                    timeout=self._turn_timeout(),
+                )
+                final_sid = str(res.get("session_id") or conv_id or "")
+                if is_new and final_sid:
+                    self.store.update_worker(worker_id, conversation_id=final_sid)
+                result_text = (res.get("result") or "").strip()
+                if not result_text and final_sid:
+                    try:
+                        result_text = last_assistant_text(
+                            final_sid, self.cfg.transcript_home)
+                    except Exception:
+                        result_text = ""
+                cancelled = bool(res.get("cancelled"))
+                if cancelled:
+                    status = "stopped"
+                    error_text = "cancelled"
+                elif res.get("is_error"):
+                    status = "failed"
+                    error_text = str(res.get("error") or res.get("stop_reason") or "failed")
+                else:
+                    status = "completed"
+            except Exception as e:
+                if turn.cancelled:
+                    status = "stopped"
+                    error_text = "cancelled"
+                else:
+                    status = "failed"
+                    error_text = str(e)
+                    logger.warning("worker %s turn failed: %s", worker_id, error_text)
+            if (status == "failed" and attempt <= retry_limit
+                    and not turn.cancelled
+                    and _is_transient_spawn_error(error_text)):
+                logger.warning(
+                    "worker %s transient spawn failure (attempt %d/%d), retry in %.1fs: %s",
+                    worker_id, attempt, retry_limit + 1, backoff, error_text)
+                self.store.update_worker(
+                    worker_id, status="starting", error="", completed_at=None)
+                live["phase"] = "starting"
+                live["current_tool"] = ""
+                if not self._retry_wait(backoff, turn):
+                    if turn.cancelled:
+                        status = "stopped"
+                        error_text = "cancelled"
+                    break
+                continue
+            break
 
         with self._lock:
             still_current = self._turns.get(worker_id) is turn
@@ -1400,6 +1469,17 @@ class SuperagentService:
                 self._turns.pop(worker_id, None)
             if self._worker_threads.get(worker_id) is threading.current_thread():
                 self._worker_threads.pop(worker_id, None)
+
+    def _retry_wait(self, seconds: float, turn: AcpTurn) -> bool:
+        """退避等待并响应 turn 取消；返回 False 表示应中止重试。"""
+        deadline = time.time() + max(0.0, float(seconds or 0.0))
+        while True:
+            if turn.cancelled or self._stop_event.is_set():
+                return False
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return True
+            time.sleep(min(0.05, remaining))
 
     def _finalize_worker(self, worker_id: str, status: str, result_text: str,
                          error_text: str, since: str | None = None,
@@ -3713,6 +3793,27 @@ class SuperagentService:
     # ------------------------------------------------------------------
     # hook 事件入口（external/adopted 会话完成感知）
     # ------------------------------------------------------------------
+    @staticmethod
+    def _is_duplicate_completed_result(worker: dict, result_text: str) -> bool:
+        """判断已 completed worker 的重复 Stop/SubagentStop 上报是否同一结果。"""
+        incoming = _normalize_result_text(result_text)
+        if not incoming:
+            return True
+        existing = _normalize_result_text(worker.get("result") or "")
+        if incoming == existing:
+            return True
+        if not existing:
+            return False
+        completed_ts = _parse_iso(str(worker.get("completed_at") or ""))
+        if completed_ts <= 0 or time.time() - completed_ts >= _RESULT_DEDUPE_WINDOW_SEC:
+            return False
+        if incoming.startswith(existing) or existing.startswith(incoming):
+            return True
+        head = min(len(incoming), len(existing), 240)
+        if head >= 40 and incoming[:head] == existing[:head]:
+            return True
+        return SequenceMatcher(None, existing[:4000], incoming[:4000]).ratio() >= 0.9
+
     def hook_event(self, payload: dict) -> dict:
         payload = payload if isinstance(payload, dict) else {}
         conv = str(payload.get("conversation_id") or payload.get("session_id")
@@ -3741,8 +3842,8 @@ class SuperagentService:
         # 不能当作完成信号（否则切换标签页会误判 worker 完成）。
         terminal_events = ("stop", "subagentstop", "subagent_stop", "completed", "done")
         if ev in ("sessionend", "session_end"):
-            if worker.get("status") == "completed" and (
-                    not result_text or result_text == (worker.get("result") or "")):
+            if worker.get("status") == "completed" and \
+                    self._is_duplicate_completed_result(worker, result_text):
                 return {"ok": True, "deduped": True, "worker_id": worker_id,
                         "worker": self.get_worker(worker_id)}
             return {"ok": True, "ignored": True, "worker_id": worker_id,
@@ -3755,8 +3856,8 @@ class SuperagentService:
                 result_text = ""
 
         if ev in terminal_events:
-            if worker.get("status") == "completed" and (
-                    not result_text or result_text == (worker.get("result") or "")):
+            if worker.get("status") == "completed" and \
+                    self._is_duplicate_completed_result(worker, result_text):
                 return {"ok": True, "deduped": True, "worker_id": worker_id,
                         "worker": self.get_worker(worker_id)}
             if worker.get("status") == "stopped" and not result_text:
@@ -3781,13 +3882,44 @@ class SuperagentService:
 
         if ev in ("notification", "needs_attention", "approval", "ask", "permission_request"):
             msg = str(payload.get("message") or result_text or raw_event)
+            notification_type = str(payload.get("notification_type")
+                                    or payload.get("notificationType") or "")
+            if _is_idle_notification(msg, notification_type):
+                return {"ok": True, "ignored": True, "reason": "idle notification",
+                        "worker_id": worker_id}
+            current = self.store.get_worker(worker_id) or worker
+            status_now = str(current.get("status") or "")
+            if status_now in _TERMINAL_WORKER_STATUSES:
+                self.store.add_event(
+                    worker["super_id"], worker_id, "worker_event",
+                    f"worker {worker_id} hook event={raw_event} ignored "
+                    f"(worker already {status_now}): {msg[:500]}",
+                    {"worker_id": worker_id, "event": raw_event, "message": msg[:3000],
+                     "notification_type": notification_type,
+                     "worker_status": status_now})
+                return {"ok": True, "ignored": True,
+                        "reason": f"worker already {status_now}",
+                        "worker_id": worker_id, "worker": self.get_worker(worker_id)}
+            has_waiter = bool(self._pending_interactions_for(worker_id))
+            if not has_waiter and status_now not in _WORKER_ACTIVE_STATUSES:
+                self.store.add_event(
+                    worker["super_id"], worker_id, "worker_event",
+                    f"worker {worker_id} hook event={raw_event} ignored "
+                    f"(worker status {status_now or 'unknown'}): {msg[:500]}",
+                    {"worker_id": worker_id, "event": raw_event, "message": msg[:3000],
+                     "notification_type": notification_type,
+                     "worker_status": status_now})
+                return {"ok": True, "ignored": True,
+                        "reason": f"worker not active ({status_now or 'unknown'})",
+                        "worker_id": worker_id}
             self.store.update_worker(worker_id, status="needs_attention")
             self._live.setdefault(worker_id, {})["phase"] = "needs_attention"
             self._ticket_on_worker_attention(worker_id, msg)
             self.store.add_event(
                 worker["super_id"], worker_id, "worker_needs_attention",
                 f"worker {worker_id} ({worker.get('title', '')[:60]}) 需要关注: {msg[:1500]}",
-                {"worker_id": worker_id, "message": msg[:3000]})
+                {"worker_id": worker_id, "message": msg[:3000],
+                 "notification_type": notification_type})
             return {"ok": True, "worker_id": worker_id, "worker": self.get_worker(worker_id)}
 
         msg = str(payload.get("message") or result_text or raw_event)
@@ -3896,12 +4028,17 @@ class SuperagentService:
                 status = str(worker.get("status") or "").strip()
                 if status == "needs_attention":
                     full = self.get_worker(worker["worker_id"])
+                    pending = full.get("pending_interactions") or []
+                    # 只列有真实待回交互或仍活跃（未完成）的 attention worker；
+                    # 已完成但被历史误标 needs_attention 的 worker 不再当待处理噪音。
+                    if not pending and worker.get("completed_at"):
+                        continue
                     workers_out.append({
                         "worker_id": worker["worker_id"],
                         "title": worker.get("title") or "",
                         "ticket_id": worker.get("ticket_id") or "",
                         "status": status,
-                        "pending_interactions": full.get("pending_interactions") or [],
+                        "pending_interactions": pending,
                     })
                 elif status == "failed":
                     failed_out.append({

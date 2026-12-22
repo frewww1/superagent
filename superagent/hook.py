@@ -31,6 +31,9 @@ def main() -> None:
                 "transcript_path", "transcriptPath", "cwd", "title"):
         if key in data and data[key] is not None:
             payload[key] = data[key]
+    notification_type = data.get("notification_type") or data.get("notificationType")
+    if notification_type is not None:
+        payload["notification_type"] = notification_type
     base = DEFAULT_URL
     if len(sys.argv) > 1 and sys.argv[1].startswith("--url="):
         base = sys.argv[1].split("=", 1)[1].rstrip("/")

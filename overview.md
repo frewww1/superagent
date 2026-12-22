@@ -179,7 +179,8 @@ AGENTS.md / overview.md / README.md
   - 需要派发：`status == open`，或 `ready/failed` 且存在 pending ticket_inputs；
   - `confirm`：置 `waiting_human` + `waiting_on=human` + `open_question` → 发 `ticket_attention` 事件（幂等：等待确认期间新消息聚合不再重复 attention）；
   - `auto`：构造 `[Ticket Dispatch]` prompt（工单/类型/任务/工作流/要求/外部引用），复用最近有 conversation 的 worker `continue_worker`，否则 `spawn_worker`；更新 `dispatch_attempts/last_dispatched_at/history`。
-- Worker 完成：`_finalize_worker`→`_on_worker_finalized` → `_ticket_on_worker_finalized`：completed → 工单 `ready/waiting_on=human` 并追加 worker_result deliverable；failed → `failed` + open_question；stopped → `idle`；然后 `_emit_worker_event` 发 `worker_completed/worker_failed/worker_stopped`。
+- Worker 完成：`_finalize_worker`→`_on_worker_finalized` → `_ticket_on_worker_finalized`：completed → 工单 `ready/waiting_on=human` 并追加 worker_result deliverable；failed → `failed` + open_question；stopped → `idle`；然后 `_emit_worker_event` 发 `worker_completed/worker_failed/worker_stopped`。已 `done/cancelled` 工单不因 worker 开始/完成/attention 生命周期改状态（保留 closed，终态事件照发）；`update_ticket` 置关闭态且未显式给 `waiting_on/open_question` 时清空两者。新 spawn worker 遇到 `CodeBuddy IDE did not answer conversation/create` / `Sandbox startup failed` 瞬态错误按 `worker_spawn_retries`（默认 1）与 `worker_spawn_retry_backoff_sec`（默认 1.5s）退避重试，确定性错误不重试。
+- `list_pending_actions` 只列有 `pending_interactions` 或仍活跃（无 `completed_at`）的 `needs_attention` worker，过滤已完成但被历史误标的陈旧 attention。
 - 工单事件流：`_emit_ticket_notification_event` 聚合同工单消息为 `ticket_input` 或 `ticket_attention`；`_emit_ticket_event` 统一写入 events。
 
 ### 4.6 外发（Outbound）与回声
@@ -197,7 +198,7 @@ AGENTS.md / overview.md / README.md
 - `acp_runner.run_turn`：每轮起 ACP server（`buddycn`/`codebuddy` 或 JSON 命令），按 `session/load` 续会话；处理 permission：`approval_policy=auto` 自动 allow，`ask` 挂起 `_handle_interaction` 写 `interaction_request` 事件并等 `resolve_interaction`，超时按配置；处理 `elicitation/create`（worker 提问）：不自动取消，挂起 worker（`needs_attention`）、工单 `waiting_human`、写 `interaction_request`（kind=elicitation，含 message/requested_schema/ticket_id），等 `resolve_interaction(action="accept|decline|cancel", content=...)` 回填 ACP `{"action":"accept","content":{...}}`；主 Superagent 优先自行查证/决策回答，只有确实需要用户时才 `ask_user`。支持 `turn_timeout_sec`（0=不限）。
 - `acp_runner` 也用于 Topic Agent 与主 Superagent 唤醒；所有 turn 可通过 `AcpTurn.cancel()` 取消（service.stop）。
 - `recover_orphaned_workers`：启动扫描 queued/starting/running/needs_attention worker；通过 `session_detail`、transcript 状态、`acp-terminal-state`、pending tool call staleness 判定 completed/failed/running/watch；补终态或起 recovery watch 线程；`_repair_terminal_events` 补缺失终态事件（幂等 since 检查）。
-- `hook_event`：`adopt_session` 接管的外部会话通过 Stop/SessionEnd/Notification hook 上报；服务驱动的活跃 turn 忽略 hook；`SessionEnd` 用于去重/忽略不当完成。
+- `hook_event`：`adopt_session` 接管的外部会话通过 Stop/SessionEnd/Notification hook 上报；服务驱动的活跃 turn 忽略 hook；`SessionEnd` 用于去重/忽略不当完成。空闲通知（`waiting for your input`/`等待你的输入` 或 `notification_type=idle`）直接 `ignored: True` 不改状态；终态 worker 的通知/审批类 hook 只记 `worker_event` 信息事件不迁移状态或置工单等待；仅存在挂起 interaction waiter 或活跃（非终态）worker 的非空闲通知才置 `needs_attention`。completed worker 上重复 Stop/SubagentStop 结果为空、空白归一相等、或前缀/高相似且距 `completed_at` < 120s 时 `deduped: True`（不发事件、不改 `completed_at`）；明显不同的新回合仍发 `worker_completed`。`hook.py` 透传 `notification_type`/`notificationType`。
 
 ### 4.8 接口面
 
