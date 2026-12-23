@@ -26,7 +26,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 ## 2. 常用命令
 
 ```bash
-# 全量测试（当前 71 项；测试用 fake_acp_server 模拟 ACP）
+# 全量测试（当前 86 项；测试用 fake_acp_server 模拟 ACP）
 python -m pytest tests -q
 
 # 语法检查
@@ -197,7 +197,7 @@ Dispatcher 循环只看工单状态与策略，不做语义判断：
 
 ```bash
 python -m py_compile superagent/*.py tests/*.py
-python -m pytest tests -q          # 当前 71 项全过才算过
+python -m pytest tests -q          # 当前 86 项全过才算过
 ```
 
 - 改动涉及正在运行的正式服务时，需重启服务（如 `python -c "import sys; sys.path.insert(0,'.'); from superagent.autostart import ensure_service; print(ensure_service())"` 前先确认/停止旧进程），并核对 `/api/state` 与 `service.log` 无异常；不要只热更 Python 文件就认为生效。
@@ -236,6 +236,7 @@ python -m pytest tests -q          # 当前 71 项全过才算过
 | 工作区/数据 | `SUPERAGENT_CWD` / `SUPERAGENT_DATA_DIR` | 当前目录 / `<cwd>/superagent_data` | 规则加载 cwd 与 SQLite 数据目录 |
 | ACP | `SUPERAGENT_ACP_CLI` | `buddycn` | `buddycn`(IDE) / `codebuddy`(独立 CLI) / JSON 命令数组 |
 | 唤醒 | `SUPERAGENT_AUTO_WAKE` / `SUPERAGENT_WAKE_DEBOUNCE_SEC` / `SUPERAGENT_MAX_DELIVERY_ATTEMPTS` | `1` / `1.0` / `5` | 事件合并与重试 |
+| 停滞看门狗 | `SUPERAGENT_STALL_WATCHDOG_SEC` / `SUPERAGENT_STALL_ALERT_INTERVAL_SEC` | `600` / `1800` | 活跃工单/worker 超时无新事件写 `stall_alert` 并唤醒主 Superagent；0=关闭 |
 | 审批 | `SUPERAGENT_APPROVAL_POLICY` / `SUPERAGENT_APPROVAL_TIMEOUT_SEC` / `SUPERAGENT_TURN_TIMEOUT_SEC` | `auto` / `0` / `0` | `0` 表示不限时 |
 | 恢复 | `SUPERAGENT_RECOVERY` 等 | `1` | 启动恢复/轮询 |
 | 派发 | `SUPERAGENT_DISPATCHER` / `_POLL_INTERVAL_SEC` / `_MAX_CONCURRENCY` / `SUPERAGENT_WORKER_SPAWN_RETRIES` / `_WORKER_SPAWN_RETRY_BACKOFF_SEC` | `1` / `2.0` / `0` / `1` / `1.5` | 工单派发循环与 spawn 瞬态失败退避重试 |

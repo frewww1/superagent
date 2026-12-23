@@ -72,6 +72,9 @@ _TRANSIENT_SPAWN_ERROR_PATTERNS = (
     "sandbox startup failed",
 )
 _RESULT_DEDUPE_WINDOW_SEC = 120.0
+_STALL_WATCHDOG_SCAN_INTERVAL_SEC = 15.0
+_STALL_ACTIVE_WORKER_STATUSES = ("running", "queued", "starting")
+_STALL_ALERT_HINT = "检查 teammate 是否被唤醒/是否需改派或直接执行"
 
 
 def _normalize_result_text(text: str) -> str:
@@ -147,6 +150,8 @@ class SuperagentService:
         self._worker_threads: dict[str, threading.Thread] = {}
         self._recovery_threads: dict[str, threading.Thread] = {}
         self._last_wake_error: dict[str, str] = {}
+        self._stall_alerts: dict[tuple[str, str], dict] = {}
+        self._last_stall_scan_at: float = 0.0
         self._stop_event = threading.Event()
         self._shutting_down = False
         self._coordinator_thread: threading.Thread | None = None
@@ -4121,6 +4126,159 @@ class SuperagentService:
             with self._lock:
                 self._wake_threads[sid] = t
             t.start()
+        self._maybe_stall_watchdog(now)
+
+    def _maybe_stall_watchdog(self, now: float) -> None:
+        """按固定间隔节流触发停滞巡检（由 Coordinator 每 poll 周期调用）。"""
+        threshold = float(getattr(self.cfg, "stall_watchdog_sec", 0.0) or 0.0)
+        if threshold <= 0:
+            self._stall_alerts.clear()
+            return
+        scan_interval = min(_STALL_WATCHDOG_SCAN_INTERVAL_SEC, max(0.05, threshold))
+        if now - self._last_stall_scan_at < scan_interval:
+            return
+        self._last_stall_scan_at = now
+        self._stall_watchdog_once(now=now)
+
+    def _stall_watchdog_once(self, now: float | None = None) -> list[int]:
+        """扫描各 auto_wake super 的活跃工单/worker，超时无新活动则写 stall_alert 事件。"""
+        threshold = float(getattr(self.cfg, "stall_watchdog_sec", 0.0) or 0.0)
+        if threshold <= 0:
+            self._stall_alerts.clear()
+            return []
+        now = time.time() if now is None else float(now)
+        interval = max(0.0, float(getattr(self.cfg, "stall_alert_interval_sec", 1800.0) or 0.0))
+        active_keys: set[tuple[str, str]] = set()
+        emitted: list[int] = []
+        for sup in self.store.list_supers():
+            if not bool(sup.get("auto_wake")) or not sup.get("conversation_id"):
+                continue
+            emitted.extend(self._scan_super_stalls(
+                sup["super_id"], now, threshold, interval, active_keys))
+        for key in list(self._stall_alerts.keys()):
+            if key not in active_keys:
+                self._stall_alerts.pop(key, None)
+        return emitted
+
+    def _scan_super_stalls(self, super_id: str, now: float, threshold: float,
+                           interval: float, active_keys: set[tuple[str, str]]) -> list[int]:
+        tickets = self.store.list_tickets(super_id=super_id, include_closed=True, limit=500)
+        workers = self.store.list_workers(super_id)
+        workers_by_id = {w["worker_id"]: w for w in workers}
+        workers_by_ticket: dict[str, list[dict]] = {}
+        for w in workers:
+            ticket_id = str(w.get("ticket_id") or "")
+            if ticket_id:
+                workers_by_ticket.setdefault(ticket_id, []).append(w)
+        last_event_at = self.store.last_event_at(super_id, exclude_types=("stall_alert",))
+        emitted: list[int] = []
+        for ticket in tickets:
+            if str(ticket.get("status") or "") in _TICKET_CLOSED_STATUSES:
+                continue
+            ticket_id = str(ticket.get("ticket_id") or "")
+            related = list(workers_by_ticket.get(ticket_id, []))
+            active_wid = str(ticket.get("active_worker_id") or "")
+            if active_wid and active_wid in workers_by_id and all(
+                    w["worker_id"] != active_wid for w in related):
+                related.append(workers_by_id[active_wid])
+            if any(self._service_turn_active(w["worker_id"]) for w in related):
+                continue
+            if not self._ticket_is_stall_active(ticket, related):
+                continue
+            worker = self._pick_stall_worker(ticket, related)
+            seq = self._emit_stall_alert_if_due(
+                super_id, f"ticket:{ticket_id}", ticket_id=ticket_id, worker=worker,
+                ticket=ticket, related=related, last_event_at=last_event_at,
+                now=now, threshold=threshold, interval=interval, active_keys=active_keys)
+            if seq is not None:
+                emitted.append(seq)
+        return emitted
+
+    def _service_turn_active(self, worker_id: str) -> bool:
+        with self._lock:
+            turn = self._turns.get(worker_id)
+        return turn is not None and not bool(getattr(turn, "cancelled", False))
+
+    @staticmethod
+    def _ticket_is_stall_active(ticket: dict, related: list[dict]) -> bool:
+        status = str(ticket.get("status") or "")
+        if status in _TICKET_CLOSED_STATUSES or status == "waiting_human":
+            return False
+        if str(ticket.get("waiting_on") or "").strip().lower() == "human":
+            return False
+        if status in ("working", "ready"):
+            return True
+        return any(str(w.get("status") or "") in _STALL_ACTIVE_WORKER_STATUSES
+                   for w in related)
+
+    @staticmethod
+    def _pick_stall_worker(ticket: dict, related: list[dict]) -> dict | None:
+        if not related:
+            return None
+        active_wid = str(ticket.get("active_worker_id") or "")
+        for w in related:
+            if active_wid and w.get("worker_id") == active_wid:
+                return w
+        for w in reversed(related):
+            if str(w.get("status") or "") in _STALL_ACTIVE_WORKER_STATUSES:
+                return w
+        return related[-1]
+
+    def _emit_stall_alert_if_due(self, super_id: str, target_key: str, *,
+                                 ticket_id: str, worker: dict | None, ticket: dict | None,
+                                 related: list[dict], last_event_at: str | None,
+                                 now: float, threshold: float, interval: float,
+                                 active_keys: set[tuple[str, str]]) -> int | None:
+        key = (super_id, target_key)
+        active_keys.add(key)
+        activity_values = [last_event_at]
+        if ticket:
+            activity_values.extend([ticket.get("updated_at"), ticket.get("created_at")])
+        for w in ([worker] if worker else []) + related:
+            if not w:
+                continue
+            activity_values.extend([w.get("updated_at"), w.get("turn_started_at"),
+                                    w.get("created_at")])
+        last_ts, last_iso = 0.0, ""
+        for value in activity_values:
+            ts = _parse_iso(str(value or ""))
+            if ts > last_ts:
+                last_ts, last_iso = ts, str(value)
+        if last_ts <= 0:
+            last_ts, last_iso = now, _iso_ts(now)
+        inactive_sec = max(0.0, now - last_ts)
+        state = self._stall_alerts.get(key)
+        if state and state.get("last_activity_at") != last_iso:
+            self._stall_alerts.pop(key, None)
+            state = None
+        if state is None:
+            if inactive_sec < threshold:
+                return None
+        elif interval > 0 and now - float(state.get("alerted_at") or 0.0) < interval:
+            return None
+        worker_id = str((worker or {}).get("worker_id") or "")
+        worker_status = str((worker or {}).get("status") or "")
+        summary = (f"stall: ticket {ticket_id or '-'} worker {worker_id or '-'} "
+                   f"status={worker_status or '-'} inactive={int(inactive_sec)}s")
+        payload = {
+            "ticket_id": ticket_id,
+            "worker_id": worker_id,
+            "worker_status": worker_status,
+            "last_activity_at": last_iso,
+            "inactive_sec": round(inactive_sec, 1),
+            "hint": _STALL_ALERT_HINT,
+        }
+        seq = self.store.add_event(super_id, worker_id or None, "stall_alert",
+                                   summary, payload)
+        self._stall_alerts[key] = {
+            "last_activity_at": last_iso,
+            "alerted_at": now,
+            "seq": seq,
+            "ticket_id": ticket_id,
+            "worker_id": worker_id,
+        }
+        logger.warning("stall alert for superagent %s: %s", super_id, summary)
+        return seq
 
     def _build_digest(self, sup: dict, events: list[dict]) -> str:
         lines = ["[Superagent event digest]"]

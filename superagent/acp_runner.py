@@ -68,8 +68,16 @@ def resolve_acp_command(cli_command: str, cwd: str | None = None) -> tuple[list[
     override = os.environ.get("SUPERAGENT_ACP_CMD", "").strip()
     raw = override or (cli_command or "buddycn").strip()
     tokens = _split_command(raw) or ["buddycn"]
+    extra_tokens: list[str] = []
     if len(tokens) > 1:
-        return _with_acp_flag(tokens), {}
+        head_base = os.path.basename(shutil.which(tokens[0]) or tokens[0]).lower()
+        if head_base in ("buddycn", "buddycn.cmd", "buddy", "buddy.cmd"):
+            # "buddycn --cli"：沿用 exe+cli.js 启动并注入 ELECTRON_RUN_AS_NODE，
+            # 再附加 --cli 等额外参数（--cli = 无窗口独立 CLI，不依赖 IDE 桥接）。
+            extra_tokens = tokens[1:]
+            tokens = [tokens[0]]
+        else:
+            return _with_acp_flag(tokens), {}
 
     cmd = tokens[0]
     resolved = shutil.which(cmd) or cmd
@@ -99,6 +107,9 @@ def resolve_acp_command(cli_command: str, cwd: str | None = None) -> tuple[list[
                 argv = [comspec, "/d", "/c", resolved]
             else:
                 argv = [resolved]
+        extra = [t for t in extra_tokens if t != "--acp"]
+        if extra:
+            argv = argv + extra
         argv = _with_acp_flag(argv)
         if cwd:
             argv = argv + [_buddycn_workspace_arg(cwd)]

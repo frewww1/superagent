@@ -44,7 +44,7 @@ superagent/
   dashboard.py   内置只读 HTML Dashboard（工单/待办/话题）
 tests/
   fake_acp_server.py  假 ACP server（按 prompt 返回 canned 响应）
-  test_superagent.py  全量行为测试（71 项）
+  test_superagent.py  全量行为测试（86 项）
 doc/
   需求.md / 技术抉择.md
 notes/
@@ -133,6 +133,7 @@ AGENTS.md / overview.md / README.md
   最多带 `ticket/ticket_id`、`worker/worker_id`、`thread/thread_id` 与 `[紧急]` 标记；**不带 summary/details**。
 - 创建 Superagent 时通过 bootstrap prompt 注入工作区 `superagent.md` 规则并设置 `agent=superagent`、写入 `prompt_injected_at`；正常唤醒只发 digest（`prompt_injected_at` 为空的旧/异常记录首次唤醒会补注规则）。Superagent 只能创建，不支持升级/绑定已有会话（`POST /api/superagents` 拒绝 `bind_conversation_id`/`conversation_id`）。
 - 唤醒失败 `release_events(seqs)` 释放回队列按 attempts 重试；成功 `last_wake_at` 更新。
+- 停滞看门狗：Coordinator 按 ≤30s 节流巡检 `auto_wake` super；存在活跃工单（`working/ready` 且 `waiting_on != human`，或非关闭/非 `waiting_human` 工单关联 worker 为 `running/queued/starting`），且自 `max(最后非 stall_alert 事件时间, 工单/worker updated_at)` 起超过 `stall_watchdog_sec`（默认 600，0=关）无新活动时，写一条 `stall_alert` 事件（payload：`ticket_id/worker_id/worker_status/last_activity_at/inactive_sec/hint`）走同一 digest 唤醒；同一停滞 episode 在 `stall_alert_interval_sec`（默认 1800）内不重复，新事件/关闭工单/转 `waiting_human` 重置；`_turns` 中运行中的 worker 不算停滞。
 - 事件语义类型：`routing_request`（待路由消息/话题）、`ticket_input`、`ticket_attention`（confirm 待批准/等待确认期间新消息）、`worker_completed/worker_failed/worker_stopped`、`worker_needs_attention`、`interaction_request`、`outbound_dead`、`ticket_completed/ticket_failed`（历史 Runner 遗留事件类型，当前主路径为 worker_* 事件 + 进程写工单）。
 
 ### 4.3 Topic 话题管理
@@ -265,7 +266,7 @@ MeegleAdapter.poll_once（meegle mywork todo）
 
 ## 七、验证与当前边界
 
-- 测试：`python -m pytest tests -q`（当前 71 passed）。覆盖 service、store 迁移、HTTP API、MCP tools、CLI、Feishu/Meegle 适配器（fake CLI）、话题/回溯/清理、路由/工单/派发、外发与 echo、ACP fake 流程、恢复/hook、配置/自动拉起。
+- 测试：`python -m pytest tests -q`（当前 86 passed）。覆盖 service、store 迁移、HTTP API、MCP tools、CLI、Feishu/Meegle 适配器（fake CLI）、话题/回溯/清理、路由/工单/派发、外发与 echo、ACP fake 流程、恢复/hook、配置/自动拉起。
 - 真实 ACP smoke 可用 `buddycn` 连真实 IDE 窗口验证，但测试套件不依赖真实 ACP/网络。
 - 当前限制/未决：
   - `ask_user`/`notify_user` 在未配置 `SUPERAGENT_OWNER_FEISHU_*` 时回退来源话题 `reply_target`，审批提示可能发到来源会话；

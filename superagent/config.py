@@ -39,6 +39,8 @@ class Config:
     cwd: str = ""
     auto_wake: bool = True
     wake_debounce_sec: float = 1.0
+    stall_watchdog_sec: float = 600.0
+    stall_alert_interval_sec: float = 1800.0
     approval_policy: str = "auto"
     approval_timeout_sec: float = 0.0
     turn_timeout_sec: float = 0.0
@@ -119,6 +121,9 @@ class Config:
             cwd=os.path.abspath(cwd),
             auto_wake=_env_bool("SUPERAGENT_AUTO_WAKE", True),
             wake_debounce_sec=_env_float("SUPERAGENT_WAKE_DEBOUNCE_SEC", 1.0),
+            stall_watchdog_sec=_env_float("SUPERAGENT_STALL_WATCHDOG_SEC", 600.0),
+            stall_alert_interval_sec=_env_float(
+                "SUPERAGENT_STALL_ALERT_INTERVAL_SEC", 1800.0),
             approval_policy=os.environ.get("SUPERAGENT_APPROVAL_POLICY", "auto").strip().lower() or "auto",
             approval_timeout_sec=_env_float("SUPERAGENT_APPROVAL_TIMEOUT_SEC", 0.0),
             turn_timeout_sec=_env_float("SUPERAGENT_TURN_TIMEOUT_SEC", 0.0),

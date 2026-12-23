@@ -502,6 +502,20 @@ class Store:
                 r["payload"] = {}
         return rows
 
+    def last_event_at(self, super_id: str,
+                      exclude_types: tuple[str, ...] | list[str] = ()) -> Optional[str]:
+        """返回该 superagent 最近一条事件的 created_at（可按类型排除，如 stall_alert）。"""
+        sql = "SELECT created_at FROM events WHERE super_id=?"
+        vals: list[Any] = [super_id]
+        types = [str(t) for t in (exclude_types or [])]
+        if types:
+            sql += f" AND type NOT IN ({','.join('?' for _ in types)})"
+            vals.extend(types)
+        sql += " ORDER BY seq DESC LIMIT 1"
+        with self._lock:
+            row = self._conn.execute(sql, vals).fetchone()
+        return str(row["created_at"]) if row is not None and row["created_at"] else None
+
     def pending_events(self, super_id: str, max_attempts: int = 3) -> list[dict]:
         """返回未投递事件；不按 attempts 截断，避免失败若干次后事件被静默丢弃。"""
         with self._lock:

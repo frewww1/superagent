@@ -792,6 +792,11 @@ def test_buddycn_acp_command_passes_workspace_dir(tmp_path, monkeypatch):
     assert argv == [str(exe), str(cli_js), "--acp", registered_raw]
     assert env == {"ELECTRON_RUN_AS_NODE": "1"}
 
+    # "buddycn --cli"：独立 CLI 模式，附加 --cli 并保留 ELECTRON_RUN_AS_NODE
+    argv_cli, env_cli = acp_runner.resolve_acp_command("buddycn --cli", cwd=str(work_dir))
+    assert argv_cli == [str(exe), str(cli_js), "--cli", "--acp", registered_raw]
+    assert env_cli == {"ELECTRON_RUN_AS_NODE": "1"}
+
     # 没有注册端点时回退为传入目录本身（Windows 盘符对齐小写）
     monkeypatch.setattr(bridge, "_registry_endpoints", lambda cwd=None: [])
     argv2, _ = acp_runner.resolve_acp_command("buddycn", cwd=str(work_dir))
@@ -3791,3 +3796,146 @@ def test_hook_script_forwards_notification_type(monkeypatch):
     assert captured["payload"]["event"] == "Notification"
     assert captured["payload"]["notification_type"] == "idle"
     assert captured["url"].endswith("/api/hooks/event")
+
+
+def _seed_stall_ticket(svc, sup, *, status="working", waiting_on="worker",
+                       worker_status="running"):
+    sid = sup["super_id"]
+    svc.store.create_ticket(
+        "t-stall-1", sid, "stall task", "task", "", "superagent", "",
+        str(svc.default_cwd), status=status, dispatch_policy="manual")
+    svc.store.update_ticket("t-stall-1", status=status, waiting_on=waiting_on,
+                            active_worker_id="w-stall-1")
+    svc.store.create_worker(
+        "w-stall-1", sid, "stall worker", "task", "buddycn", str(svc.default_cwd),
+        status="queued", ticket_id="t-stall-1")
+    svc.store.update_worker("w-stall-1", status=worker_status)
+    ticket = svc.store.get_ticket("t-stall-1")
+    worker = svc.store.get_worker("w-stall-1")
+    stamps = [ticket["updated_at"], ticket["created_at"],
+              worker["updated_at"], worker["created_at"]]
+    last_ts = max(datetime.fromisoformat(str(v)).timestamp() for v in stamps if v)
+    return ticket, worker, last_ts
+
+
+def test_stall_watchdog_alerts_once_and_wakes_superagent(tmp_path, monkeypatch):
+    svc, log_path, sup = _create(
+        tmp_path, monkeypatch, wake_debounce_sec=0.05, poll_interval_sec=0.05,
+        stall_watchdog_sec=600, stall_alert_interval_sec=1800)
+    try:
+        _ticket, _worker, last_ts = _seed_stall_ticket(svc, sup)
+        assert svc._stall_watchdog_once(now=last_ts + 599) == []
+        now = last_ts + 700
+        emitted = svc._stall_watchdog_once(now=now)
+        assert len(emitted) == 1
+        alerts = [e for e in svc.store.list_events(sup["super_id"])
+                  if e["type"] == "stall_alert"]
+        assert len(alerts) == 1
+        payload = alerts[0]["payload"]
+        assert payload["ticket_id"] == "t-stall-1"
+        assert payload["worker_id"] == "w-stall-1"
+        assert payload["worker_status"] == "running"
+        assert payload["inactive_sec"] >= 600
+        assert payload["last_activity_at"]
+        assert "teammate" in payload["hint"]
+        # 同一 stall episode 在 stall_alert_interval_sec 内只提醒一次
+        assert svc._stall_watchdog_once(now=now) == []
+        assert svc._stall_watchdog_once(now=now + 60) == []
+        alerts = [e for e in svc.store.list_events(sup["super_id"])
+                  if e["type"] == "stall_alert"]
+        assert len(alerts) == 1
+        # 经现有 digest 唤醒机制送达主 superagent
+        _wait_until(lambda: any(
+            r.get("type") == "prompt" and r.get("sessionId") == sup["conversation_id"]
+            and "type=stall_alert" in (r.get("text") or "")
+            and "ticket=t-stall-1" in (r.get("text") or "")
+            for r in _read_log(str(log_path))), desc="stall_alert wake digest")
+    finally:
+        svc.close()
+
+
+def test_stall_watchdog_resets_after_new_event_and_ticket_close(tmp_path, monkeypatch):
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, auto_wake=False, wake_debounce_sec=3600,
+        stall_watchdog_sec=600, stall_alert_interval_sec=1800)
+    try:
+        svc.store.update_super(sup["super_id"], auto_wake=1)
+        _ticket, _worker, last_ts = _seed_stall_ticket(svc, sup)
+        now1 = last_ts + 700
+        assert len(svc._stall_watchdog_once(now=now1)) == 1
+        # 新事件推进活动基线：即使离上次告警不足 interval 也视为新 episode
+        svc.store.add_event(sup["super_id"], "w-stall-1", "worker_event", "activity", {})
+        last_ev = svc.store.last_event_at(sup["super_id"], exclude_types=("stall_alert",))
+        assert last_ev
+        ev_ts = datetime.fromisoformat(last_ev).timestamp()
+        now2 = ev_ts + 700
+        assert len(svc._stall_watchdog_once(now=now2)) == 1
+        alerts = [e for e in svc.store.list_events(sup["super_id"])
+                  if e["type"] == "stall_alert"]
+        assert len(alerts) == 2
+        assert alerts[-1]["payload"]["last_activity_at"] == last_ev
+        # 关闭工单后重置且不再告警
+        svc.store.update_ticket("t-stall-1", status="done")
+        assert svc._stall_watchdog_once(now=now2 + 700) == []
+        assert len([e for e in svc.store.list_events(sup["super_id"])
+                    if e["type"] == "stall_alert"]) == 2
+    finally:
+        svc.close()
+
+
+def test_stall_watchdog_ignores_waiting_human_and_active_turn(tmp_path, monkeypatch):
+    from superagent.acp_runner import AcpTurn
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, auto_wake=False, wake_debounce_sec=3600,
+        stall_watchdog_sec=600)
+    try:
+        svc.store.update_super(sup["super_id"], auto_wake=1)
+        _ticket, _worker, last_ts = _seed_stall_ticket(
+            svc, sup, status="waiting_human", waiting_on="human", worker_status="idle")
+        now = last_ts + 700
+        assert svc._stall_watchdog_once(now=now) == []
+        # waiting_on=human 不告警
+        svc.store.update_ticket("t-stall-1", status="working", waiting_on="human")
+        svc.store.update_worker("w-stall-1", status="idle")
+        assert svc._stall_watchdog_once(now=now + 700) == []
+        # service._turns 中正在驱动的 worker 不算停滞
+        svc.store.update_ticket("t-stall-1", status="working", waiting_on="worker")
+        svc.store.update_worker("w-stall-1", status="running")
+        svc._turns["w-stall-1"] = AcpTurn()
+        try:
+            assert svc._stall_watchdog_once(now=now + 700) == []
+        finally:
+            svc._turns.pop("w-stall-1", None)
+        # 关闭工单 / 无活跃工单不告警
+        svc.store.update_ticket("t-stall-1", status="done")
+        assert svc._stall_watchdog_once(now=now + 700) == []
+        svc.store.update_worker("w-stall-1", status="completed")
+        assert svc._stall_watchdog_once(now=now + 1400) == []
+        assert not [e for e in svc.store.list_events(sup["super_id"])
+                    if e["type"] == "stall_alert"]
+    finally:
+        svc.close()
+
+
+def test_stall_watchdog_disabled_and_config_defaults(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUPERAGENT_STALL_WATCHDOG_SEC", raising=False)
+    monkeypatch.delenv("SUPERAGENT_STALL_ALERT_INTERVAL_SEC", raising=False)
+    cfg = Config.from_env(data_dir=str(tmp_path / "d"), cwd=str(tmp_path))
+    assert cfg.stall_watchdog_sec == 600.0
+    assert cfg.stall_alert_interval_sec == 1800.0
+    monkeypatch.setenv("SUPERAGENT_STALL_WATCHDOG_SEC", "0")
+    monkeypatch.setenv("SUPERAGENT_STALL_ALERT_INTERVAL_SEC", "60")
+    cfg = Config.from_env(data_dir=str(tmp_path / "d"), cwd=str(tmp_path))
+    assert cfg.stall_watchdog_sec == 0.0
+    assert cfg.stall_alert_interval_sec == 60.0
+    svc, _log_path, sup = _create(
+        tmp_path, monkeypatch, auto_wake=False, wake_debounce_sec=3600,
+        stall_watchdog_sec=0, stall_alert_interval_sec=1800)
+    try:
+        svc.store.update_super(sup["super_id"], auto_wake=1)
+        _ticket, _worker, last_ts = _seed_stall_ticket(svc, sup)
+        assert svc._stall_watchdog_once(now=last_ts + 5000) == []
+        assert not [e for e in svc.store.list_events(sup["super_id"])
+                    if e["type"] == "stall_alert"]
+    finally:
+        svc.close()
