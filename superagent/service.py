@@ -118,7 +118,8 @@ def _strip_frontmatter(text: str) -> str:
 
 
 def load_superagent_rules(cwd: str, agent_name: str = "superagent",
-                          router_skill: str = "superagent-router") -> str:
+                          router_skill: str = "superagent-router",
+                          super_id: str = "") -> str:
     """读取工作区 `.codebuddy/agents/<agent_name>.md` 作为 Superagent 规则定义，缺失时回退内置规则。"""
     agent_file = os.path.join(os.path.abspath(cwd or os.getcwd()), ".codebuddy",
                               "agents", f"{agent_name}.md")
@@ -132,7 +133,15 @@ def load_superagent_rules(cwd: str, agent_name: str = "superagent",
         rules = "[Superagent 会话规则 / ACP session rules]\n\n" + body
     else:
         rules = SUPERAGENT_SESSION_RULES
-    return rules.replace("{router_skill}", router_skill)
+    rules = rules.replace("{router_skill}", router_skill)
+    if super_id:
+        rules += (
+            f"\n\n[当前 Superagent ID]\n你的 super_id 是 `{super_id}`。"
+            "调用需要 super_id 的 MCP 工具（spawn_worker / create_ticket / list_tickets / "
+            "list_workers / list_threads / list_events / ack_events 等）时必须使用这个值；"
+            "不要使用列表里看到的其他 superagent 的 super_id。"
+        )
+    return rules
 
 
 class SuperagentService:
@@ -240,7 +249,7 @@ class SuperagentService:
         super_id = "s-" + uuid.uuid4().hex[:9]
         agent_name = str(getattr(self.cfg, "superagent_agent", "") or "superagent")
         router_skill = str(getattr(self.cfg, "router_skill", "") or "superagent-router")
-        rules = load_superagent_rules(work_cwd, agent_name, router_skill)
+        rules = load_superagent_rules(work_cwd, agent_name, router_skill, super_id=super_id)
         bootstrap_prompt = ("[Superagent bootstrap]\n\n" + rules + "\n\n"
                             + SUPERAGENT_BOOTSTRAP_SUFFIX)
         res = run_turn(
@@ -4321,7 +4330,7 @@ class SuperagentService:
                 agent_name = str(getattr(self.cfg, "superagent_agent", "superagent")
                                  or "superagent")
                 rules = load_superagent_rules(sup.get("cwd") or self.default_cwd,
-                                              agent_name, router_skill)
+                                              agent_name, router_skill, super_id=super_id)
                 prompt = rules + "\n\n" + digest
             res = run_turn(
                 prompt=prompt,
