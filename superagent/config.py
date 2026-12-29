@@ -1,6 +1,24 @@
 """配置读取（环境变量 + 显式参数覆盖）。"""
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+def _codex_cli() -> str:
+    """优先显式指定的程序，再查 Windows 桌面版，最后才使用 PATH。"""
+    configured = os.environ.get("SUPERAGENT_CODEX_CLI", "").strip()
+    if configured:
+        return configured
+    local = os.environ.get("LOCALAPPDATA")
+    if os.name == "nt" and local:
+        desktop = Path(local) / "OpenAI" / "Codex" / "bin"
+        try:
+            installs = [p for p in desktop.glob("*/codex.exe") if p.is_file()]
+            if installs:
+                return str(max(installs, key=lambda p: p.stat().st_mtime_ns))
+        except OSError:
+            pass
+    return "codex"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -109,6 +127,9 @@ class Config:
     meegle_adapter_max_pages: int = 10
     meegle_adapter_notify_existing: bool = False
 
+    codex_cli: str = "codex"
+    codex_thread_id: str = ""
+
     @classmethod
     def from_env(cls, **overrides) -> "Config":
         cwd = os.environ.get("SUPERAGENT_CWD") or os.getcwd()
@@ -118,6 +139,8 @@ class Config:
             host=os.environ.get("SUPERAGENT_HOST", "127.0.0.1"),
             port=_env_int("SUPERAGENT_PORT", 8765),
             acp_cli=os.environ.get("SUPERAGENT_ACP_CLI", "buddycn"),
+            codex_cli=_codex_cli(),
+            codex_thread_id=os.environ.get("CODEX_THREAD_ID", "").strip(),
             cwd=os.path.abspath(cwd),
             auto_wake=_env_bool("SUPERAGENT_AUTO_WAKE", True),
             wake_debounce_sec=_env_float("SUPERAGENT_WAKE_DEBOUNCE_SEC", 1.0),

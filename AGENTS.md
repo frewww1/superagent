@@ -235,6 +235,7 @@ python -m pytest tests -q          # 当前 86 项全过才算过
 | 服务 | `SUPERAGENT_HOST` / `SUPERAGENT_PORT` | `127.0.0.1` / `8765` | HTTP API 监听 |
 | 工作区/数据 | `SUPERAGENT_CWD` / `SUPERAGENT_DATA_DIR` | 当前目录 / `<cwd>/superagent_data` | 规则加载 cwd 与 SQLite 数据目录 |
 | ACP | `SUPERAGENT_ACP_CLI` | `buddycn` | `buddycn`(IDE) / `codebuddy`(独立 CLI) / JSON 命令数组 |
+| Codex | `SUPERAGENT_CODEX_CLI` / `CODEX_THREAD_ID` | Windows 桌面版或 PATH / 调用线程 | 本地 codex-run、codex-status、codex-retry。显式 --codex 优先，父线程只做通知地址，见 D-018 |
 | 唤醒 | `SUPERAGENT_AUTO_WAKE` / `SUPERAGENT_WAKE_DEBOUNCE_SEC` / `SUPERAGENT_MAX_DELIVERY_ATTEMPTS` | `1` / `1.0` / `5` | 事件合并与重试 |
 | 停滞看门狗 | `SUPERAGENT_STALL_WATCHDOG_SEC` / `SUPERAGENT_STALL_ALERT_INTERVAL_SEC` | `600` / `1800` | 活跃工单/worker 超时无新事件写 `stall_alert` 并唤醒主 Superagent；0=关闭 |
 | 审批 | `SUPERAGENT_APPROVAL_POLICY` / `SUPERAGENT_APPROVAL_TIMEOUT_SEC` / `SUPERAGENT_TURN_TIMEOUT_SEC` | `auto` / `0` / `0` | `0` 表示不限时 |

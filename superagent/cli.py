@@ -2,12 +2,14 @@
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import urllib.error
 import urllib.request
 
 from . import __version__
 from .config import Config
+from .codex_runner import caller
 from .http_api import create_server
 from .service import SuperagentService
 
@@ -208,6 +210,35 @@ def _cmd_hook(args) -> int:
     return 0
 
 
+def _cmd_codex(args) -> int:
+    """本机模式只打开状态库，不启动 ACP、HTTP、IM 适配器或旧工单。"""
+    cfg = Config.from_env(data_dir=args.data_dir, codex_cli=args.codex)
+    try:
+        parent = caller(cfg, args.parent_thread)
+        svc = SuperagentService(cfg)
+        try:
+            if args.command == "codex-run":
+                task = sys.stdin.buffer.read().decode("utf-8-sig") if args.task == "-" else args.task
+                row = svc.codex.launch(task, args.cwd, args.model, args.resume, parent, args.background)
+            elif args.command == "codex-retry":
+                row = svc.codex.deliver(parent, args.run_id)
+            elif args.run_id:
+                row = svc.codex.status(parent, args.run_id)
+            else:
+                _print({"ok": True, "runs": svc.store.codex_runs(parent)})
+                return 0
+        finally:
+            svc.close()
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        _print({"ok": False, "error": str(exc)})
+        return 1
+    ok = args.command == "codex-status" or row["delivery"] == "queued"
+    if args.command == "codex-run":
+        ok = row["status"] != "failed" and (ok or args.background)
+    _print({"ok": ok, "run": row})
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="superagent",
                                 description="Superagent coordinator (headless) + MCP tools")
@@ -226,6 +257,25 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--approval-timeout", type=float, default=None)
     sp.add_argument("--turn-timeout", type=float, default=None)
     sp.set_defaults(func=_cmd_serve)
+
+    for name, help_text in (("codex-run", "用 Codex CLI 执行并回投发起线程"),
+                            ("codex-status", "查看本线程的 Codex 任务与回投状态"),
+                            ("codex-retry", "补投未入队的 Codex 终态，不重新执行任务")):
+        c = sub.add_parser(name, help=help_text)
+        c.add_argument("--data-dir", default=None, help="本机 Superagent 数据目录")
+        c.add_argument("--parent-thread", default="", help="缺少 CODEX_THREAD_ID 时指定父线程 UUID")
+        c.add_argument("--codex", default=None, help="Codex 可执行文件路径")
+        if name == "codex-run":
+            c.add_argument("task", help="任务文本，- 表示从 stdin 读取 UTF-8")
+            c.add_argument("--cwd", default="", help="worker 工作目录")
+            c.add_argument("--resume", default="", metavar="THREAD_UUID")
+            c.add_argument("--background", action="store_true", help="后台监控，立即返回运行编号")
+            c.add_argument("--model", default="gpt-6.3-astra")
+        elif name == "codex-retry":
+            c.add_argument("run_id")
+        else:
+            c.add_argument("run_id", nargs="?")
+        c.set_defaults(func=_cmd_codex)
 
     for name, func in (("state", _cmd_state),):
         c = sub.add_parser(name, help="查看服务状态")

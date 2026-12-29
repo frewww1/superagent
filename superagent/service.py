@@ -11,6 +11,7 @@ from difflib import SequenceMatcher
 
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
 from .config import Config
+from .codex_runner import CodexCoordinator
 from .store import Store
 from .transcript import last_assistant_text, recent_sessions, session_detail, session_recovery_info
 
@@ -149,6 +150,7 @@ class SuperagentService:
         self.cfg = cfg
         self.default_cwd = os.path.abspath(cfg.cwd or os.getcwd())
         self.store = Store(os.path.join(os.path.abspath(cfg.data_dir), "superagent.db"))
+        self.codex = CodexCoordinator(self.store, cfg)
         self._lock = threading.RLock()
         self._turns: dict[str, AcpTurn] = {}
         self._live: dict[str, dict] = {}

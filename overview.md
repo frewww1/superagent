@@ -207,6 +207,10 @@ AGENTS.md / overview.md / README.md
 - MCP（`mcp_server.py`）：`list_workers/get_worker/spawn_worker/continue_worker/stop_worker`；`create_ticket/list_tickets/get_ticket/update_ticket/add_ticket_input/continue_ticket/close_ticket/find_tickets_by_external_ref`；`register_thread/list_threads/get_thread/subscribe_thread/ingest_thread_message/route_thread_message`；`list_openspec_changes/search_openspec_changes`；`add_ticket_outbound`；`list_recent_sessions/get_session_detail/adopt_session/unbind_worker/unbind_superagent/resolve_interaction`；`create_superagent/list_events/ack_events/noop/list_pending_actions`。
 - CLI（`cli.py`）：`serve`、`state`、`create-super`、`spawn/continue/stop`、`unbind-worker/unbind-super`、`adopt`、`workers/worker/events/ack/resolve/recent/session`、`mcp`、`hook`。
 
+### 4.9 Codex CLI 回投（D-018）
+
+`codex-run` → 本地 Codex 协调器 → Store 登记运行及原线程 → `codex exec --json` → 捕获子线程与终态 → 持久化 → `codex queue --thread … --resume`。同一父线程可发多路，每轮独立认领回投。`codex-status` 查询执行状态、投递状态与结果路径，`codex-retry` 仅补投明确未送达的记录。三个命令走本地 CLI，保持 ACP 的 HTTP、MCP 及 bootstrap 协议不变。
+
 ## 五、端到端链路
 
 ### 5.1 飞书话题 → 咨询自动问答 → 外发
