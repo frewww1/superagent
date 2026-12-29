@@ -24,7 +24,7 @@ class AcpClient:
     def __init__(self, argv: list[str], cwd: str, env: dict | None = None,
                  on_notification: Optional[Callable[[str, dict], None]] = None,
                  on_request: Optional[Callable[[str, dict], Any]] = None,
-                 name: str = "acp"):
+                 name: str = "acp", on_disconnect: Optional[Callable[[], None]] = None):
         self.name = name
         popen_kwargs = {
             "stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
@@ -46,6 +46,7 @@ class AcpClient:
         self._closed = False
         self._on_notification = on_notification
         self._on_request = on_request
+        self._on_disconnect = on_disconnect
         self._stderr_tail: queue.deque = queue.deque(maxlen=80)
         self._reader = threading.Thread(
             target=self._read_stdout, daemon=True, name=f"acp-reader-{self.pid}")
@@ -116,6 +117,8 @@ class AcpClient:
         finally:
             self._fail_pending("ACP connection closed")
             self._closed = True
+            if self._on_disconnect is not None:
+                self._on_disconnect()
 
     def _dispatch(self, msg: dict) -> None:
         has_id = msg.get("id") is not None

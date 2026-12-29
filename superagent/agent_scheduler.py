@@ -13,6 +13,7 @@ import time
 import uuid
 
 from .acp_runner import AcpTurn, resolve_acp_command, run_turn
+from .codex_runner import run_codex
 
 log = logging.getLogger("superagent")
 
@@ -42,7 +43,10 @@ class AgentScheduler:
         self.lock = service._lock
         self.active = {}
         self.threads = {}
+        self.recovering = {}
         self.runtimes = {}
+        if self.cfg.codex_transport not in ("app-server", "queue"):
+            raise ValueError("SUPERAGENT_CODEX_TRANSPORT must be app-server or queue")
         path = self.cfg.runtime_file or os.path.join(self.cfg.data_dir, "agent_runtimes.json")
         if self.cfg.runtime_file or os.path.exists(path):
             self.runtimes = json.loads(Path(path).read_text(encoding="utf-8-sig"))
@@ -139,9 +143,19 @@ class AgentScheduler:
     def finish(self, agent_id, message_id, result, failed=False):
         if not isinstance(failed, bool):
             raise ValueError("failed must be boolean")
-        aid = self.endpoint(agent_id)["agent_id"]
-        return self.store.finish_message(aid, _safe_id(message_id, "message_id"),
-                                         _text(result, "result", 64000), failed)
+        endpoint = self.endpoint(agent_id)
+        aid, mid = endpoint["agent_id"], _safe_id(message_id, "message_id")
+        with self.lock:
+            if endpoint["runtime"] == "codex" and self.cfg.codex_transport == "app-server":
+                message = self.store.agent_message(mid)
+                if message and message["target_id"] == aid and message["status"] == "running":
+                    raise ValueError("App Server is tracking this turn; no manual confirmation needed")
+            row = self.store.finish_message(aid, mid, _text(result, "result", 64000), failed)
+            # A verified manual resolution must release a read-only watcher for this exact message.
+            watcher = self.recovering.get(mid)
+            if watcher is not None:
+                watcher.cancel()
+            return row
 
     def tick(self):
         for m in self.store.ready_messages(time.time()):
@@ -171,11 +185,28 @@ class AgentScheduler:
                     continue
                 if role == "super":
                     self.service._waking.add(aid)
-                turn = self.active[aid] = AcpTurn()
-                thread = self.threads[aid] = threading.Thread(
-                    target=self._deliver, args=(endpoint, m, turn), daemon=True,
-                    name=f"delivery-{aid[:12]}")
-                thread.start()
+                self._start_delivery(endpoint, m)
+
+    def _start_delivery(self, endpoint, m, recovering=False):
+        aid = endpoint["agent_id"]
+        turn = self.active[aid] = AcpTurn()
+        if recovering:
+            self.recovering[m["message_id"]] = turn
+        thread = self.threads[aid] = threading.Thread(
+            target=self._deliver, args=(endpoint, m, turn, recovering), daemon=True,
+            name=f"delivery-{aid[:12]}")
+        thread.start()
+
+    def resume_codex_watchers(self):
+        if self.cfg.codex_transport == "queue":
+            return
+        for m in self.store.codex_recoveries():
+            with self.lock:
+                if m["target_id"] in self.active:
+                    continue
+                ep = self.endpoint(m["target_id"])
+                if ep["role"] == "peer" and ep["runtime"] == "codex":
+                    self._start_delivery(ep, m, recovering=True)
 
     def _worker_ready(self, aid):
         worker = self.store.get_worker(aid)
@@ -195,9 +226,10 @@ class AgentScheduler:
             raise ValueError("worker has no session")
         return True
 
-    def _prompt(self, m, digest=False):
+    def _prompt(self, m, digest=False, relay=False):
         kind, mid, target = m["kind"], m["message_id"], m["target_id"]
-        header = f"[Agent {kind}] agent_id={target} message_id={mid}"
+        prefix = "Agent Relay" if relay else "Agent"
+        header = f"[{prefix} {kind}] agent_id={target} message_id={mid}"
         if digest:
             action = ("Use finish_agent_task with these IDs to report your answer or acknowledge a result."
                       if target.startswith("a-") else "Return your answer here. Acknowledgement is automatic.")
@@ -221,11 +253,14 @@ class AgentScheduler:
             return ["dsh", "--profile", "acp"], {}
         return resolve_acp_command(runtime, endpoint["cwd"])
 
-    def _queue_codex(self, ep, m):
+    def _codex_binary(self):
         binary = self.cfg.codex_bin
         if binary == "codex" and "codex" in self.runtimes:
             binary = self.runtimes["codex"]["argv"][0]
-        argv = [binary, "queue", "--thread", ep["session_id"],
+        return binary
+
+    def _queue_codex(self, ep, m):
+        argv = [self._codex_binary(), "queue", "--thread", ep["session_id"],
                 "--message", self._prompt(m, digest=True)]
         run = subprocess.run(argv, cwd=ep["cwd"], stdin=subprocess.DEVNULL,
                              capture_output=True, timeout=self.cfg.queue_timeout_sec,
@@ -241,9 +276,14 @@ class AgentScheduler:
                  "args": ["-I", str(Path(__file__).with_name("peer_mcp.py").resolve()),
                           str(self.cfg.port), m["target_id"], m["message_id"]]}]
 
-    def _deliver(self, ep, m, turn):
+    def _deliver(self, ep, m, turn, recovering=False):
         aid, mid = ep["agent_id"], m["message_id"]
-        submitted = False
+        submitted = recovering
+
+        def before_codex(route):
+            nonlocal submitted
+            self.store.record_codex_submission(mid, route)
+            submitted = True
 
         def before_prompt(session_id):
             nonlocal submitted
@@ -253,9 +293,17 @@ class AgentScheduler:
 
         try:
             if ep["role"] == "peer" and ep["runtime"] == "codex":
-                self._queue_codex(ep, m)
-                # Receiving the queued text is not evidence that the requested work finished.
-                self.store.mark_delivery(mid, "delivered")
+                if self.cfg.codex_transport == "queue":
+                    self._queue_codex(ep, m)
+                    self.store.mark_delivery(mid, "delivered")
+                    return
+                prompt = self._prompt(m, relay=True)
+                text, failed = run_codex(
+                    self._codex_binary(), ep, mid, prompt, turn, before_codex,
+                    lambda tid: self.store.bind_codex_turn(mid, tid),
+                    timeout=self.service._turn_timeout(), rpc_timeout=self.cfg.queue_timeout_sec,
+                    recovery=m if recovering else None)
+                self.store.finish_message(aid, mid, text, failed)
                 return
             managed = ep["role"] == "super"
             response = run_turn(
@@ -274,6 +322,12 @@ class AgentScheduler:
             # Transport errors may include arbitrary child stderr. Never forward it to another agent.
             reason = f"{ep['role']} delivery failed ({type(exc).__name__})"
             attempt = m["attempts"] + 1
+            if recovering:
+                if turn.cancelled:
+                    return
+                # Already uncertain. Reconciliation is read-only until a final answer is proven.
+                log.warning("cannot verify interrupted Codex message %s (%s)", mid, type(exc).__name__)
+                return
             if submitted or isinstance(exc, subprocess.TimeoutExpired) or self.service._shutting_down:
                 self.store.mark_delivery(mid, "uncertain", "verify delivery before confirming")
             elif attempt < self.cfg.max_delivery_attempts:
@@ -284,6 +338,7 @@ class AgentScheduler:
             log.warning("delivery %s to %s: %s", mid, aid, reason)
         finally:
             with self.lock:
+                self.recovering.pop(mid, None)
                 self.active.pop(aid, None)
                 self.threads.pop(aid, None)
                 self.service._waking.discard(aid)

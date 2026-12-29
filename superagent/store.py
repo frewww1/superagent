@@ -168,6 +168,11 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, request_id)
 );
+CREATE TABLE IF NOT EXISTS codex_deliveries (
+    message_id TEXT PRIMARY KEY REFERENCES agent_messages(message_id),
+    route TEXT NOT NULL CHECK(route IN ('direct','owner')),
+    turn_id TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_agent_queue ON agent_messages(status, target_id, seq);
 CREATE INDEX IF NOT EXISTS idx_agent_children ON agent_messages(parent_id);
 CREATE TABLE IF NOT EXISTS events (
@@ -1526,6 +1531,32 @@ class Store:
                 "SELECT * FROM agent_messages WHERE seq IN (SELECT min(seq) FROM agent_messages "
                 "WHERE status IN ('queued','running','uncertain') GROUP BY target_id) "
                 "AND status='queued' AND retry_at<=? ORDER BY seq", (now,))]
+
+    def record_codex_submission(self, mid, route):
+        # Commit intent before touching the remote queue. A crash never authorizes a replay.
+        with self._lock, self._conn:
+            if not self._conn.execute(
+                "INSERT INTO codex_deliveries(message_id,route) SELECT message_id,? "
+                "FROM agent_messages WHERE message_id=? AND status='running'", (route, mid)
+            ).rowcount:
+                raise ValueError("Codex message no longer active")
+
+    def bind_codex_turn(self, mid, turn_id):
+        if not isinstance(turn_id, str) or not turn_id:
+            raise ValueError("missing turn identity")
+        with self._lock, self._conn:
+            if not self._conn.execute(
+                "UPDATE codex_deliveries SET turn_id=? WHERE message_id=? "
+                "AND (turn_id IS NULL OR turn_id=?)", (turn_id, mid, turn_id)
+            ).rowcount:
+                raise ValueError("Codex turn changed")
+
+    def codex_recoveries(self):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(
+                "SELECT m.*, c.route, c.turn_id FROM agent_messages m "
+                "JOIN codex_deliveries c ON c.message_id=m.message_id "
+                "WHERE m.status='uncertain' ORDER BY m.seq")]
 
     def agent_message_counts(self):
         with self._lock:

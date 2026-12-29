@@ -203,6 +203,7 @@ class SuperagentService:
         self._stop_event.clear()
         self._shutting_down = False
         self.store.recover_messages()
+        self.mail.resume_codex_watchers()
         try:
             summary = self.recover_orphaned_workers()
             if summary.get("recovered") or summary.get("watching") or summary.get("repaired_events"):

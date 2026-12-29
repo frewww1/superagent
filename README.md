@@ -1,8 +1,8 @@
 # Superagent
 
-一个独立的、无界面的 **Superagent 协调服务**：用户只需要和 IDE 里的一个 superagent 对话会话聊天；superagent 通过 MCP 工具派发/追问/停止后台 worker 会话；worker 完成、失败或待审批时，服务把事件汇总后主动注入回 superagent 会话，由 superagent 决定**继续 / 停止 / 忽略**。
+调度层 **Agent Relay** 负责在 Codex、CodeBuddy、DSH 和其他 ACP 会话之间派发任务并回传结果。**SuperAgent** 是负责工单和审批的主调角色。普通会话可以互相委托，不会因注册获得主调权限。原有 `superagent` 包名、命令、MCP 服务名、HTTP 地址及数据目录保持不变。
 
-与 agent_os 的 DAG/supervisor/dashboard 无耦合；只复用 ACP 协议与按需读取会话 transcript 的思路，**不复制保存对话记录**。
+与 agent_os 的 DAG/supervisor/dashboard 无耦合；只复用 ACP 协议与按需读取会话 transcript 的思路，不复制整段历史对话，定向任务和回执正文保存在本机 SQLite。
 
 ## 架构
 
@@ -92,7 +92,7 @@ python -m superagent worker <worker_id>
 python -m superagent events --super-id <id>
 ```
 
-## 跨会话委托与主动回传
+## Agent Relay 跨会话委托与主动回传
 
 发件人和收件人可分别使用 Codex、CodeBuddy、DSH 或配置的 ACP 运行时。原主会话和 Worker 直接用已有的 `s-` / `w-` ID。普通注册只创建地址，不给主调权限。按授权选择工作区和接收方。
 
@@ -111,7 +111,8 @@ python -m superagent agent send --source-id $source.agent.agent_id --target-id $
 | 接收方式 | 何时完成 |
 |---|---|
 | CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。额外注入的 `agent_mail` 只提供 `my_message` 与 `delegate`，支持主动转派。 |
-| Codex 已有线程 | `codex queue` 仅入队。收到摘要后用 `agent_inbox` 读取单条内容，处理后用 `finish_agent_task` 返回结论。只使用 CLI 也可按下面命令查收并确认。目标线程须能接受队列消息。 |
+| Codex，默认 `app-server` | 收到 `[Agent Relay task]` 或 `[Agent Relay result]` 时直接在本轮作答。调度器自动关联回合与消息，回传最终答复。无需 Stop Hook、主动查收或调用 finish。 |
+| Codex，兼容模式 `queue` | `codex queue` 仅入队。使用 `agent_inbox` 读取摘要对应的正文，处理后用 `finish_agent_task` 或下面的 CLI 确认。 |
 | 外部自管的 Agent | 可通过 `POST /api/agents/finish` 对已派发消息报告完成。若使用结束 Hook，必须能关联到原回合的 agent_id、message_id。普通会话结束事件不自动匹配定向任务。原 Worker Hook 仍走 `/api/hooks/event`。 |
 
 ```powershell
@@ -121,9 +122,16 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 
 失败时在 finish 增加 `--failed`。task 完成仅生成一次反向 result，确认 result 不再产生回执。转派用 `--parent-id` 关联当前 task。上游先提交等待，等所有子任务的回执处理完，再用最后一轮的汇总回传。多子任务由接收方合并结果。禁止转回祖先会话，普通端点的嵌套委托只能发给普通端点。
 
+### Codex 的两条投递路径
+
+- 服务端核对线程 UUID 和工作目录，无其他写入方时使用 `thread/resume` 和 `turn/start`。按线程及回合 ID 接收 `turn/completed`，不自动批准交互请求。
+- 桌面端或其他客户端持有写入权时，先用 `fs/watch` 订阅目标线程的变更通知，再用 `thread/queue/add` 入队。原客户端负责消费任务。调度器通过 `thread/turns/list` 查看最近 8 轮，按 `clientUserMessageId` 与回合 ID 核对。无结束时间的中间记录不能判定为失败。接收方不用轮询。
+- 两条通道都使用标准输入传递正文。调度器只回传对应回合的最终答复，遇到用户插话、失联、超时或无法核实的结果，保留 `uncertain` 等待核对。接收人应核实工具执行结果，回合结束本身不保证业务验收通过。
+- 默认使用支持这些接口的本机 Codex 版本，部分接口为实验功能。需要兼容旧客户端时，在启动服务前显式配置 `SUPERAGENT_CODEX_TRANSPORT=queue`。同一条任务不会自动换通道重发。
+
 ### 重启与接入配置
 
-共用原 SQLite 数据目录。重启后 queued 继续派发，delivered 等接收方确认，waiting 继续等子任务。进程退出时尚在投递的 running 会变为 uncertain，暂停该目标后续投递。核对对应会话后用原消息 ID 提交实际结果或失败。不要在不确定时重发。完成通知与任务终态在同一事务中写入。服务重启不会复活已关闭的第三方窗口，也不能接回中断的 stdio 流。
+共用原 SQLite 数据目录。重启后 queued 继续派发，delivered 等接收方确认，waiting 继续等子任务。进程退出时尚在投递的 running 会变为 uncertain，暂停该目标后续投递。对于已记录提交的 Codex 回合，服务重启先按原 ID 只读核对，仍有原窗口消费时可继续接收完成事件。无法核实或已超出最近 8 轮时，核对原会话后再用原消息 ID 确认。不要在不确定时重发。完成通知与任务终态在同一事务中写入。服务重启不会复活已关闭的第三方窗口，也不能接回中断的 stdio 流。
 
 `agent_runtimes.json` 由本机服务管理员维护。示例用启动命令数组，按实际安装位置替换。可添加其他支持 ACP stdio 和恢复会话的运行时。Codex 只接受一个绝对程序路径。不要把密钥或用户任务写成启动参数。
 
@@ -167,6 +175,7 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 | `SUPERAGENT_MAX_DELIVERY_ATTEMPTS` | `3` | 唤醒投递失败最多重试次数 |
 | `SUPERAGENT_TRANSCRIPT_HOME` | `~/.codebuddy` | transcript 读取根目录 |
 | `SUPERAGENT_RUNTIME_FILE` | 数据目录下的 agent_runtimes.json | 服务端可信启动配置 |
+| `SUPERAGENT_CODEX_TRANSPORT` | `app-server` | 默认自动回传，`queue` 仅投递摘要 |
 | `SUPERAGENT_CODEX_BIN` | `codex` | 指定 Codex 程序，非默认值优先于文件配置 |
 | `SUPERAGENT_QUEUE_TIMEOUT_SEC` / `SUPERAGENT_DELEGATION_DEPTH` | `20` / `8` | 入队超时（秒）与最大任务层数 |
 | `SUPERAGENT_ACP_CMD` | 空 | 覆盖 ACP 启动命令（可传 JSON 数组） |

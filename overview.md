@@ -5,7 +5,7 @@
 
 ## 一、项目概述
 
-Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和一个 Superagent 对话会话交互；服务通过 ACP 协议管理后台 worker 会话，并把 worker 完成/失败、工单待确认/新输入、外部话题待路由等事件汇总后主动注入主 Superagent 会话。
+常驻服务内的 Agent Relay 负责跨运行时派发与回传，SuperAgent 主调角色负责工单与审批。服务通过 ACP 协议管理后台 worker 会话，并把 worker 完成/失败、工单待确认/新输入、外部话题待路由等事件汇总后主动注入主 Superagent 会话。
 
 核心闭环：
 
@@ -28,6 +28,7 @@ superagent/
                  thread_messages、adapter_state、events、topics、topic_messages、
                  topic_seen、topic_recent_messages（+ 遗留 runner_jobs）
   agent_scheduler.py  定向收件箱、投递驱动与角色检查
+  codex_runner.py   App Server 的独立回合、原窗口队列与恢复核对
   peer_mcp.py    限定本轮地址的委托工具
   service.py     SuperagentService：协调核心（约 3900 行）
   acp_runner.py  ACP server 子进程启动、run_turn、permission 交互、超时取消
@@ -48,6 +49,7 @@ tests/
   fake_acp_server.py  假 ACP server（按 prompt 返回 canned 响应）
   test_superagent.py  原有服务行为测试
   test_agent_scheduler.py  跨运行时派发、恢复、回传和审批边界测试
+  test_codex_runner.py   Codex 两种写入权路径、回合关联及失败隔离
 doc/
   需求.md / 技术抉择.md
 notes/
@@ -103,6 +105,7 @@ AGENTS.md / overview.md / README.md
 | `ticket_inputs` | 工单补充输入队列（pending/delivered；`continue_worker`/Dispatcher 自动消费并拼进 prompt） |
 | `threads` / `thread_subscriptions` / `thread_messages` | 外部话题（飞书/Meegle）及与工单的 active/context 订阅关系、消息级路由结果（needs_routing/routed） |
 | `topics` / `topic_messages` / `topic_seen` / `topic_recent_messages` | Topic Agent 话题实体、消息归属、去重 seen、回溯上下文 recent（unassigned/assigned） |
+| `codex_deliveries` | Codex 提交路径与回合 ID，重启后只读恢复依据 |
 | `agent_endpoints` / `agent_messages` | 普通会话地址、请求键、任务与回执状态、父任务关系、退避和恢复 |
 | `events` | 发往主 Superagent 的事件收件箱：`seq/type/worker_id/summary/payload/delivered_at/attempts/last_attempt_at` |
 | `adapter_state` | 适配器/话题/外发/echo/chat_map 等键值状态（`adapter,state_key,value JSON`） |
@@ -282,8 +285,10 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
 
-## 跨运行时调度（R16）
+## Agent Relay 跨运行时调度（R16、R17）
 
 定向消息与工单事件共用协调进程。agent_endpoints 记录普通会话的运行时、目录与会话 ID，已有 Superagent 和 Worker 从原表投影。agent_messages 持久化 task/result、发件人、收件人、父任务、请求键和处理状态。原 events 与 ack_events 的序号互不影响。控制面为 POST /api/agents/{register,list,send,inbox,finish}，对应 register_agent、list_agents、send_agent_task、agent_inbox、finish_agent_task。CLI 入口为 python -m superagent agent。调用示例见 README。
 
-发送任务 → 目标空闲时取件 → ACP 回合或 Codex queue → 明确完成或失败 → 同一事务将结果加入发件人收件箱。回执不自动产生新任务。进程重启后继续处理 queued，delivered 和 waiting 不重投。无法确认是否已提交的 running 转为 uncertain，核实后逐条确认。`/api/state` 中 agent_messages 给出各阶段数量。Worker 续跑仍受工单与人工等待条件约束。注册普通会话不会更换其角色。
+发送任务 → 目标空闲时取件 → ACP 回合或 Codex App Server → 明确完成或失败 → 同一事务将结果加入发件人收件箱。回执不自动产生新任务。进程重启后继续处理 queued，delivered 和 waiting 不重投。无法确认是否已提交的 running 转为 uncertain，核实后逐条确认。`/api/state` 中 agent_messages 给出各阶段数量。Worker 续跑仍受工单与人工等待条件约束。注册普通会话不会更换其角色。
+
+Codex 适配器按线程写入权选择直接恢复或由原窗口消费队列，提交后的回合使用 clientUserMessageId 对应 message_id。只把本次委托的终态写回 agent_messages。详见 D-019。

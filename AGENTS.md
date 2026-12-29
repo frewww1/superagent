@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-018）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-019）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -54,7 +54,8 @@ python -m superagent mcp
 superagent/
   service.py     ★协调核心：superagent/worker/ticket/thread/topic/event 生命周期、
                  Topic Agent 调用、Dispatcher 派发、外发动作、恢复、事件摘要与唤醒
-  agent_scheduler.py  定向投递与运行时适配，peer_mcp.py 限定本轮转派
+  agent_scheduler.py  Agent Relay 定向投递，peer_mcp.py 限定本轮转派
+  codex_runner.py Codex App Server 恢复、排队、回合归属及自动回传
   store.py       SQLite schema、迁移与 DAO（唯一 SQL 驻地）
   adapters.py    Feishu(larkbridge) / Meegle 适配器、话题批次缓冲、
                  outbound 发送（larkcli-plus）、chat_map、echo 去重、AI 回复前缀
@@ -116,7 +117,7 @@ http_api / mcp_server / cli / hook
 - 创建会话时通过 bootstrap prompt 注入 `superagent.md` 规则并设置 `prompt_injected_at`；正常唤醒只发摘要（`prompt_injected_at` 为空的旧/异常记录首次唤醒会补注规则）。成功唤醒推进 `last_wake_at`，失败释放事件按退避重试。
 - 主 Superagent 处理完事件需 `ack_events`。
 
-定向任务见 R16 / D-018。普通会话地址在 agent_endpoints，任务和回执在 agent_messages，按接收者和消息 ID 确认。原 ack_events 不处理定向消息。运行中断后 uncertain 必须核实，禁止自动重放。已有工单的归属、审批、关闭、人工等待与外发规则继续生效。
+Agent Relay 定向任务见 R16 / D-018、R17 / D-019。Codex 默认走 App Server，已有写入方用订阅和队列，codex_deliveries 记录提交路径与回合 ID。未匹配委托或夹杂其他用户输入时禁止自动回传。普通会话地址在 agent_endpoints，任务和回执在 agent_messages，按接收者和消息 ID 确认。原 ack_events 不处理定向消息。运行中断后 uncertain 必须核实，禁止自动重放。已有工单的归属、审批、关闭、人工等待与外发规则继续生效。
 
 ### 4.3 话题 → 路由 → 工单链路
 
@@ -237,6 +238,7 @@ python -m pytest tests -q          # 全量通过
 |---|---|---|---|
 | 服务 | `SUPERAGENT_HOST` / `SUPERAGENT_PORT` | `127.0.0.1` / `8765` | HTTP API 监听 |
 | 工作区/数据 | `SUPERAGENT_CWD` / `SUPERAGENT_DATA_DIR` | 当前目录 / `<cwd>/superagent_data` | 规则加载 cwd 与 SQLite 数据目录 |
+| Codex | `SUPERAGENT_CODEX_TRANSPORT` | app-server | 自动回传，queue 用于旧版手动确认 |
 | 定向唤醒 | `SUPERAGENT_RUNTIME_FILE` / `SUPERAGENT_CODEX_BIN` | 数据目录 agent_runtimes.json / codex | 可信启动配置与 Codex 程序 |
 | 定向委托 | `SUPERAGENT_QUEUE_TIMEOUT_SEC` / `SUPERAGENT_DELEGATION_DEPTH` | 20 / 8 | 入队超时（秒）和最大层数 |
 | ACP | `SUPERAGENT_ACP_CLI` | `buddycn` | `buddycn`(IDE) / `codebuddy`(独立 CLI) / JSON 命令数组 |

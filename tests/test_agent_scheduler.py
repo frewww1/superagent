@@ -35,7 +35,7 @@ def svc(tmp_path, monkeypatch):
     runtimes.write_text(json.dumps({name: {"argv": fake} for name in ("dsh", "codebuddy", "custom")}))
     cfg = Config(data_dir=str(tmp_path / "state"), cwd=str(tmp_path), port=0,
                  runtime_file=str(runtimes), acp_cli=json.dumps(fake),
-                 codex_bin=str(tmp_path / "codex-nonexistent"), max_delivery_attempts=1,
+                 codex_transport="queue", codex_bin=str(tmp_path / "codex-nonexistent"), max_delivery_attempts=1,
                  poll_interval_sec=.025, wake_debounce_sec=.02, recovery_enabled=False,
                  dispatcher_enabled=False, topic_agent_enabled=False,
                  feishu_adapter_enabled=False, meegle_adapter_enabled=False, outbound_enabled=False)
