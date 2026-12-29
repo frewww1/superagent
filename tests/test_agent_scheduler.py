@@ -196,6 +196,19 @@ def test_managed_routing_and_ticket_guards(svc):
     assert any(e["sessionId"] == "super-session" for e in events(svc, "load_session"))
 
 
+@pytest.mark.parametrize("state,expected", [
+    ("running", "执行中"), ("waiting", "等待子任务"), ("delivered", "finish_agent_task"),
+    ("uncertain", "核实"), ("failed", "回执已生成"),
+])
+def test_mcp_dispatch_hint_for_existing_task(state, expected):
+    from superagent.peer_mcp import with_notification
+    task = {"status": state, "source_id": "a-source", "message_id": "m-original"}
+    original = {"ok": True, "message": task}
+    result = with_notification(original)
+    assert expected in result["notification"]["guidance"]
+    assert "notification" not in original and result["message"] == task
+
+
 def test_http_cli_and_mcp(svc, monkeypatch, capsys):
     from superagent import mcp_server
     server = create_server(svc, "127.0.0.1", 0)
@@ -210,9 +223,28 @@ def test_http_cli_and_mcp(svc, monkeypatch, capsys):
         a = json.loads(capsys.readouterr().out)["agent"]["agent_id"]
         b = json.loads(mcp_server.register_agent("codebuddy", svc.cfg.cwd))["agent"]["agent_id"]
         assert len(json.loads(mcp_server.list_agents())["agents"]) == 2
-        msg = json.loads(mcp_server.send_agent_task(a, b, "hello", "r"))["message"]
+        def dispatch():
+            return json.loads(mcp_server.send_agent_task(a, b, "hello", "r"))
+
+        queued = dispatch()
+        msg, notice = queued["message"], queued["notification"]
+        assert msg["status"] == "queued"
+        assert notice["recipient_id"] == a and notice["reply_for"] == msg["message_id"]
+        assert notice["poll_required"] is False
+        assert "结束本轮" in notice["guidance"] and "唤醒" in notice["guidance"]
+        conflict = json.loads(mcp_server.send_agent_task(a, b, "other", "r"))
+        assert not conflict["ok"] and "notification" not in conflict
         assert json.loads(mcp_server.agent_inbox(b))["messages"] == [msg]
         assert not json.loads(mcp_server.finish_agent_task(a, msg["message_id"], "wrong"))["ok"]
+        svc.start()
+        wait_for(lambda: len(svc.mail.inbox(a)) == 1 and svc.mail.inbox(a)[0]["status"] == "done")
+        result, = svc.mail.inbox(a)
+        assert result["reply_for"] == notice["reply_for"] and result["kind"] == "result"
+        assert any("[Agent result]" in item["text"] for item in events(svc, "prompt"))
+        retried = dispatch()
+        assert retried["message"]["status"] == "done"
+        assert "不会重复" in retried["notification"]["guidance"]
+        assert len(svc.mail.inbox(a)) == len(svc.mail.inbox(b)) == 1
         req = urllib.request.Request(url + "/api/agents/list", b"{}",
                                      {"Origin": "https://example.invalid", "Content-Type": "application/json"})
         with pytest.raises(urllib.error.HTTPError) as err:

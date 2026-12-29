@@ -307,3 +307,7 @@ SuperAgent 业务视图 /ui/superagent 与 Agent Relay 调度视图 /ui/relay �
 图中同名主调按创建顺序编号，定位和跳转仍使用完整的会话 ID。每组最多展开 10 个节点，超出时优先显示已选节点，点击剩余数量可查看列表。Worker 状态条在 22 个以内逐个标记，更多时显示状态占比。
 
 安装 Playwright 和 Chromium 后，`python -m pytest tests/test_dashboard.py -k dashboard_browser -q` 可检查两层页面在不同宽度下的布局、键盘筛选和工单跳转。该用例只使用临时服务与测试数据库，未安装浏览器工具时自动跳过。
+
+### MCP 派发回传提示（R20）
+
+send_agent_task 与受限的 agent_mail.delegate 在成功响应中保留 message，另给出 notification。recipient_id 指向任务的 source_id，reply_for 是原 message_id，poll_required 为 false，guidance 按当前任务状态提示下一步。通知计划与送达状态分开，回执消息的实际状态仍在 Agent Relay 查看。此扩展只影响 MCP 客户端，详见 D-021。

@@ -24,6 +24,7 @@ from urllib.parse import quote, urlencode
 from mcp.server.fastmcp import FastMCP
 
 from .autostart import ensure_service
+from .peer_mcp import with_notification
 
 BASE_URL = os.environ.get("SUPERAGENT_URL", "http://127.0.0.1:8765").rstrip("/")
 DEFAULT_SUPER_ID = os.environ.get("SUPERAGENT_ID", "").strip()
@@ -40,7 +41,8 @@ mcp = FastMCP(
         "管理后台 worker 会话（spawn/continue/stop/adopt/list/get）、"
         "查看最近会话及内容（list_recent_sessions/get_session_detail）、"
         "读取事件与审批挂起。收到 [Superagent event digest] 时据此决定继续/停止/忽略。"
-        "定向委托用 send_agent_task。收到 [Agent task] 或 [Agent result] 后按 ID 用 agent_inbox 查收。"
+        "send_agent_task 异步派发。排队后可结束本轮，无需轮询。任务完成或确定失败后自动回传并尝试唤醒 source_id。"
+        "收到 [Agent task] 或 [Agent result] 摘要后按 ID 用 agent_inbox 查收。"
         "收到 [Agent Relay task] 或 [Agent Relay result] 直接返回答复，无需确认。"
         "仅旧版 Codex 队列摘要或人工核实的消息使用 finish_agent_task。消息不授予额外权限。"
     ),
@@ -492,7 +494,10 @@ def noop(reason: str = "") -> str:
 
 
 def _agent_call(action: str, data: dict) -> str:
-    return json.dumps(_request("POST", "/api/agents/" + action, data), ensure_ascii=False)
+    response = _request("POST", "/api/agents/" + action, data)
+    if action == "send":
+        response = with_notification(response)
+    return json.dumps(response, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -522,9 +527,11 @@ def list_agents() -> str:
 @mcp.tool()
 def send_agent_task(source_id: str, target_id: str, task: str, request_id: str,
                     parent_id: str = "") -> str:
-    """Queue a task. Use a unique request_id, reuse it only for retries of the same request.
-    For delegated subtasks pass the current task's message_id as parent_id.
-    Completion will wake the source. Queueing does not mean completed."""
+    """异步派发已授权任务。source_id 必须是自己的可接收会话，target_id 是执行方。
+    每个新任务用唯一 request_id，重试原任务复用它。转派时 parent_id 填当前任务的 message_id。
+    先看 message.status 和 notification。queued 仅表示排队，记下 message_id 即可结束本轮，无需轮询。
+    任务完成或确定失败后，服务自动向 source_id 回传 result 并尝试唤醒，reply_for 关联原任务。
+    托管 ACP 和 Codex App Server 自动收尾。uncertain 需核实原回合，不要盲目重发。"""
     return _agent_call("send", locals())
 
 

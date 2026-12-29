@@ -118,6 +118,8 @@ python -m superagent agent send --source-id $source.agent.agent_id --target-id $
 
 `agent list` 查看已有地址。复用返回的 agent_id 即可续问。已有 ACP 会话传原工作区和 `--session-id`，新会话在首个任务到达时才启动。同一发件人重试同一任务要复用 request_id。任务已入队即可结束调用方本轮，无需循环查询。除了 MCP 还有 CLI 和本机 JSON HTTP 接口。仅信任同一台机器上的调用方，地址与消息 ID 仅用于路由，不能充当身份认证。
 
+使用 MCP 派发时，先把当前可接收结果的会话登记为 source_id。send_agent_task 与受限的 delegate 成功后读取 message.status 和 notification。若为 queued，可以结束本轮；服务在任务完成或确定失败后排队发送 result，尝试唤醒 notification.recipient_id。按 reply_for 关联原任务，无需轮询。重试返回原任务，遇到 uncertain 先核实执行结果，不要盲目重发。
+
 | 接收方式 | 何时完成 |
 |---|---|
 | CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。额外注入的 `agent_mail` 只提供 `my_message` 与 `delegate`，支持主动转派。 |
