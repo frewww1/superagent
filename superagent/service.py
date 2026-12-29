@@ -10,6 +10,7 @@ from datetime import datetime
 from difflib import SequenceMatcher
 
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
+from .agent_scheduler import AgentScheduler
 from .config import Config
 from .store import Store
 from .transcript import last_assistant_text, recent_sessions, session_detail, session_recovery_info
@@ -170,6 +171,24 @@ class SuperagentService:
         self._feishu_adapter = None
         self._meegle_adapter = None
         self._topic_turn: AcpTurn | None = None
+        self.mail = AgentScheduler(self)
+
+    def agent_action(self, action: str, payload: dict) -> dict:
+        """Shared validation and response contract for the local HTTP/MCP/CLI clients."""
+        actions = {
+            "register": (self.mail.register, "agent"),
+            "list": (self.mail.agents, "agents"),
+            "send": (self.mail.send, "message"),
+            "inbox": (self.mail.inbox, "messages"),
+            "finish": (self.mail.finish, "message"),
+        }
+        if action not in actions:
+            raise NotFound("unknown agent operation")
+        fn, key = actions[action]
+        try:
+            return {"ok": True, key: fn(**payload)}
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(str(exc)) from exc
 
     def _turn_timeout(self) -> float | None:
         value = float(getattr(self.cfg, "turn_timeout_sec", 0.0) or 0.0)
@@ -182,6 +201,8 @@ class SuperagentService:
         if self._coordinator_thread and self._coordinator_thread.is_alive():
             return
         self._stop_event.clear()
+        self._shutting_down = False
+        self.store.recover_messages()
         try:
             summary = self.recover_orphaned_workers()
             if summary.get("recovered") or summary.get("watching") or summary.get("repaired_events"):
@@ -206,11 +227,12 @@ class SuperagentService:
         self._stop_event.set()
         self._dispatch_wakeup.set()
         with self._lock:
-            turns = list(self._turns.values()) + list(self._wake_turns.values())
+            turns = (list(self._turns.values()) + list(self._wake_turns.values())
+                     + list(self.mail.active.values()))
             if self._topic_turn is not None:
                 turns.append(self._topic_turn)
             keys = list(self._interactions.keys())
-            threads = (list(self._wake_threads.values())
+            threads = (list(self._wake_threads.values()) + list(self.mail.threads.values())
                        + list(self._worker_threads.values())
                        + list(self._recovery_threads.values()))
         for turn in turns:
@@ -1213,6 +1235,8 @@ class SuperagentService:
             raise ServiceError("conversation_id is required")
         sup = self._require_super(super_id)
         conv = conversation_id.strip()
+        if any(ep.get("session_id") == conv for ep in self.store.endpoints()):
+            raise ServiceError("session already registered for peer delivery")
         existing = self.store.find_worker_by_conversation(conv)
         if existing:
             return self.get_worker(existing["worker_id"])
@@ -1345,7 +1369,8 @@ class SuperagentService:
             item["managed_as"] = ""
             item["managed_id"] = ""
 
-    def _start_worker_turn(self, worker_id: str, prompt: str, is_new: bool) -> None:
+    def _start_worker_turn(self, worker_id: str, prompt: str, is_new: bool,
+                           mail_id: str = "") -> None:
         with self._lock:
             existing = self._turns.get(worker_id)
             if existing is not None:
@@ -1357,14 +1382,14 @@ class SuperagentService:
                                  completed_at=None, turn_started_at=_now())
         self._ticket_on_worker_started(worker_id)
         t = threading.Thread(
-            target=self._worker_turn_main, args=(worker_id, prompt, is_new, turn),
+            target=self._worker_turn_main, args=(worker_id, prompt, is_new, turn, mail_id),
             daemon=True, name=f"worker-{worker_id[:8]}")
         with self._lock:
             self._worker_threads[worker_id] = t
         t.start()
 
     def _worker_turn_main(self, worker_id: str, prompt: str, is_new: bool,
-                          turn: AcpTurn) -> None:
+                          turn: AcpTurn, mail_id: str = "") -> None:
         live = self._live.setdefault(worker_id, {"phase": "starting", "current_tool": ""})
 
         def on_event(ev: dict) -> None:
@@ -1392,6 +1417,8 @@ class SuperagentService:
                 live["phase"] = "finishing"
 
         def on_interaction(kind: str, payload: dict):
+            if mail_id and kind == "permission" and self.cfg.approval_policy != "ask":
+                return {"outcome": {"outcome": "cancelled"}}
             return self._handle_interaction(worker_id, kind, payload)
 
         worker = self.store.get_worker(worker_id) or {}
@@ -1424,13 +1451,14 @@ class SuperagentService:
                     turn=turn,
                     on_event=on_event,
                     on_interaction=on_interaction,
+                    preserve_mode=bool(mail_id),
                     timeout=self._turn_timeout(),
                 )
                 final_sid = str(res.get("session_id") or conv_id or "")
                 if is_new and final_sid:
                     self.store.update_worker(worker_id, conversation_id=final_sid)
                 result_text = (res.get("result") or "").strip()
-                if not result_text and final_sid:
+                if not mail_id and not result_text and final_sid:
                     try:
                         result_text = last_assistant_text(
                             final_sid, self.cfg.transcript_home)
@@ -1478,6 +1506,9 @@ class SuperagentService:
         if still_current and not (shutting_down and turn.cancelled):
             self._finalize_worker(worker_id, status, result_text, error_text or "",
                                   source="turn")
+            if mail_id:
+                summary = (result_text or status) if status == "completed" else f"worker {status}"
+                self.store.finish_message(worker_id, mail_id, summary[:64000], status != "completed")
         with self._lock:
             if self._turns.get(worker_id) is turn:
                 self._turns.pop(worker_id, None)
@@ -4080,6 +4111,7 @@ class SuperagentService:
             "superagents": supers,
             "workers": len(workers),
             "worker_status": counts,
+            "agent_messages": self.store.agent_message_counts(),
             "waking": sorted(self._waking),
             "pending_events_total": sum(s["pending_events"] for s in supers),
         }
@@ -4136,6 +4168,7 @@ class SuperagentService:
                 self._wake_threads[sid] = t
             t.start()
         self._maybe_stall_watchdog(now)
+        self.mail.tick()
 
     def _maybe_stall_watchdog(self, now: float) -> None:
         """按固定间隔节流触发停滞巡检（由 Coordinator 每 poll 周期调用）。"""

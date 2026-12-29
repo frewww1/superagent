@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import uuid
 import threading
 from datetime import datetime
 from typing import Any, Optional
@@ -140,6 +141,35 @@ CREATE TABLE IF NOT EXISTS adapter_state (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (adapter, state_key)
 );
+CREATE TABLE IF NOT EXISTS agent_endpoints (
+    agent_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    session_id TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(runtime, session_id)
+);
+CREATE TABLE IF NOT EXISTS agent_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    source_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('task','result')),
+    body TEXT NOT NULL,
+    parent_id TEXT,
+    reply_for TEXT UNIQUE,
+    request_id TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_at REAL NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(source_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_queue ON agent_messages(status, target_id, seq);
+CREATE INDEX IF NOT EXISTS idx_agent_children ON agent_messages(parent_id);
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     super_id TEXT NOT NULL,
@@ -1401,3 +1431,156 @@ class Store:
                 "SELECT COUNT(*) AS c FROM events WHERE super_id=? AND delivered_at IS NULL",
                 (super_id,)).fetchone()
             return int(row["c"]) if row else 0
+
+    # ---- Targeted delivery. Legacy events and their acknowledgement cursor are separate. ----
+    def register_endpoint(self, runtime, cwd, name, session_id):
+        with self._lock, self._conn:
+            if session_id:
+                row = self._conn.execute(
+                    "SELECT * FROM agent_endpoints WHERE runtime=? AND session_id=?",
+                    (runtime, session_id)).fetchone()
+                if row:
+                    if row["cwd"] != cwd:
+                        raise ValueError("session already registered in another workspace")
+                    return dict(row)
+            agent_id = "a-" + uuid.uuid4().hex
+            self._conn.execute(
+                "INSERT INTO agent_endpoints(agent_id,name,runtime,cwd,session_id,created_at) "
+                "VALUES (?,?,?,?,?,?)", (agent_id, name, runtime, cwd, session_id or None, _now()))
+            return self.endpoint(agent_id)
+
+    def endpoint(self, agent_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM agent_endpoints WHERE agent_id=?",
+                                     (agent_id,)).fetchone()
+            return dict(row) if row else None
+
+    def endpoints(self):
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM agent_endpoints ORDER BY rowid")]
+
+    def bind_endpoint(self, agent_id, session_id):
+        with self._lock, self._conn:
+            if not session_id or not self._conn.execute(
+                "UPDATE agent_endpoints SET session_id=? WHERE agent_id=? "
+                "AND (session_id IS NULL OR session_id=?)",
+                (session_id, agent_id, session_id)
+            ).rowcount:
+                raise ValueError("unexpected ACP session change")
+
+    def agent_message(self, message_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM agent_messages WHERE message_id=?",
+                                     (message_id,)).fetchone()
+            return dict(row) if row else None
+
+    def inbox(self, agent_id, message_id="", after=0):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM agent_messages WHERE target_id=? AND seq>? "
+                "AND (?='' OR message_id=?) ORDER BY seq LIMIT 50",
+                (agent_id, after, message_id, message_id))
+            return [dict(r) for r in rows]
+
+    def _insert_message(self, source, target, body, *, request=None, parent=None, reply=None):
+        mid = "m-" + uuid.uuid4().hex
+        now = _now()
+        self._conn.execute(
+            "INSERT INTO agent_messages(message_id,source_id,target_id,kind,body,"
+            "request_id,parent_id,reply_for,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (mid, source, target, "result" if reply else "task", body,
+             request, parent, reply, now, now))
+        return self.agent_message(mid)
+
+    def enqueue_task(self, source, target, body, request, parent=None, depth=8):
+        with self._lock, self._conn:
+            old = self._conn.execute(
+                "SELECT * FROM agent_messages WHERE source_id=? AND request_id=?",
+                (source, request)).fetchone()
+            if old:
+                if (old["target_id"], old["body"], old["parent_id"]) != (target, body, parent):
+                    raise ValueError("request_id already used for a different task")
+                return dict(old)
+            if source == target:
+                raise ValueError("cannot delegate to self")
+            if parent:
+                task = self.agent_message(parent)
+                if not task or task["target_id"] != source or task["kind"] != "task" or (
+                    task["status"] not in ("running", "delivered", "waiting")
+                ):
+                    raise ValueError("parent must be an active task of the sender")
+                for _ in range(max(0, depth - 1)):
+                    if target == task["source_id"]:
+                        raise ValueError("delegation cycle")
+                    if not task["parent_id"]:
+                        break
+                    task = self.agent_message(task["parent_id"])
+                else:
+                    raise ValueError("delegation depth exceeded")
+            return self._insert_message(source, target, body, request=request, parent=parent)
+
+    def ready_messages(self, now):
+        # Preserve FIFO on retries. A waiting parent does not block replies from children.
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(
+                "SELECT * FROM agent_messages WHERE seq IN (SELECT min(seq) FROM agent_messages "
+                "WHERE status IN ('queued','running','uncertain') GROUP BY target_id) "
+                "AND status='queued' AND retry_at<=? ORDER BY seq", (now,))]
+
+    def agent_message_counts(self):
+        with self._lock:
+            return dict(self._conn.execute("SELECT status, COUNT(*) FROM agent_messages GROUP BY status"))
+
+    def recover_messages(self):
+        # The external side effect may have happened, even if the process died before commit.
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE agent_messages SET status='uncertain', updated_at=?, "
+                               "error='interrupted during delivery; verify before confirming' "
+                               "WHERE status='running'", (_now(),))
+
+    def claim_message(self, mid):
+        with self._lock, self._conn:
+            return bool(self._conn.execute(
+                "UPDATE agent_messages SET status='running',attempts=attempts+1,updated_at=? "
+                "WHERE message_id=? AND status='queued'", (_now(), mid)).rowcount)
+
+    def mark_delivery(self, mid, status, error="", retry_at=0):
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE agent_messages SET status=?,error=?,retry_at=?,updated_at=? "
+                "WHERE message_id=? AND status='running'", (status, error, retry_at, _now(), mid))
+
+    def finish_message(self, target, mid, text, failed=False):
+        # Persist terminal state and the one reverse notification atomically.
+        with self._lock, self._conn:
+            msg = self.agent_message(mid)
+            if not msg or msg["target_id"] != target:
+                raise ValueError("unknown message for recipient")
+            if msg["status"] in ("done", "failed"):
+                return msg
+            if msg["status"] not in ("running", "delivered", "uncertain", "waiting"):
+                raise ValueError("message has not been dispatched")
+            self._settle(msg, text, failed)
+            return self.agent_message(mid)
+
+    def _settle(self, msg, text, failed):
+        mid = msg["message_id"]
+        if msg["kind"] == "task" and not failed:
+            outstanding = self._conn.execute(
+                "SELECT 1 FROM agent_messages t LEFT JOIN agent_messages r ON r.reply_for=t.message_id "
+                "WHERE t.parent_id=? AND (r.status IS NULL OR r.status NOT IN ('done','failed')) LIMIT 1",
+                (mid,)).fetchone()
+            if outstanding:
+                self._conn.execute("UPDATE agent_messages SET status='waiting',updated_at=? "
+                                   "WHERE message_id=?", (_now(), mid))
+                return
+        self._conn.execute("UPDATE agent_messages SET status=?,error=?,updated_at=? WHERE message_id=?",
+                           ("failed" if failed else "done", text if failed else "", _now(), mid))
+        if msg["kind"] == "task":
+            self._insert_message(msg["target_id"], msg["source_id"], text, reply=mid)
+        elif msg["reply_for"]:
+            parent = self.agent_message(msg["reply_for"])["parent_id"]
+            if parent:
+                task = self.agent_message(parent)
+                if task["status"] == "waiting":
+                    self._settle(task, text, failed)

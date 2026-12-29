@@ -92,6 +92,49 @@ python -m superagent worker <worker_id>
 python -m superagent events --super-id <id>
 ```
 
+## 跨会话委托与主动回传
+
+发件人和收件人可分别使用 Codex、CodeBuddy、DSH 或配置的 ACP 运行时。原主会话和 Worker 直接用已有的 `s-` / `w-` ID。普通注册只创建地址，不给主调权限。按授权选择工作区和接收方。
+
+在包根目录用 PowerShell 演示从当前 Codex 线程派发到新 DSH 会话。服务使用同一个数据目录，示例需要已启动服务、有效的线程 UUID 和已配置的 DSH。
+
+```powershell
+$project = (Get-Location).Path
+$source = python -m superagent agent register --runtime codex --cwd $project --session-id $env:CODEX_THREAD_ID | ConvertFrom-Json
+$target = python -m superagent agent register --runtime dsh --cwd $project --name review | ConvertFrom-Json
+$request = [guid]::NewGuid().ToString()
+python -m superagent agent send --source-id $source.agent.agent_id --target-id $target.agent.agent_id --request-id $request --task "只读检查 README 中的启动步骤，返回结论"
+```
+
+`agent list` 查看已有地址。复用返回的 agent_id 即可续问。已有 ACP 会话传原工作区和 `--session-id`，新会话在首个任务到达时才启动。同一发件人重试同一任务要复用 request_id。任务已入队即可结束调用方本轮，无需循环查询。除了 MCP 还有 CLI 和本机 JSON HTTP 接口。仅信任同一台机器上的调用方，地址与消息 ID 仅用于路由，不能充当身份认证。
+
+| 接收方式 | 何时完成 |
+|---|---|
+| CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。额外注入的 `agent_mail` 只提供 `my_message` 与 `delegate`，支持主动转派。 |
+| Codex 已有线程 | `codex queue` 仅入队。收到摘要后用 `agent_inbox` 读取单条内容，处理后用 `finish_agent_task` 返回结论。只使用 CLI 也可按下面命令查收并确认。目标线程须能接受队列消息。 |
+| 外部自管的 Agent | 可通过 `POST /api/agents/finish` 对已派发消息报告完成。若使用结束 Hook，必须能关联到原回合的 agent_id、message_id。普通会话结束事件不自动匹配定向任务。原 Worker Hook 仍走 `/api/hooks/event`。 |
+
+```powershell
+python -m superagent agent inbox --agent-id $recipient --message-id $message
+python -m superagent agent finish --agent-id $recipient --message-id $message --result "核实后的结论"
+```
+
+失败时在 finish 增加 `--failed`。task 完成仅生成一次反向 result，确认 result 不再产生回执。转派用 `--parent-id` 关联当前 task。上游先提交等待，等所有子任务的回执处理完，再用最后一轮的汇总回传。多子任务由接收方合并结果。禁止转回祖先会话，普通端点的嵌套委托只能发给普通端点。
+
+### 重启与接入配置
+
+共用原 SQLite 数据目录。重启后 queued 继续派发，delivered 等接收方确认，waiting 继续等子任务。进程退出时尚在投递的 running 会变为 uncertain，暂停该目标后续投递。核对对应会话后用原消息 ID 提交实际结果或失败。不要在不确定时重发。完成通知与任务终态在同一事务中写入。服务重启不会复活已关闭的第三方窗口，也不能接回中断的 stdio 流。
+
+`agent_runtimes.json` 由本机服务管理员维护。示例用启动命令数组，按实际安装位置替换。可添加其他支持 ACP stdio 和恢复会话的运行时。Codex 只接受一个绝对程序路径。不要把密钥或用户任务写成启动参数。
+
+```json
+{
+  "codebuddy": {"argv": ["node", "/opt/codebuddy/bin/codebuddy", "--acp"]},
+  "dsh": {"argv": ["dsh", "--profile", "acp"], "env": {"DSH_HOME": "/path/to/dsh-home"}},
+  "codex": {"argv": ["/opt/codex/bin/codex"]}
+}
+```
+
 ## 外部 / 已存在会话的完成感知（Hook）
 
 `adopt_session` 可接管一个已有 conversationId 的会话。它的完成通过 CodeBuddy/Claude 风格的 hook 事件通知服务：
@@ -123,6 +166,9 @@ python -m superagent events --super-id <id>
 | `SUPERAGENT_TURN_TIMEOUT_SEC` | `7200` | 单轮 ACP prompt 超时 |
 | `SUPERAGENT_MAX_DELIVERY_ATTEMPTS` | `3` | 唤醒投递失败最多重试次数 |
 | `SUPERAGENT_TRANSCRIPT_HOME` | `~/.codebuddy` | transcript 读取根目录 |
+| `SUPERAGENT_RUNTIME_FILE` | 数据目录下的 agent_runtimes.json | 服务端可信启动配置 |
+| `SUPERAGENT_CODEX_BIN` | `codex` | 指定 Codex 程序，非默认值优先于文件配置 |
+| `SUPERAGENT_QUEUE_TIMEOUT_SEC` / `SUPERAGENT_DELEGATION_DEPTH` | `20` / `8` | 入队超时（秒）与最大任务层数 |
 | `SUPERAGENT_ACP_CMD` | 空 | 覆盖 ACP 启动命令（可传 JSON 数组） |
 | `SUPERAGENT_AUTO_START` | `1` | MCP/脚本在服务不可达时是否自动拉起 detached 协调服务 |
 
@@ -130,6 +176,8 @@ python -m superagent events --super-id <id>
 
 | 工具 | 作用 |
 |---|---|
+| `register_agent / list_agents` | 登记和查找会话地址 |
+| `send_agent_task / agent_inbox / finish_agent_task` | 异步派发、查收和按消息 ID 完成 |
 | `list_workers(super_id?)` | 列出 worker（状态/结果摘要/会话 id/待审批数） |
 | `get_worker(worker_id)` | 单个 worker 完整状态、结果、待审批交互 |
 | `spawn_worker(task, title?, cwd?, model?, super_id?)` | 派发新 worker（后台运行，立即返回） |
@@ -149,6 +197,7 @@ python -m superagent events --super-id <id>
 ## HTTP API（供 MCP/CLI/Hook 共用）
 
 - `GET /health`、`GET /api/state`
+- `POST /api/agents/{register,list,send,inbox,finish}`，本地 JSON 客户端，字段同名 MCP 工具参数，list 传空对象。
 - `GET/POST /api/superagents`（仅创建新会话；拒绝 bind/promote）、`GET /api/superagents/{id}`、`POST /api/superagents/{id}/auto-wake`、`POST /api/superagents/{id}/unbind`
 - `GET/POST /api/workers`、`GET /api/workers/{id}`、`POST /api/workers/{id}/continue`、`POST /api/workers/{id}/stop`、`POST /api/workers/{id}/unbind`
 - `POST /api/workers/{id}/interactions/{request_id}`

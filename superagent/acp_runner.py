@@ -43,6 +43,9 @@ def _split_command(raw: str) -> list[str]:
 
 
 def _with_acp_flag(argv: list[str]) -> list[str]:
+    if "--profile" in argv and argv.index("--profile") + 1 < len(argv):
+        if argv[argv.index("--profile") + 1] == "acp":
+            return argv
     if "--acp" not in argv:
         argv = argv + ["--acp"]
     return argv
@@ -311,8 +314,9 @@ def _apply_config(client: AcpClient, conv_id: str, config_options: list, model: 
     return result
 
 
-def _open_existing(client: AcpClient, session_id: str, work_dir: str) -> dict:
-    params = {"sessionId": session_id, "cwd": work_dir, "mcpServers": [], "replayHistory": False}
+def _open_existing(client: AcpClient, session_id: str, work_dir: str,
+                   mcp_servers: list | None = None) -> dict:
+    params = {"sessionId": session_id, "cwd": work_dir, "mcpServers": mcp_servers or [], "replayHistory": False}
     errors = []
     for method in ("session/load", "session/resume"):
         try:
@@ -340,6 +344,10 @@ def run_turn(
     timeout: float | None = None,
     policy_hint: str = "",
     agent: str | None = None,
+    launch: tuple[list[str], dict] | None = None,
+    mcp_servers: list | None = None,
+    preserve_mode: bool = False,
+    before_prompt: Callable[[str], None] | None = None,
 ) -> dict:
     """执行一轮 ACP prompt。返回结果 dict：
 
@@ -347,7 +355,7 @@ def run_turn(
     """
     turn = turn or AcpTurn()
     work_dir = os.path.abspath(cwd or os.getcwd())
-    argv, env_override = resolve_acp_command(acp_cli, cwd=work_dir)
+    argv, env_override = launch or resolve_acp_command(acp_cli, cwd=work_dir)
     env = dict(os.environ)
     env.update(env_override)
 
@@ -443,6 +451,8 @@ def run_turn(
                 })
                 if isinstance(result, dict):
                     return result
+            if preserve_mode:
+                return {"outcome": {"outcome": "cancelled"}}
             response = auto_permission_response(options)
             emit({"kind": "system",
                   "text": f"Auto-approved: {title} ({response['outcome'].get('optionId', '')})"})
@@ -487,12 +497,14 @@ def run_turn(
                     pass
 
                 if conversation_id:
-                    res = _open_existing(client, conversation_id, work_dir)
+                    res = _open_existing(client, conversation_id, work_dir, mcp_servers)
+                    if res.get("sessionId") and res["sessionId"] != conversation_id:
+                        raise AcpError("session load returned a different conversation")
                     conv_id = conversation_id
                     config_options = (res or {}).get("configOptions") or []
                 else:
                     res = client.request("session/new", {
-                        "cwd": work_dir, "mcpServers": [],
+                        "cwd": work_dir, "mcpServers": mcp_servers or [],
                     }, timeout=60)
                     conv_id = str((res or {}).get("sessionId") or "")
                     if not conv_id:
@@ -540,8 +552,13 @@ def run_turn(
         emit({"kind": "system", "subtype": "init",
               "session_id": conv_id, "cwd": work_dir, "model": model or "",
               "agent": agent or ""})
+        if preserve_mode:
+            config_options = [opt for opt in config_options if isinstance(opt, dict)
+                              and (opt.get("id") or opt.get("configId")) != "mode"]
         config_result = _apply_config(client, conv_id, config_options, model, agent)
 
+        if before_prompt is not None:
+            before_prompt(conv_id)
         state["emitting"] = True
         resp = client.request("session/prompt", {
             "sessionId": conv_id,

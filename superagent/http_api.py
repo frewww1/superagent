@@ -1,6 +1,7 @@
 """HTTP JSON API（纯标准库 ThreadingHTTPServer），供 MCP 工具 / CLI / Hook 调用。"""
 import json
 import logging
+import os
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -13,7 +14,8 @@ logger = logging.getLogger("superagent")
 
 class SuperagentHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows SO_REUSEADDR lets a second server take the same port and run startup recovery.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(self, server_address, service):
         self.service = service
@@ -107,6 +109,11 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         if method == "GET" and parts == ["health"]:
             return 200, {"ok": True, "service": "superagent", "version": __version__,
                          "pid": __import__("os").getpid(), "data_dir": svc.cfg.data_dir}
+        if method == "POST" and len(parts) == 3 and parts[:2] == ["api", "agents"]:
+            if (self.client_address[0] not in ("127.0.0.1", "::1") or self.headers.get("Origin")
+                    or self.headers.get_content_type() != "application/json"):
+                raise ServiceError("local JSON clients only", status=403)
+            return 200, svc.agent_action(parts[2], body)
         if method == "GET" and parts == ["api", "state"]:
             return 200, {"ok": True, **svc.get_state()}
         if method == "GET" and parts == ["api", "pending_actions"]:

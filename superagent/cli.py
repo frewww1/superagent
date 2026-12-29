@@ -44,6 +44,14 @@ def _print(obj) -> None:
     print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
 
 
+def _cmd_agent(args) -> int:
+    payload = {k: v for k, v in vars(args).items()
+               if k not in ("url", "func", "command", "action") and v is not None}
+    result = _call(args, "POST", "/api/agents/" + args.action, payload)
+    _print(result)
+    return 0 if result.get("ok") else 1
+
+
 def _cmd_serve(args) -> int:
     cfg = Config.from_env(
         data_dir=args.data_dir,
@@ -58,8 +66,8 @@ def _cmd_serve(args) -> int:
         turn_timeout_sec=args.turn_timeout,
     )
     service = SuperagentService(cfg)
-    service.start()
     server = create_server(service, cfg.host, cfg.port)
+    service.start()
     host, port = server.server_address[0], server.server_address[1]
     _print({
         "ok": True, "service": "superagent", "version": __version__,
@@ -213,6 +221,25 @@ def build_parser() -> argparse.ArgumentParser:
                                 description="Superagent coordinator (headless) + MCP tools")
     p.add_argument("--version", action="version", version=f"superagent {__version__}")
     sub = p.add_subparsers(dest="command")
+
+    group = sub.add_parser("agent", help="按会话派发、接收及确认任务")
+    actions = group.add_subparsers(dest="action", required=True)
+    for action, required, optional in (
+        ("register", ("runtime", "cwd"), ("session_id", "name")),
+        ("list", (), ()),
+        ("send", ("source_id", "target_id", "task", "request_id"), ("parent_id",)),
+        ("inbox", ("agent_id",), ("message_id", "after")),
+        ("finish", ("agent_id", "message_id", "result"), ("failed",)),
+    ):
+        operation = actions.add_parser(action)
+        operation.add_argument("--url", default="")
+        for key in required + optional:
+            flag = "--" + key.replace("_", "-")
+            if key == "failed":
+                operation.add_argument(flag, action="store_true")
+            else:
+                operation.add_argument(flag, required=key in required, type=int if key == "after" else str)
+        operation.set_defaults(func=_cmd_agent)
 
     sp = sub.add_parser("serve", help="启动协调服务（HTTP API + 唤醒循环）")
     sp.add_argument("--host", default=None)

@@ -36,6 +36,10 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 8765
     acp_cli: str = "buddycn"
+    runtime_file: str = ""
+    codex_bin: str = "codex"
+    queue_timeout_sec: float = 20.0
+    delegation_depth: int = 8
     cwd: str = ""
     auto_wake: bool = True
     wake_debounce_sec: float = 1.0
@@ -118,6 +122,10 @@ class Config:
             host=os.environ.get("SUPERAGENT_HOST", "127.0.0.1"),
             port=_env_int("SUPERAGENT_PORT", 8765),
             acp_cli=os.environ.get("SUPERAGENT_ACP_CLI", "buddycn"),
+            runtime_file=os.environ.get("SUPERAGENT_RUNTIME_FILE", ""),
+            codex_bin=os.environ.get("SUPERAGENT_CODEX_BIN", "codex"),
+            queue_timeout_sec=_env_float("SUPERAGENT_QUEUE_TIMEOUT_SEC", 20.0),
+            delegation_depth=_env_int("SUPERAGENT_DELEGATION_DEPTH", 8),
             cwd=os.path.abspath(cwd),
             auto_wake=_env_bool("SUPERAGENT_AUTO_WAKE", True),
             wake_debounce_sec=_env_float("SUPERAGENT_WAKE_DEBOUNCE_SEC", 1.0),

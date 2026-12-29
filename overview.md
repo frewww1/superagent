@@ -27,6 +27,8 @@ superagent/
                  ticket_history、ticket_inputs、threads、thread_subscriptions、
                  thread_messages、adapter_state、events、topics、topic_messages、
                  topic_seen、topic_recent_messages（+ 遗留 runner_jobs）
+  agent_scheduler.py  定向收件箱、投递驱动与角色检查
+  peer_mcp.py    限定本轮地址的委托工具
   service.py     SuperagentService：协调核心（约 3900 行）
   acp_runner.py  ACP server 子进程启动、run_turn、permission 交互、超时取消
   acp_client.py  ACP JSON-RPC 客户端
@@ -44,7 +46,8 @@ superagent/
   dashboard.py   内置只读 HTML Dashboard（工单/待办/话题）
 tests/
   fake_acp_server.py  假 ACP server（按 prompt 返回 canned 响应）
-  test_superagent.py  全量行为测试（86 项）
+  test_superagent.py  原有服务行为测试
+  test_agent_scheduler.py  跨运行时派发、恢复、回传和审批边界测试
 doc/
   需求.md / 技术抉择.md
 notes/
@@ -100,6 +103,7 @@ AGENTS.md / overview.md / README.md
 | `ticket_inputs` | 工单补充输入队列（pending/delivered；`continue_worker`/Dispatcher 自动消费并拼进 prompt） |
 | `threads` / `thread_subscriptions` / `thread_messages` | 外部话题（飞书/Meegle）及与工单的 active/context 订阅关系、消息级路由结果（needs_routing/routed） |
 | `topics` / `topic_messages` / `topic_seen` / `topic_recent_messages` | Topic Agent 话题实体、消息归属、去重 seen、回溯上下文 recent（unassigned/assigned） |
+| `agent_endpoints` / `agent_messages` | 普通会话地址、请求键、任务与回执状态、父任务关系、退避和恢复 |
 | `events` | 发往主 Superagent 的事件收件箱：`seq/type/worker_id/summary/payload/delivered_at/attempts/last_attempt_at` |
 | `adapter_state` | 适配器/话题/外发/echo/chat_map 等键值状态（`adapter,state_key,value JSON`） |
 | `runner_jobs` | 旧 Runner 遗留表（无活跃代码路径） |
@@ -203,6 +207,8 @@ AGENTS.md / overview.md / README.md
 
 ### 4.8 接口面
 
+- 定向委托使用 `POST /api/agents/{register,list,send,inbox,finish}`，MCP 对应 `register_agent/list_agents/send_agent_task/agent_inbox/finish_agent_task`，CLI 使用 `agent` 子命令。
+
 - HTTP（`http_api.py`）：`GET /health`、`/api/state`、`/api/pending_actions`、`/api/topics`；`/api/superagents`（仅创建新会话）+ auto-wake/unbind；`/api/threads` + messages/route/subscribe/unsubscribe；`/api/tickets` + update/close/inputs/continue/outbound；`/api/workers` + continue/stop/unbind/interactions；`/api/sessions/recent|detail|adopt`；`/api/openspec/changes` + search；`/api/hooks/event`；`/api/adapters` + feishu/meegle poll；`/api/events` + ack；Dashboard。
 - MCP（`mcp_server.py`）：`list_workers/get_worker/spawn_worker/continue_worker/stop_worker`；`create_ticket/list_tickets/get_ticket/update_ticket/add_ticket_input/continue_ticket/close_ticket/find_tickets_by_external_ref`；`register_thread/list_threads/get_thread/subscribe_thread/ingest_thread_message/route_thread_message`；`list_openspec_changes/search_openspec_changes`；`add_ticket_outbound`；`list_recent_sessions/get_session_detail/adopt_session/unbind_worker/unbind_superagent/resolve_interaction`；`create_superagent/list_events/ack_events/noop/list_pending_actions`。
 - CLI（`cli.py`）：`serve`、`state`、`create-super`、`spawn/continue/stop`、`unbind-worker/unbind-super`、`adopt`、`workers/worker/events/ack/resolve/recent/session`、`mcp`、`hook`。
@@ -266,7 +272,7 @@ MeegleAdapter.poll_once（meegle mywork todo）
 
 ## 七、验证与当前边界
 
-- 测试：`python -m pytest tests -q`（当前 86 passed）。覆盖 service、store 迁移、HTTP API、MCP tools、CLI、Feishu/Meegle 适配器（fake CLI）、话题/回溯/清理、路由/工单/派发、外发与 echo、ACP fake 流程、恢复/hook、配置/自动拉起。
+- 测试：`python -m pytest tests -q`。覆盖 service、store 迁移、HTTP API、MCP tools、CLI、Feishu/Meegle 适配器（fake CLI）、话题/回溯/清理、路由/工单/派发、外发与 echo、ACP fake 流程、恢复/hook、配置/自动拉起。
 - 真实 ACP smoke 可用 `buddycn` 连真实 IDE 窗口验证，但测试套件不依赖真实 ACP/网络。
 - 当前限制/未决：
   - `ask_user`/`notify_user` 在未配置 `SUPERAGENT_OWNER_FEISHU_*` 时回退来源话题 `reply_target`，审批提示可能发到来源会话；
@@ -275,3 +281,9 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - `runner_jobs` 表、`tickets.runner_pushes` 字段与 `topic_router` 状态是已废弃兼容遗留；
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
+
+## 跨运行时调度（R16）
+
+定向消息与工单事件共用协调进程。agent_endpoints 记录普通会话的运行时、目录与会话 ID，已有 Superagent 和 Worker 从原表投影。agent_messages 持久化 task/result、发件人、收件人、父任务、请求键和处理状态。原 events 与 ack_events 的序号互不影响。控制面为 POST /api/agents/{register,list,send,inbox,finish}，对应 register_agent、list_agents、send_agent_task、agent_inbox、finish_agent_task。CLI 入口为 python -m superagent agent。调用示例见 README。
+
+发送任务 → 目标空闲时取件 → ACP 回合或 Codex queue → 明确完成或失败 → 同一事务将结果加入发件人收件箱。回执不自动产生新任务。进程重启后继续处理 queued，delivered 和 waiting 不重投。无法确认是否已提交的 running 转为 uncertain，核实后逐条确认。`/api/state` 中 agent_messages 给出各阶段数量。Worker 续跑仍受工单与人工等待条件约束。注册普通会话不会更换其角色。
