@@ -504,6 +504,16 @@ def register_agent(runtime: str, cwd: str, session_id: str = "", name: str = "")
 
 
 @mcp.tool()
+def get_agent_dashboard() -> str:
+    """Read the SuperAgent business and Agent Relay infrastructure snapshot, without prompts
+    or ticket contents. Open views.superagent or views.relay in the Codex browser panel for live data."""
+    data = _request("GET", "/api/dashboard?summary=1")
+    if data.get("ok"):
+        data["views"] = {key: BASE_URL + "/ui/" + key for key in ("superagent", "relay")}
+    return json.dumps(data, ensure_ascii=False)
+
+
+@mcp.tool()
 def list_agents() -> str:
     """List registered peers and managed super/worker IDs, including their workspaces."""
     return _agent_call("list", {})

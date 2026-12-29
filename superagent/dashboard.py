@@ -39,6 +39,8 @@ TICKET_UI_HTML = r"""<!doctype html>
 </head>
 <body>
 <header>
+  <a href="/ui/superagent" style="color:var(--accent)">← 业务看板</a>
+  <a href="/ui/relay" style="color:var(--accent)">调度看板</a>
   <h1>Superagent 工单看板</h1>
   <span id="summary" class="muted"></span>
   <span class="grow"></span>
@@ -82,7 +84,7 @@ TICKET_UI_HTML = r"""<!doctype html>
 const STATUS_ORDER = ['waiting_human','working','failed','ready','open','idle','done','cancelled'];
 const state = { tickets: [], pending: {tickets:[],workers:[],failed_workers:[],count:0}, topics: [], filter: 'all', q: '', selected: null };
 
-function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function badge(v){ return `<span class="badge st-${esc(v)}">${esc(v || '-')}</span>`; }
 function short(s, n=90){ s = String(s == null ? '' : s); return s.length > n ? s.slice(0,n) + '…' : s; }
 function fmtTime(s){ if(!s) return '-'; const d = new Date(s); if (isNaN(d)) return String(s); return d.toLocaleString(); }
@@ -109,14 +111,14 @@ function renderPending(){
   document.getElementById('pendingCount').textContent = p.count || 0;
   const cards = [];
   (p.tickets||[]).forEach(t => cards.push(`
-    <div class="card" onclick="openTicket('${esc(t.ticket_id)}')">
+    <div class="card" data-ticket="${esc(t.ticket_id)}">
       <b>⚠ ${esc(t.title || t.ticket_id)}</b>
       <div class="small">${esc(t.ticket_id)} · ${badge('waiting_human')} · ${esc(t.requester||'-')}</div>
       <div style="margin-top:5px">${esc(short(t.open_question || '等待确认', 160))}</div>
       <div class="small" style="margin-top:4px">待发/待处理输入 ${esc(t.pending_inputs||0)} · 更新 ${esc(fmtTime(t.updated_at))}</div>
     </div>`));
   (p.workers||[]).forEach(w => cards.push(`
-    <div class="card" onclick="openTicket('${esc(w.ticket_id||'')}')">
+    <div class="card" data-ticket="${esc(w.ticket_id||'')}">
       <b>🛂 待审批 worker ${esc(w.worker_id)}</b>
       <div class="small">${esc(w.title || '-')} · ${esc(w.ticket_id||'无工单')}</div>
       <div style="margin-top:5px">${esc(short(JSON.stringify(w.pending_interactions||[]),160))}</div>
@@ -130,7 +132,7 @@ function renderFilters(){
   const statuses = ['all', ...STATUS_ORDER.filter(s => counts[s])];
   document.getElementById('statusFilter').innerHTML = statuses.map(s => {
     const label = s === 'all' ? `全部 (${state.tickets.length})` : `${s} (${counts[s]||0})`;
-    return `<button class="${state.filter===s?'active':''}" onclick="setFilter('${esc(s)}')">${esc(label)}</button>`;
+    return `<button class="${state.filter===s?'active':''}" data-status="${esc(s)}">${esc(label)}</button>`;
   }).join('');
 }
 function setFilter(s){ state.filter = s; render(); }
@@ -141,7 +143,7 @@ function renderTickets(){
   document.getElementById('ticketRows').innerHTML = list.map(t => {
     const workers = (t.workers||[]).length;
     const out = outboundSummary(t);
-    return `<tr class="ticket-row" onclick="openTicket('${esc(t.ticket_id)}')">
+    return `<tr class="ticket-row" data-ticket="${esc(t.ticket_id)}">
       <td><code>${esc(t.ticket_id)}</code></td>
       <td>${esc(t.title || '-')}</td>
       <td>${badge(t.status)}</td>
@@ -163,7 +165,7 @@ function renderTopics(){
       <td>${esc(t.chat_name || t.chat_id || '-')}</td>
       <td>${badge(t.status)}</td>
       <td>${esc(t.trigger || '-')}</td>
-      <td>${t.ticket_id ? `<a href="javascript:openTicket('${esc(t.ticket_id)}')" style="color:var(--accent)">${esc(t.ticket_id)}</a>` : '-'}</td>
+      <td>${t.ticket_id ? `<a href="/ui/tickets?ticket=${encodeURIComponent(t.ticket_id)}" data-ticket="${esc(t.ticket_id)}" style="color:var(--accent)">${esc(t.ticket_id)}</a>` : '-'}</td>
       <td class="small">${esc(fmtTime(t.last_active_at))}</td>
     </tr>`).join('') || '<tr><td colspan="7" class="muted">暂无话题</td></tr>';
 }
@@ -233,10 +235,19 @@ async function openTicket(id){
     document.getElementById('drawerBody').innerHTML = '<span style="color:var(--bad)">加载失败: '+esc(e)+'</span>';
   }
 }
+document.addEventListener('click',e=>{
+  const target=e.target.closest('[data-ticket],[data-status]');
+  if(!target) return;
+  e.preventDefault();
+  if(target.hasAttribute('data-ticket')) openTicket(target.dataset.ticket);
+  else setFilter(target.dataset.status);
+});
 document.getElementById('drawerClose').onclick = () => document.getElementById('drawer').classList.remove('open');
 document.getElementById('search').oninput = (e) => { state.q = e.target.value.trim(); renderTickets(); };
 document.getElementById('btnRefresh').onclick = load;
 load();
+const directTicket = new URLSearchParams(location.search).get('ticket');
+if(directTicket) openTicket(directTicket);
 setInterval(load, 4000);
 </script>
 </body>

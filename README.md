@@ -92,6 +92,16 @@ python -m superagent worker <worker_id>
 python -m superagent events --super-id <id>
 ```
 
+## 双层协作看板
+
+服务启动后访问 [业务看板](http://127.0.0.1:8765/ui/superagent) 或 [调度看板](http://127.0.0.1:8765/ui/relay)。非默认端口以 `python -m superagent dashboard` 返回的 views 为准。
+
+- **SuperAgent** 显示工单分布、主调和执行者。选择主调会话或状态筛选，打开工单查看关联 Worker，点击会话进入调度层。[工单详情与话题](http://127.0.0.1:8765/ui/tickets) 保留原有输入、交付物、历史与外发详情。
+- **Agent Relay** 展示运行时配置、会话归属、工作状态和投递记录。选择 Worker 可以回到原工单。定向消息按父委托、原任务和回执互相定位，Codex 投递显示回合和处理路径。原主调事件单独计数，地址数不代表在线进程数。
+- 工单窗口最多 500 条，未关闭优先。最近 200 条定向消息和 100 条主调事件可供定位。顶部汇总为全量。页面可见时每 5 秒刷新，输入、查看详情或切到后台时暂停自动刷新。服务不可用时保留最近数据并提示断连。
+- **Codex** 允许 superagent MCP 的 `get_agent_dashboard`，将 [agent-dashboard](integrations/codex/agent-dashboard/SKILL.md) 所在目录安装到 Codex 的 skills 目录。说“打开协作看板”或“查看 Agent Relay 调度”，可在侧栏加载实时页面。对话内的统计是采样快照。
+- 本机只读接口 `GET /api/dashboard` 返回页面所需元数据。`GET /api/dashboard?summary=1`、MCP 和 CLI 仅返回汇总，不传消息正文、工单内容、启动命令或会话路径。看板不派发或确认任务。
+
 ## Agent Relay 跨会话委托与主动回传
 
 发件人和收件人可分别使用 Codex、CodeBuddy、DSH 或配置的 ACP 运行时。原主会话和 Worker 直接用已有的 `s-` / `w-` ID。普通注册只创建地址，不给主调权限。按授权选择工作区和接收方。
@@ -185,6 +195,7 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 
 | 工具 | 作用 |
 |---|---|
+| `get_agent_dashboard` | 只读双层汇总及本机看板地址 |
 | `register_agent / list_agents` | 登记和查找会话地址 |
 | `send_agent_task / agent_inbox / finish_agent_task` | 异步派发、查收和按消息 ID 完成 |
 | `list_workers(super_id?)` | 列出 worker（状态/结果摘要/会话 id/待审批数） |

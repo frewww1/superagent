@@ -99,6 +99,14 @@ def _cmd_create_super(args) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _cmd_dashboard(args) -> int:
+    res = _call(args, "GET", "/api/dashboard?summary=1")
+    if res.get("ok"):
+        res["views"] = {k: _base_url(args) + "/ui/" + k for k in ("superagent", "relay")}
+    _print(res)
+    return 0 if res.get("ok") else 1
+
+
 def _cmd_state(args) -> int:
     res = _call(args, "GET", "/api/state")
     _print(res)
@@ -221,6 +229,10 @@ def build_parser() -> argparse.ArgumentParser:
                                 description="Superagent coordinator (headless) + MCP tools")
     p.add_argument("--version", action="version", version=f"superagent {__version__}")
     sub = p.add_subparsers(dest="command")
+
+    dash = sub.add_parser("dashboard", help="双层看板汇总和本机实时入口")
+    dash.add_argument("--url", default="")
+    dash.set_defaults(func=_cmd_dashboard)
 
     group = sub.add_parser("agent", help="按会话派发、接收及确认任务")
     actions = group.add_subparsers(dest="action", required=True)

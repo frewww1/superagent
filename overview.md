@@ -29,6 +29,7 @@ superagent/
                  topic_seen、topic_recent_messages（+ 遗留 runner_jobs）
   agent_scheduler.py  定向收件箱、投递驱动与角色检查
   codex_runner.py   App Server 的独立回合、原窗口队列与恢复核对
+  console.html   业务、会话拓扑、调度记录与跨层查看
   peer_mcp.py    限定本轮地址的委托工具
   service.py     SuperagentService：协调核心（约 3900 行）
   acp_runner.py  ACP server 子进程启动、run_turn、permission 交互、超时取消
@@ -210,6 +211,8 @@ AGENTS.md / overview.md / README.md
 
 ### 4.8 接口面
 
+- 协作看板使用 `GET /api/dashboard`。MCP `get_agent_dashboard` 与 CLI `dashboard` 均获取 `summary=1` 汇总，附业务与调度层 URL。
+
 - 定向委托使用 `POST /api/agents/{register,list,send,inbox,finish}`，MCP 对应 `register_agent/list_agents/send_agent_task/agent_inbox/finish_agent_task`，CLI 使用 `agent` 子命令。
 
 - HTTP（`http_api.py`）：`GET /health`、`/api/state`、`/api/pending_actions`、`/api/topics`；`/api/superagents`（仅创建新会话）+ auto-wake/unbind；`/api/threads` + messages/route/subscribe/unsubscribe；`/api/tickets` + update/close/inputs/continue/outbound；`/api/workers` + continue/stop/unbind/interactions；`/api/sessions/recent|detail|adopt`；`/api/openspec/changes` + search；`/api/hooks/event`；`/api/adapters` + feishu/meegle poll；`/api/events` + ack；Dashboard。
@@ -292,3 +295,7 @@ MeegleAdapter.poll_once（meegle mywork todo）
 发送任务 → 目标空闲时取件 → ACP 回合或 Codex App Server → 明确完成或失败 → 同一事务将结果加入发件人收件箱。回执不自动产生新任务。进程重启后继续处理 queued，delivered 和 waiting 不重投。无法确认是否已提交的 running 转为 uncertain，核实后逐条确认。`/api/state` 中 agent_messages 给出各阶段数量。Worker 续跑仍受工单与人工等待条件约束。注册普通会话不会更换其角色。
 
 Codex 适配器按线程写入权选择直接恢复或由原窗口消费队列，提交后的回合使用 clientUserMessageId 对应 message_id。只把本次委托的终态写回 agent_messages。详见 D-019。
+
+## 双层看板（R18）
+
+SuperAgent 业务视图 /ui/superagent 与 Agent Relay 调度视图 /ui/relay 共用 GET /api/dashboard。/ui 默认为业务视图，/ui/tickets 保留原始工单详情、交付物和话题。get_agent_dashboard 与 CLI dashboard 只读取 summary=1 汇总，供 Codex 显示采样时间与实时入口。详见 D-020。

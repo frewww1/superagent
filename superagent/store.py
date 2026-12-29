@@ -1558,6 +1558,49 @@ class Store:
                 "JOIN codex_deliveries c ON c.message_id=m.message_id "
                 "WHERE m.status='uncertain' ORDER BY m.seq")]
 
+    def dashboard_projection(self):
+        """Bounded activity feeds and explicit fields. Never select bodies or launcher arguments."""
+        with self._lock:
+            def rows(sql):
+                return [dict(r) for r in self._conn.execute(sql)]
+
+            def counts(sql):
+                return dict(self._conn.execute(sql))
+
+            # Full counts are independent of the most recent activity shown on screen.
+            return {
+                "tickets": rows(
+                    "SELECT ticket_id,super_id,substr(title,1,180) AS title,status,source,kind,"
+                    "dispatch_policy,active_worker_id,outbound_pending,created_at,updated_at "
+                    "FROM tickets ORDER BY status IN ('done','cancelled'), updated_at DESC LIMIT 500"),
+                "ticket_counts": counts("SELECT status,count(*) FROM tickets GROUP BY status"),
+                "topic_counts": counts("SELECT status,count(*) FROM topics GROUP BY status"),
+                "supervisors": rows(
+                    "SELECT super_id AS id,name,auto_wake,last_wake_at,"
+                    "CASE WHEN acp_cli IN ('codebuddy','buddycn','dsh') THEN acp_cli ELSE 'acp' END AS runtime "
+                    "FROM superagents ORDER BY created_at"),
+                "workers": rows(
+                    "SELECT worker_id AS id,super_id,ticket_id,status,updated_at,completed_at,"
+                    "CASE WHEN backend IN ('codebuddy','buddycn','dsh') THEN backend ELSE 'acp' END AS runtime "
+                    "FROM workers ORDER BY updated_at DESC"),
+                "peers": rows(
+                    "SELECT agent_id AS id,name,runtime,session_id IS NOT NULL AS bound "
+                    "FROM agent_endpoints ORDER BY created_at DESC"),
+                "deliveries": rows(
+                    "SELECT m.seq,m.message_id AS id,m.kind,m.source_id,m.target_id,m.status,m.parent_id,"
+                    "m.reply_for,m.attempts,m.retry_at,m.created_at,m.updated_at,c.route,c.turn_id "
+                    "FROM agent_messages m LEFT JOIN codex_deliveries c ON c.message_id=m.message_id "
+                    "ORDER BY m.seq DESC LIMIT 200"),
+                "mail_counts": counts("SELECT status,count(*) FROM agent_messages GROUP BY status"),
+                "mail_kinds": counts("SELECT kind,count(*) FROM agent_messages GROUP BY kind"),
+                "events": rows(
+                    "SELECT seq,super_id,worker_id,type,created_at,attempts,delivered_at,seen_at "
+                    "FROM events ORDER BY seq DESC LIMIT 100"),
+                "event_counts": counts(
+                    "SELECT CASE WHEN delivered_at IS NULL THEN 'pending' ELSE 'delivered' END,"
+                    "count(*) FROM events GROUP BY 1"),
+            }
+
     def agent_message_counts(self):
         with self._lock:
             return dict(self._conn.execute("SELECT status, COUNT(*) FROM agent_messages GROUP BY status"))

@@ -1,4 +1,5 @@
 """HTTP JSON API（纯标准库 ThreadingHTTPServer），供 MCP 工具 / CLI / Hook 调用。"""
+from importlib.resources import files
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -45,6 +47,7 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -76,7 +79,10 @@ class SuperagentHandler(BaseHTTPRequestHandler):
         try:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            if path in ("/ui", "/ui/tickets"):
+            if path in ("/ui", "/ui/superagent", "/ui/relay"):
+                self._send_html(200, files("superagent").joinpath("console.html").read_text(encoding="utf-8"))
+                return
+            if path == "/ui/tickets":
                 from .dashboard import TICKET_UI_HTML
                 self._send_html(200, TICKET_UI_HTML)
                 return
@@ -114,6 +120,16 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     or self.headers.get_content_type() != "application/json"):
                 raise ServiceError("local JSON clients only", status=403)
             return 200, svc.agent_action(parts[2], body)
+        if method == "GET" and parts == ["api", "dashboard"]:
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host", "").lower()
+            if (self.client_address[0] not in ("127.0.0.1", "::1")
+                    or urlparse("//" + host).hostname not in ("localhost", "127.0.0.1", "::1")
+                    or (origin and origin.lower() != "http://" + host)):
+                raise ServiceError("local dashboard only", status=403)
+            if set(query) - {"summary"} or query.get("summary", "0") not in ("0", "1"):
+                raise ServiceError("expected summary=0 or 1")
+            return 200, svc.dashboard(summary_only=query.get("summary") == "1")
         if method == "GET" and parts == ["api", "state"]:
             return 200, {"ok": True, **svc.get_state()}
         if method == "GET" and parts == ["api", "pending_actions"]:

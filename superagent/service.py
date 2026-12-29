@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import uuid
+from collections import Counter
 from datetime import datetime
 from difflib import SequenceMatcher
 
@@ -4101,6 +4102,49 @@ class SuperagentService:
             "failed_workers": failed_out,
             "count": len(tickets_out) + len(workers_out),
         }
+
+    def dashboard(self, summary_only=False) -> dict:
+        """Read-only business and transport projections share the same sample."""
+        with self._lock:
+            view = self.store.dashboard_projection()
+            active = set(self.mail.active)
+            waking = set(self._waking)
+            recovering = len(self.mail.recovering)
+            interactions = {wid for wid, _ in self._interactions}
+            phases = {wid: live.get("phase") for wid, live in self._live.items()}
+
+        workers, supers, peers = view["workers"], view["supervisors"], view["peers"]
+        for w in workers:
+            w["phase"] = phases.get(w["id"]) or w["status"]
+            w["needs_input"] = (w["status"] == "needs_attention"
+                                and (w["id"] in interactions or not w["completed_at"]))
+        for sup in supers:
+            sup["waking"] = sup["id"] in waking
+        for peer in peers:
+            peer["busy"] = peer["id"] in active
+
+        routes = set(self.mail.runtimes) | {"buddycn", "codebuddy", "dsh", "codex"}
+        addresses = supers + workers + peers
+        routes.update(x["runtime"] for x in addresses)
+        runtimes = [{"name": key, "configured": key in self.mail.runtimes,
+                     "count": sum(x["runtime"] == key for x in addresses),
+                     "transport": self.cfg.codex_transport if key == "codex" else "acp"}
+                    for key in sorted(routes)]
+        summary = {
+            "as_of": _now(),
+            "business": {
+                "tickets": view.pop("ticket_counts"), "topics": view.pop("topic_counts"),
+                "workers": dict(Counter(w["status"] for w in workers)),
+                "awaiting_workers": sum(w["needs_input"] for w in workers),
+                "supervisors": len(supers), "waking": len(waking),
+            },
+            "relay": {
+                "addresses": len(addresses), "peers": len(peers), "runtimes": runtimes,
+                "recovering": recovering, "messages": view.pop("mail_counts"),
+                "kinds": view.pop("mail_kinds"), "events": view.pop("event_counts"),
+            },
+        }
+        return {"ok": True, "summary": summary, **({} if summary_only else view)}
 
     def get_state(self) -> dict:
         supers = self.list_superagents()

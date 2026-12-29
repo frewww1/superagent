@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-019）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-020）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -65,7 +65,8 @@ superagent/
   http_api.py    HTTP API（MCP/CLI/Hook/测试共用）
   mcp_server.py  MCP stdio 工具表（调 HTTP API，不直接碰 Store）
   cli.py         命令行入口（serve / 操作命令 / mcp / hook）
-  dashboard.py   内置只读 Web Dashboard
+  console.html   SuperAgent 业务与 Agent Relay 调度双层只读看板
+  dashboard.py   原工单详情和持久化话题列表
   transcript.py  读取 IDE/CLI 会话 transcript（恢复与结果兜底）
   hook.py        Hook stdin → HTTP /api/hooks/event
   autostart.py   按需拉起 detached 协调服务（MCP/CLI 共用）
@@ -196,6 +197,8 @@ Dispatcher 循环只看工单状态与策略，不做语义判断：
 2. `service.py` 实现；HTTP 路由在 `http_api.py`；MCP 工具在 `mcp_server.py`（经 HTTP 调服务）；CLI 在 `cli.py`。
 3. 对外返回统一 `{"ok": true, ...}` / `{"ok": false, "error": "..."}`；缺参/非法值显式报错，不静默放行。
 4. 同步 `superagent-router` 技能中可用的工具说明与 `overview.md` 的接口清单。
+
+看板变更遵守 R18 / D-020。dashboard_projection 只选白名单字段。get_agent_dashboard 和 CLI dashboard 仅返回汇总和 URL，禁止加入正文、启动参数或会话凭据。主调 events 与定向 agent_messages 分开计数。改动看板时同步检查 Codex 入口 integrations/codex/agent-dashboard 与 /ui/tickets 的兼容性。
 
 ### 5.5 改完之后的验证
 
