@@ -130,3 +130,60 @@ def test_dashboard_http_mcp_cli_and_origin(board, monkeypatch, capsys):
         server.shutdown()
         thread.join(3)
         server.server_close()
+
+
+def test_dashboard_browser(board):
+    """Exercise the local console when the optional browser toolchain is present."""
+    from pathlib import Path
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as driver:
+        if not Path(driver.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium not installed")
+        browser = driver.chromium.launch(headless=True)
+        page = browser.new_page(color_scheme="dark", locale="zh-CN")
+        page.set_default_timeout(6000)
+        errors = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        server = create_server(board, "127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:" + str(server.server_address[1])
+        try:
+            page.goto(base + "/ui/relay")
+            page.wait_for_selector("#stage .empty")
+            populate(board)
+            board.store.create_super("s-second", "private-name", "other", board.cfg.cwd, "buddycn")
+            page.locator("#refresh").click()
+            page.wait_for_selector(".tree .end")
+            assert sorted(page.locator(".ordinal").all_text_contents()) == ["#1", "#2"]
+            for width in (320, 495, 920, 1440):
+                page.set_viewport_size({"width": width, "height": 840})
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                assert page.locator(".tree .end").count() == 2
+                assert page.locator(".lines path").count() == 5
+            page.locator("[data-mode=index]").click()
+            page.locator("#agentSearch").fill("w-test")
+            page.locator(".address").press("Enter")
+            page.locator("[data-mode=map]").click()
+            assert page.locator(".end[aria-pressed=true]").count() == 1
+            page.locator("#theme").click()
+            page.locator('#scope a[href*="ticket="]').click()
+            page.wait_for_selector("dialog[open]")
+            assert page.locator("html").get_attribute("data-theme") == "light"
+            page.locator("#close").press("Escape")
+            playwright.expect(page.locator("dialog")).to_be_hidden()
+            playwright.expect(page).to_have_url(base + "/ui/superagent")
+            page.locator("[data-filter=human]").press("Enter")
+            playwright.expect(page.locator("#status")).to_have_value("human")
+            playwright.expect(page.locator(".record")).to_have_count(1)
+            page.locator("[data-filter=closed]").press("Enter")
+            playwright.expect(page.locator("#status")).to_have_value("closed")
+            playwright.expect(page.locator("#records .empty")).to_be_visible()
+            assert not errors
+            assert board.store.count_pending("s-test") == 1
+        finally:
+            browser.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(3)

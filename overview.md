@@ -299,3 +299,11 @@ Codex 适配器按线程写入权选择直接恢复或由原窗口消费队列�
 ## 双层看板（R18）
 
 SuperAgent 业务视图 /ui/superagent 与 Agent Relay 调度视图 /ui/relay 共用 GET /api/dashboard。/ui 默认为业务视图，/ui/tickets 保留原始工单详情、交付物和话题。get_agent_dashboard 与 CLI dashboard 只读取 summary=1 汇总，供 Codex 显示采样时间与实时入口。详见 D-020。
+
+### 看板布局（R19）
+
+调度层使用同一份快照绘制会话归属图与可检索的地址列表。图中的连线只表示归属，独立会话与未匹配的 Worker 单独展示。业务层的状态环与主调列表联动工单队列。主题和视图切换仅影响本机显示，数据窗口、刷新策略和 API 延续 R18。
+
+图中同名主调按创建顺序编号，定位和跳转仍使用完整的会话 ID。每组最多展开 10 个节点，超出时优先显示已选节点，点击剩余数量可查看列表。Worker 状态条在 22 个以内逐个标记，更多时显示状态占比。
+
+安装 Playwright 和 Chromium 后，`python -m pytest tests/test_dashboard.py -k dashboard_browser -q` 可检查两层页面在不同宽度下的布局、键盘筛选和工单跳转。该用例只使用临时服务与测试数据库，未安装浏览器工具时自动跳过。
