@@ -28,7 +28,8 @@ superagent/
                  thread_messages、adapter_state、events、topics、topic_messages、
                  topic_seen、topic_recent_messages（+ 遗留 runner_jobs）
   agent_scheduler.py  定向收件箱、投递驱动与角色检查
-  codex_runner.py   App Server 的独立回合、原窗口队列与恢复核对
+  codex_runner.py   本机 CLI 执行和原线程回投
+  codex_app_server.py   App Server 的独立回合、原窗口队列与恢复核对
   console.html   业务、会话拓扑、调度记录与跨层查看
   peer_mcp.py    限定本轮地址的委托工具
   service.py     SuperagentService：协调核心（约 3900 行）
@@ -219,6 +220,10 @@ AGENTS.md / overview.md / README.md
 - MCP（`mcp_server.py`）：`list_workers/get_worker/spawn_worker/continue_worker/stop_worker`；`create_ticket/list_tickets/get_ticket/update_ticket/add_ticket_input/continue_ticket/close_ticket/find_tickets_by_external_ref`；`register_thread/list_threads/get_thread/subscribe_thread/ingest_thread_message/route_thread_message`；`list_openspec_changes/search_openspec_changes`；`add_ticket_outbound`；`list_recent_sessions/get_session_detail/adopt_session/unbind_worker/unbind_superagent/resolve_interaction`；`create_superagent/list_events/ack_events/noop/list_pending_actions`。
 - CLI（`cli.py`）：`serve`、`state`、`create-super`、`spawn/continue/stop`、`unbind-worker/unbind-super`、`adopt`、`workers/worker/events/ack/resolve/recent/session`、`mcp`、`hook`。
 
+### 4.9 Codex CLI 回投（D-018）
+
+`codex-run` → 本地 Codex 协调器 → Store 登记运行及原线程 → `codex exec --json` → 捕获子线程与终态 → 持久化 → `codex queue --thread … --resume`。同一父线程可发多路，每轮独立认领回投。`codex-status` 查询执行状态、投递状态与结果路径，`codex-retry` 仅补投明确未送达的记录。三个命令走本地 CLI，保持 ACP 的 HTTP、MCP 及 bootstrap 协议不变。
+
 ## 五、端到端链路
 
 ### 5.1 飞书话题 → 咨询自动问答 → 外发
@@ -294,11 +299,11 @@ MeegleAdapter.poll_once（meegle mywork todo）
 
 发送任务 → 目标空闲时取件 → ACP 回合或 Codex App Server → 明确完成或失败 → 同一事务将结果加入发件人收件箱。回执不自动产生新任务。进程重启后继续处理 queued，delivered 和 waiting 不重投。无法确认是否已提交的 running 转为 uncertain，核实后逐条确认。`/api/state` 中 agent_messages 给出各阶段数量。Worker 续跑仍受工单与人工等待条件约束。注册普通会话不会更换其角色。
 
-Codex 适配器按线程写入权选择直接恢复或由原窗口消费队列，提交后的回合使用 clientUserMessageId 对应 message_id。只把本次委托的终态写回 agent_messages。详见 D-019。
+Codex 适配器按线程写入权选择直接恢复或由原窗口消费队列，提交后的回合使用 clientUserMessageId 对应 message_id。只把本次委托的终态写回 agent_messages。详见 D-020。
 
 ## 双层看板（R18）
 
-SuperAgent 业务视图 /ui/superagent 与 Agent Relay 调度视图 /ui/relay 共用 GET /api/dashboard。/ui 默认为业务视图，/ui/tickets 保留原始工单详情、交付物和话题。get_agent_dashboard 与 CLI dashboard 只读取 summary=1 汇总，供 Codex 显示采样时间与实时入口。详见 D-020。
+SuperAgent 业务视图 /ui/superagent 与 Agent Relay 调度视图 /ui/relay 共用 GET /api/dashboard。/ui 默认为业务视图，/ui/tickets 保留原始工单详情、交付物和话题。get_agent_dashboard 与 CLI dashboard 只读取 summary=1 汇总，供 Codex 显示采样时间与实时入口。详见 D-021。
 
 ### 看板布局（R19）
 
@@ -310,4 +315,4 @@ SuperAgent 业务视图 /ui/superagent 与 Agent Relay 调度视图 /ui/relay �
 
 ### MCP 派发回传提示（R20）
 
-send_agent_task 与受限的 agent_mail.delegate 在成功响应中保留 message，另给出 notification。recipient_id 指向任务的 source_id，reply_for 是原 message_id，poll_required 为 false，guidance 按当前任务状态提示下一步。通知计划与送达状态分开，回执消息的实际状态仍在 Agent Relay 查看。此扩展只影响 MCP 客户端，详见 D-021。
+send_agent_task 与受限的 agent_mail.delegate 在成功响应中保留 message，另给出 notification。recipient_id 指向任务的 source_id，reply_for 是原 message_id，poll_required 为 false，guidance 按当前任务状态提示下一步。通知计划与送达状态分开，回执消息的实际状态仍在 Agent Relay 查看。此扩展只影响 MCP 客户端，详见 D-022。

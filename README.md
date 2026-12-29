@@ -4,6 +4,28 @@
 
 与 agent_os 的 DAG/supervisor/dashboard 无耦合；只复用 ACP 协议与按需读取会话 transcript 的思路，不复制整段历史对话，定向任务和回执正文保存在本机 SQLite。
 
+## Codex CLI 回投
+
+本机 CLI 任务使用独立的 codex_runs 记录。Agent Relay 定向委托沿用 agent_messages 和原会话回传流程。
+
+在发起任务的 Codex 线程内，从本仓库根目录运行。安装后也可将 `python -m superagent` 换成 `superagent`。从 ai-game 根目录调用内嵌仓库时，用 `python -m Tools.superagent.superagent`，保持同一个工作目录或显式指定相同的 `--data-dir`。
+
+```powershell
+python -m superagent codex-run --background --cwd C:/git/ai-game/CharacterLab/ParametricHuman "检查着装模型的接地情况"
+python -m superagent codex-status
+python -m superagent codex-status <run_id>
+python -m superagent codex-run --background --resume <子线程UUID> --cwd <工作目录> "继续处理上次结果"
+python -m superagent codex-retry <run_id>
+```
+
+- 省略 `--background` 时等到执行和回投结束。任务传 `-` 可从标准输入读取 UTF-8。默认模型为 `gpt-6.3-astra`，沙箱为 workspace-write。用 `--model` 选择其他模型。由本命令启动或续跑的任务才会登记，直接从 shell 启动的其他 CLI 不会被扫描。
+- 父线程默认取 `CODEX_THREAD_ID`。环境缺失时可显式传 `--parent-thread`。只接收完整 UUID，拒绝覆盖当前父线程。前后台均无需运行 `serve`。不要把 ACP 的 super_id 作为 Codex 线程编号。
+- 程序查找顺序为 `--codex`、`SUPERAGENT_CODEX_CLI`、Windows 用户目录下最近更新的 OpenAI Codex 桌面版程序、PATH。支持可执行文件路径和 JSON 命令数组。需要支持 `exec --json` 及 `queue --thread … --resume` 的版本。
+- 终态由 CLI 事件和退出码共同决定。只向发起者投递 run_id、执行状态与子线程编号。收到消息后用 `codex-status <run_id>` 查询本机 `result_path` 与 `log_path`，检查交付结果。结果文件可能包含项目内容，保留在数据目录中。
+- `delivery=queued` 表示 CLI 接收入队，唤醒警告见 `delivery_note`，不代表用户已读。明确失败按 `SUPERAGENT_MAX_DELIVERY_ATTEMPTS` 有限退避，`failed` 和 `pending` 可补投。超时为 `unknown`，投递中断可能停在 `sending`，两者均先人工核实。补投不重跑模型。强行结束监控进程或关机可能留下未结束的记录。
+
+协议见 [CLI 命令](https://developers.openai.com/codex/cli/reference/) 和 [非交互式事件](https://developers.openai.com/codex/noninteractive/)。
+
 ## 架构
 
 ```

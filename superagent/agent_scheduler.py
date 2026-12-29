@@ -13,7 +13,7 @@ import time
 import uuid
 
 from .acp_runner import AcpTurn, resolve_acp_command, run_turn
-from .codex_runner import run_codex
+from .codex_app_server import run_codex
 
 log = logging.getLogger("superagent")
 

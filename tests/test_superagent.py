@@ -1742,6 +1742,8 @@ def test_store_migrates_legacy_workers_and_tickets_schema(tmp_path):
         ticket_cols = {r[1] for r in st._conn.execute("PRAGMA table_info(tickets)").fetchall()}
         assert "ticket_id" in worker_cols
         assert "origin_thread_id" in ticket_cols
+        st.register_codex_run("run-migration", "parent", "child", str(tmp_path), "test")
+        assert st.codex_run("run-migration", "parent")["delivery"] == "waiting"
         st.create_super(super_id="s-1", name="m", conversation_id="c-1",
                         cwd=str(tmp_path), acp_cli="x")
         t = st.create_ticket(ticket_id="t-1", super_id="s-1", title="T", kind="task",

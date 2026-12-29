@@ -20,6 +20,25 @@ def _to_ts(value: str) -> Optional[float]:
 
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS codex_runs (
+    run_id TEXT PRIMARY KEY,
+    parent_thread TEXT NOT NULL,
+    child_thread TEXT,
+    cwd TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'starting',
+    exit_code INTEGER,
+    error TEXT NOT NULL DEFAULT '',
+    delivery TEXT NOT NULL DEFAULT 'waiting',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    delivery_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (child_thread IS NULL OR child_thread <> parent_thread)
+);
+CREATE INDEX IF NOT EXISTS idx_codex_parent ON codex_runs(parent_thread, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_codex_active ON codex_runs(child_thread)
+    WHERE child_thread IS NOT NULL AND status IN ('starting','running');
 CREATE TABLE IF NOT EXISTS superagents (
     super_id TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
@@ -335,6 +354,68 @@ class Store:
     @staticmethod
     def _row(row: sqlite3.Row | None) -> Optional[dict]:
         return dict(row) if row is not None else None
+
+    # ---------------- Codex 本地运行与回投 ----------------
+    def register_codex_run(self, run_id: str, parent: str, child: str | None,
+                           cwd: str, model: str) -> None:
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if child and self._conn.execute(
+                "SELECT 1 FROM codex_runs WHERE child_thread=? AND parent_thread<>?",
+                (child, parent),
+            ).fetchone():
+                raise ValueError("worker belongs to another Codex thread")
+            self._conn.execute(
+                "INSERT INTO codex_runs(run_id,parent_thread,child_thread,cwd,model,created_at,"
+                "updated_at) VALUES(?,?,?,?,?,?,?)", (run_id, parent, child, cwd, model, now, now))
+
+    def codex_run(self, run_id: str, parent: str) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM codex_runs WHERE run_id=? AND parent_thread=?",
+                (run_id, parent)).fetchone()
+        if not row:
+            raise ValueError("no such run for this Codex thread")
+        return dict(row)
+
+    def codex_runs(self, parent: str) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM codex_runs WHERE parent_thread=? ORDER BY created_at DESC LIMIT 50",
+                (parent,))]
+
+    def bind_codex_thread(self, run_id: str, child: str) -> None:
+        with self._lock, self._conn:
+            bound = self._conn.execute(
+                "UPDATE codex_runs SET child_thread=?,status='running',updated_at=? "
+                "WHERE run_id=? AND status='starting' AND (child_thread IS NULL OR child_thread=?) "
+                "AND parent_thread<>? AND NOT EXISTS (SELECT 1 FROM codex_runs AS other "
+                "WHERE other.child_thread=? AND other.parent_thread<>codex_runs.parent_thread)",
+                (child, _now(), run_id, child, child, child))
+            if bound.rowcount != 1:
+                raise ValueError("unexpected Codex worker thread")
+
+    def finish_codex_run(self, run_id: str, exit_code: int | None, error: str) -> bool:
+        # 终态与待投递必须同时落库。重复完成信号不能重置已投递记录。
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "UPDATE codex_runs SET status=?,exit_code=?,error=?,delivery='pending',updated_at=? "
+                "WHERE run_id=? AND status IN ('starting','running')",
+                ('failed' if error else 'completed', exit_code, error, _now(), run_id)).rowcount == 1
+
+    def claim_codex_notice(self, run_id: str, parent: str) -> bool:
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "UPDATE codex_runs SET delivery='sending',attempts=attempts+1,updated_at=? "
+                "WHERE run_id=? AND parent_thread=? AND delivery IN ('pending','failed')",
+                (_now(), run_id, parent)).rowcount == 1
+
+    def end_codex_notice(self, run_id: str, state: str, note: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE codex_runs SET delivery=?,delivery_note=?,updated_at=? "
+                "WHERE run_id=? AND delivery='sending'", (state, note, _now(), run_id))
 
     # ---------------- superagents ----------------
     def create_super(self, super_id: str, name: str, conversation_id: str,

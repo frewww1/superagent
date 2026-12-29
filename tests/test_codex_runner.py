@@ -8,7 +8,7 @@ import uuid
 import pytest
 
 from superagent.acp_client import AcpError
-from superagent.codex_runner import _decline
+from superagent.codex_app_server import _decline
 from superagent.config import Config
 from superagent.service import SuperagentService
 
@@ -121,7 +121,7 @@ def relay(tmp_path, monkeypatch):
             self.emit("turn/completed", dict(threadId=tid, turn=dict(id="t1", status=status)))
             return {"turn": {"id": "t1"}}
 
-    monkeypatch.setattr("superagent.codex_runner.AcpClient", Wire)
+    monkeypatch.setattr("superagent.codex_app_server.AcpClient", Wire)
     try:
         yield svc, Wire, a, b, mid
     finally:
