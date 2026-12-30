@@ -1733,6 +1733,8 @@ def test_store_migrates_legacy_workers_and_tickets_schema(tmp_path):
             active_worker_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL, closed_at TEXT);
     """)
+    con.execute("INSERT INTO tickets(ticket_id,super_id,source,created_at,updated_at) "
+                "VALUES('old-ticket','s-1','feishu','old','old')")
     con.commit()
     con.close()
 
@@ -1742,6 +1744,7 @@ def test_store_migrates_legacy_workers_and_tickets_schema(tmp_path):
         ticket_cols = {r[1] for r in st._conn.execute("PRAGMA table_info(tickets)").fetchall()}
         assert "ticket_id" in worker_cols
         assert "origin_thread_id" in ticket_cols
+        assert st.get_ticket("old-ticket")["workhub_card_id"] == ""
         st.register_codex_run("run-migration", "parent", "child", str(tmp_path), "test")
         assert st.codex_run("run-migration", "parent")["delivery"] == "waiting"
         st.create_super(super_id="s-1", name="m", conversation_id="c-1",
@@ -2187,6 +2190,8 @@ def test_configured_data_dir_prefers_env_and_mcp_config(tmp_path, monkeypatch):
 def test_adapter_poll_and_urgent_config_defaults(monkeypatch):
     keys = (
         "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC",
+        "SUPERAGENT_FEISHU_TOPIC_BATCH_MAX_WAIT_SEC",
+        "SUPERAGENT_WORKHUB_CARDS",
         "SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC",
         "SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC",
         "SUPERAGENT_ADAPTER_URGENT_SENDERS",
@@ -2196,19 +2201,25 @@ def test_adapter_poll_and_urgent_config_defaults(monkeypatch):
     for key in keys:
         monkeypatch.delenv(key, raising=False)
     defaults = Config()
-    assert defaults.feishu_adapter_poll_interval_sec == 60.0
+    assert defaults.feishu_adapter_poll_interval_sec == 10.0
     assert defaults.meegle_adapter_poll_interval_sec == 300.0
-    assert defaults.adapter_aggregate_window_sec == 300.0
+    assert defaults.adapter_aggregate_window_sec == 60.0
+    assert defaults.feishu_topic_batch_max_wait_sec == 20.0
+    assert defaults.workhub_cards_enabled
     assert defaults.urgent_senders == ""
     assert defaults.urgent_chat_patterns == ""
     assert defaults.urgent_text_patterns == "P0-,【紧急】,【P0】,紧急求助,线上故障"
     cfg = Config.from_env()
-    assert cfg.feishu_adapter_poll_interval_sec == 60.0
+    assert cfg.feishu_adapter_poll_interval_sec == 10.0
     assert cfg.meegle_adapter_poll_interval_sec == 300.0
-    assert cfg.adapter_aggregate_window_sec == 300.0
+    assert cfg.adapter_aggregate_window_sec == 60.0
+    assert cfg.feishu_topic_batch_max_wait_sec == 20.0
+    assert cfg.workhub_cards_enabled
     assert cfg.urgent_senders == ""
     assert cfg.urgent_chat_patterns == ""
     assert cfg.urgent_text_patterns == "P0-,【紧急】,【P0】,紧急求助,线上故障"
+    monkeypatch.setenv("SUPERAGENT_FEISHU_TOPIC_BATCH_MAX_WAIT_SEC", "8")
+    monkeypatch.setenv("SUPERAGENT_WORKHUB_CARDS", "0")
     monkeypatch.setenv("SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", "12")
     monkeypatch.setenv("SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC", "34")
     monkeypatch.setenv("SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC", "120")
@@ -2217,6 +2228,8 @@ def test_adapter_poll_and_urgent_config_defaults(monkeypatch):
     monkeypatch.setenv("SUPERAGENT_ADAPTER_URGENT_KEYWORDS", "P2-,紧急")
     cfg2 = Config.from_env()
     assert cfg2.feishu_adapter_poll_interval_sec == 12.0
+    assert cfg2.feishu_topic_batch_max_wait_sec == 8.0
+    assert not cfg2.workhub_cards_enabled
     assert cfg2.meegle_adapter_poll_interval_sec == 34.0
     assert cfg2.adapter_aggregate_window_sec == 120.0
     assert cfg2.urgent_senders == "Ops,Arks平台"

@@ -345,6 +345,7 @@ def add_ticket_outbound(ticket_id: str, kind: str, text: str = "", markdown: str
                         open_message_id: str = "", reply_in_thread: bool = False) -> str:
     """给工单写入一条飞书外发动作（由飞书适配器轮询发送）：
     kind=reply_other 回复来源群/其他用户；kind=notify_user 通知用户本人（飞书）；kind=ask_user 向用户征求建议/确认。
+    新飞书 confirm 工单有 workhub_card_id 时，由服务自动发本人确认卡，不再调用 ask_user 或 notify_user。
     默认目标取工单来源话题；也可显式指定 chat_id/open_chat_id/user_id/open_message_id 等。"""
     target = {}
     for key, val in (("chat_id", chat_id), ("open_chat_id", open_chat_id),

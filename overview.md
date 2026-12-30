@@ -147,19 +147,20 @@ AGENTS.md / overview.md / README.md
 
 ### 4.3 Topic 话题管理
 
-飞书适配器每轮 `poll_once`：
+飞书适配器默认每 10 秒执行一轮 `poll_once`：
 
 1. `larkbridge events --since --limit --json` 分页取事件（游标 `adapter_state feishu/cursor:events`，重叠 `feishu_adapter_overlap_sec` 2s 防漏）。
 2. `_normalize_item` 过滤：删除/系统消息、忽略名字（默认 workhub/系统消息/机器人/bot/robot）、outbound echo；`is_self=true` 保留但 **trigger 清空**（仅当 `ignore_self=false` 才给 dm/self_at）；非 self 按 `dm → at_me → urgent` 赋 trigger；`urgent` 含关键字/发送人/群名配置。
-3. 消息进入 `topic_batch` 缓冲（默认 batch_size=20 或 max_wait=120s，或含紧急立即触发）→ `process_topic_messages`。
+3. 消息进入 `topic_batch` 缓冲（默认 batch_size=20 或 max_wait=20s，或含紧急立即触发）→ `process_topic_messages`。
 4. `process_topic_messages`：
    - 去重：`topic_seen`（已处理消息跳过）；
    - 显式锚点：`thread_id` / `reply_to_id` 命中已有话题直接 merge；
    - 其余按 `topic_agent_max_batch` 分批交 `_decide_topic_assignments`：Topic Agent（ACP 会话，`adapter_state topic_agent/session`）或 fallback 规则产生 `merge/new/ignore`；
+   - Topic Agent 加载旧会话时若明确返回 Conversation not found，在同一批次重建一次并重新注入规则，其他异常走原有 fallback。
    - **self 护栏**：`is_self` 消息的 `new` 决策强制降级 `ignore`；其他消息若 merge 到 `pending:<self_id>`，把该消息升为 new 锚点；`_fallback_topic_decisions` 中 self 可 merge 到已有话题但绝不 new；
    - `new` 合并同批 `pending:` merge 成员与 `backfill_message_ids`（只能从同会话 `topic_recent_messages` unassigned 里选），创建 topic + topic_messages；`merge` 追加到已有话题；其余 `ignore` 标 seen 保留在 recent unassigned 供后续 backfill；
    - 记录 `_record_recent_messages`（topic_backfill 开启时所有批次消息 unassigned；被 new/merge 的 claim 为 assigned）。
-5. `flush_topic_handoffs`：对每个 topic 取 undispatched 消息；含紧急或静默 ≥ `adapter_aggregate_window_sec`（默认 300s）时打包 `_topic_bundle_from_topic`（topic/messages/channel_ref/reply_target/chat 信息）→ `submit_closed_topics`；消息标 dispatched、topic 标 handed。
+5. `flush_topic_handoffs`：对每个 topic 取 undispatched 消息；含紧急或静默 ≥ `adapter_aggregate_window_sec`（默认 60s）时打包 `_topic_bundle_from_topic`（topic/messages/channel_ref/reply_target/chat 信息）→ `submit_closed_topics`；消息标 dispatched、topic 标 handed。
 6. `submit_closed_topics`（确定性 ingest + 路由）：
    - 每条消息调用 `handle_source_message(..., emit_events=False, defer_dispatch=True)` 入库 thread；
    - 若 thread 订阅的 **未关闭** 单工单 → 路由为该工单 input（defer 窗口）；
@@ -195,6 +196,8 @@ AGENTS.md / overview.md / README.md
 
 ### 4.6 外发（Outbound）与回声
 
+- 新飞书 confirm 工单（R21 / D-023）创建时登记 `workhub_card_id`，旧单为空。首次请求确认时将 `dispatch_confirm` 写入工单 outbound，目标固定为 WorkHub 本人席位。此时主会话只核对状态，不再用 ask_user/notify_user 重复提问。普通咨询、Meegle 和 worker 交互沿用原路径。
+- `workhub.py` 通过本机 Agent Dispatch 注册独立席位，席位 ID 持久化在 adapter_state。发卡前检查 per_owner_receiver、seat_channel、ask_card，消费飞书 ask_answer，按工单号和动作 ID 校验，确认状态与选择同事务保存。回写 ask_result 后 ack。发送结果不明时记录异常等待核实，不把确认内容转发到源会话。
 - `create_ticket_outbound(ticket_id, kind, text/markdown, target)`：`kind in reply_other/notify_user/ask_user`；解析目标：`reply_target` → origin thread `channel_ref` → `notify_user` 用 owner 配置（`feishu_owner_chat_id/open_id`）覆盖；`ask_user` 把工单置 `waiting_human/waiting_on=user`；动作写入 ticket.outbound，`outbound_pending=1`。
 - `adapters.process_outbound_once`（线程每 2s）：claim due action（lease/retry/backoff）；`_send_outbound_action`：
   - `larkcli-plus im +messages-send --chat-id/--user-id` 或 `im +messages-reply --message-id`（支持 `--reply-in-thread`），附 `--idempotency-key`；
@@ -232,7 +235,7 @@ AGENTS.md / overview.md / README.md
 larkbridge 新消息（DM/群）
   → FeishuWorkHubAdapter._normalize_item（过滤/trigger/batch）
   → process_topic_messages（Topic Agent merge/new/ignore；self 护栏）
-  → 静默 5 分钟/紧急 → flush_topic_handoffs → submit_closed_topics
+  → 静默 60 秒/紧急 → flush_topic_handoffs → submit_closed_topics
   → thread + needs_routing → routing_request 事件
   → Coordinator 唤醒主 Superagent（digest event# id, thread id）
   → 主 Superagent get_thread → route_thread_message(new_ticket={kind:question, workflow:"", dispatch_policy:"auto"})
@@ -249,8 +252,8 @@ routing_request（变更评审类消息）
   → 主 Superagent list_openspec_changes/search_openspec_changes 匹配变更
   → route_thread_message(new_ticket={workflow:"sgr-review", dispatch_policy:"confirm", external_refs:[openspec_change]})
   → Dispatcher: confirm → waiting_human + ticket_attention 事件
-  → 主 Superagent 用 ask_user/notify_user 请用户批准（或拒绝 close cancelled）
-  → 用户批准：update_ticket(dispatch_policy="auto", status="open")
+  → 新飞书工单经 WorkHub 发给本人，暂缓保持等待，取消关闭
+  → 本人选择执行并提交后，原子切换到 auto/open
   → Dispatcher 派 worker（prompt 带 workflow/instructions/inputs）
   → 完成后 worker_completed → 主 Superagent reply_other/notify_user/close
 ```
@@ -286,7 +289,7 @@ MeegleAdapter.poll_once（meegle mywork todo）
 - 测试：`python -m pytest tests -q`。覆盖 service、store 迁移、HTTP API、MCP tools、CLI、Feishu/Meegle 适配器（fake CLI）、话题/回溯/清理、路由/工单/派发、外发与 echo、ACP fake 流程、恢复/hook、配置/自动拉起。
 - 真实 ACP smoke 可用 `buddycn` 连真实 IDE 窗口验证，但测试套件不依赖真实 ACP/网络。
 - 当前限制/未决：
-  - `ask_user`/`notify_user` 在未配置 `SUPERAGENT_OWNER_FEISHU_*` 时回退来源话题 `reply_target`，审批提示可能发到来源会话；
+  - 非卡片流程的 `ask_user`/`notify_user` 在未配置 `SUPERAGENT_OWNER_FEISHU_*` 时回退来源话题 `reply_target`，审批提示可能发到来源会话；
   - worker 的 ACP `elicitation/create` 现已转发为 `interaction_request` 并等待主 Superagent 回答；主 Superagent 需加载最新技能规则（自答优先，只有确实需要用户才 ask_user），长等待可配置 `approval_timeout_sec` 或在合适时 `cancel`；
   - Topic Agent 规则仍作为 `service.py` 常量维护，未外置为 workspace skill；
   - `runner_jobs` 表、`tickets.runner_pushes` 字段与 `topic_router` 状态是已废弃兼容遗留；

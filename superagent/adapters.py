@@ -2,7 +2,7 @@
 
 分层约定：
 - 飞书适配器只负责话题聚合管理：取数、游标、去重、触发识别、同话题归并、
-  5 分钟静默关闭，并通过 service.submit_closed_topics 把关闭的话题包移交给下一层；
+  按配置静默关闭，并通过 service.submit_closed_topics 把关闭的话题包移交给下一层；
 - 适配器不创建工单、不判定路由事件、不直接唤醒主 superagent；
 - 主 Superagent 收到 routing_request 事件后按技能执行话题路由（建单/追加）；
 - 工单派发由 daemon 内的 Dispatcher 循环负责，直接交给 worker 执行。
@@ -15,6 +15,9 @@ import shlex
 import subprocess
 import time
 from datetime import datetime, timedelta
+
+from .config import Config
+from .workhub import DeliveryUnknown, is_confirmation_card
 
 logger = logging.getLogger("superagent")
 
@@ -337,6 +340,12 @@ def _extract_provider_message_id(data) -> str:
 def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
     target = action.get("target") if isinstance(action.get("target"), dict) else {}
     kind = str(action.get("kind") or "")
+    if kind == "dispatch_confirm":
+        if action.get("delivery_uncertain"):
+            raise DeliveryUnknown("上次发送中断，请核实 WorkHub 原卡")
+        if not cfg.workhub_cards_enabled:
+            raise AdapterError("WorkHub 确认卡已停用")
+        return service.workhub.send(ticket, action)
     open_chat = str(target.get("open_chat_id") or "").strip()
     user_id = str(target.get("user_id") or "").strip()
     local_chat = str(target.get("chat_id") or "").strip()
@@ -389,6 +398,8 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
     stats = {"sent": 0, "failed": 0, "dead": 0, "cancelled": 0, "errors": []}
     if not getattr(cfg, "outbound_enabled", True):
         return stats
+    if cfg.workhub_cards_enabled:
+        service.workhub.poll(service.apply_workhub_answer)
     now_ts = float(now if now is not None else time.time())
     max_attempts = max(1, int(getattr(cfg, "outbound_max_attempts", 5) or 5))
     store = service.store
@@ -400,9 +411,15 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
         ticket = claim.get("ticket") or {}
         action = claim.get("action") or {}
         aid = str(action.get("action_id") or "")
-        if str(ticket.get("status") or "") == "cancelled":
+        is_card = action.get("kind") == "dispatch_confirm"
+        stale_card = is_card and (
+            ticket["workhub_card_id"] != aid or ticket["source"] != "feishu"
+            or ticket["status"] != "waiting_human" or ticket["waiting_on"] != "human"
+            or ticket["dispatch_policy"] != "confirm")
+        if ticket["status"] == "cancelled" or stale_card:
             store.finish_ticket_outbound(tid, aid, status="cancelled",
-                                         last_error="ticket cancelled", lease_until=0)
+                                         last_error="stale confirmation" if stale_card else "ticket cancelled",
+                                         lease_until=0)
             stats["cancelled"] += 1
             continue
         try:
@@ -410,7 +427,7 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
         except Exception as e:
             err = str(e)
             attempts = int(action.get("attempts") or 1)
-            if attempts >= max_attempts:
+            if attempts >= max_attempts or isinstance(e, DeliveryUnknown):
                 store.finish_ticket_outbound(tid, aid, status="dead",
                                              last_error=err[:500], lease_until=0)
                 store.add_ticket_history(tid, "outbound_dead",
@@ -439,9 +456,9 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
             sent_at=_iso_local(datetime.now().astimezone()))
         raw_echo = str(action.get("markdown") or action.get("text") or "")
         marked_echo, _ = _outbound_content(action)
-        if raw_echo:
+        if raw_echo and not is_card:
             record_outbound_echo(store, raw_echo, cfg)
-        if marked_echo and marked_echo != raw_echo:
+        if not is_card and marked_echo and marked_echo != raw_echo:
             record_outbound_echo(store, marked_echo, cfg)
         store.add_ticket_history(tid, "outbound_sent",
                                  f"{action.get('kind')} msg={msg_id}")
@@ -452,7 +469,7 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
 class FeishuWorkHubAdapter:
     """飞书适配器（取数/过滤/协议解析）：把新消息交给 Topic 层做话题归属管理。
 
-    话题聚合、LLM 归属判定、持久化、5 分钟静默交主 Superagent、清理都在 Topic 层完成；
+    话题聚合、LLM 归属判定、持久化、按配置静默交主 Superagent、清理都在 Topic 层完成；
     适配器不持有话题状态，也不产生工单/事件。
     """
 
@@ -554,7 +571,7 @@ class FeishuWorkHubAdapter:
         from_id = str(item.get("fromId") or "")
         from_name = str(item.get("fromName") or "")
         chat_name = str(item.get("chatName") or chat_id)
-        if self._is_ignored_sender(from_id, from_name):
+        if self._is_ignored_sender(from_id, from_name) or is_confirmation_card(text):
             return None
         if chat_name.strip().lower() in self.ignore_names:
             return None
@@ -722,9 +739,9 @@ class FeishuWorkHubAdapter:
             batch_size = 20
         try:
             max_wait = float(
-                getattr(self.cfg, "feishu_topic_batch_max_wait_sec", 120.0) or 0.0)
+                getattr(self.cfg, "feishu_topic_batch_max_wait_sec", Config.feishu_topic_batch_max_wait_sec) or 0.0)
         except (TypeError, ValueError):
-            max_wait = 120.0
+            max_wait = Config.feishu_topic_batch_max_wait_sec
         urgent_any = any(bool(m.get("urgent")) for m in items)
         due = bool(items) and (
             urgent_any or len(items) >= batch_size
@@ -1014,7 +1031,7 @@ def start_adapter_threads(service) -> list:
         ("feishu", FeishuWorkHubAdapter,
          getattr(cfg, "feishu_adapter_enabled", False),
          getattr(cfg, "feishu_adapter_super_id", ""), "SUPERAGENT_FEISHU_SUPER_ID",
-         "feishu_adapter_poll_interval_sec", 60.0, 1.0, "_feishu_adapter"),
+         "feishu_adapter_poll_interval_sec", Config.feishu_adapter_poll_interval_sec, 1.0, "_feishu_adapter"),
         ("meegle", MeegleAdapter,
          getattr(cfg, "meegle_adapter_enabled", False),
          getattr(cfg, "meegle_adapter_super_id", ""), "SUPERAGENT_MEEGLE_SUPER_ID",

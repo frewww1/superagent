@@ -1,0 +1,258 @@
+"""WorkHub 本人确认卡。隔离数据库、ACP 和飞书通道。"""
+import json
+import time
+
+import pytest
+
+from superagent import workhub
+from superagent.acp_client import AcpError
+from superagent.adapters import FeishuWorkHubAdapter
+from superagent.config import Config
+from superagent.service import ServiceError, SuperagentService
+
+
+class WorkHubStub:
+    def __init__(self):
+        self.calls = []
+        self.inbox = []
+        self.cards = []
+        self.results = []
+        self.caps = ["ask_card", "seat_channel", "per_owner_receiver"]
+        self.thread = ""
+        self.failure = None
+        self.ack_fail = False
+
+    def request(self, path, body=None, timeout=4):
+        self.calls.append((path, body))
+        if path == "/seat/register":
+            return {"ok": True, "caps": self.caps, "seat": {"thread_key": self.thread, "seat_id": body["seat_id"]}}
+        if path.endswith("/notify"):
+            if body["kind"] == "ask_result":
+                self.results.append(body)
+                return {"ok": True}
+            self.cards.append(body)
+            if isinstance(self.failure, dict):
+                return self.failure
+            if self.failure:
+                raise self.failure
+            return {"ok": True, "message_id": f"om_{len(self.cards)}"}
+        if path.endswith("/inbox?since=0"):
+            return {"ok": True, "messages": list(self.inbox)}
+        if path.endswith("/ack"):
+            if self.ack_fail:
+                raise TimeoutError()
+            self.inbox = [msg for msg in self.inbox if msg["seq"] > body["seq"]]
+            return {"ok": True}
+        assert path.endswith("/heartbeat")
+        return {"ok": True}
+
+    def choose(self, index, seq=1, source="feishu", kind="ask_answer", **fields):
+        call_id = self.cards[-1]["ask"]["tool_call_id"]
+        self.inbox.append({"seq": seq, "kind": kind, "source": source,
+                           "payload": {"tool_call_id": call_id,
+                                       "answers": [{"questionIndex": 0, "optionIndexes": [index]}],
+                                       **fields}})
+
+
+@pytest.fixture
+def setup_service(tmp_path, monkeypatch):
+    stub = WorkHubStub()
+    monkeypatch.setattr(workhub, "_request", stub.request)
+    monkeypatch.setattr("superagent.adapters._run_cli", lambda *a, **kw: pytest.fail("误发飞书文字"))
+    svc = SuperagentService(Config(data_dir=str(tmp_path), cwd=str(tmp_path), auto_wake=False,
+                                  topic_agent_enabled=False, meegle_adapter_enabled=False))
+    svc.store.create_super("s-1", "main", "conv", str(tmp_path), "fake")
+    try:
+        yield svc, stub
+    finally:
+        svc.close()
+
+
+def new_ticket(svc, source="feishu", policy="confirm", workflow=""):
+    return svc.create_ticket("s-1", "活动预览", summary="检查预览页面", requester="小林",
+                             source=source, dispatch_policy=policy, workflow=workflow,
+                             instructions="不发送内部指令")["ticket_id"]
+
+
+def send_card(svc):
+    tid = new_ticket(svc)
+    assert svc._dispatcher_once()["waiting_confirmation"] == [tid]
+    assert svc.process_outbound_once()["sent"] == 1
+    return tid
+
+
+def test_new_feishu_review_only_and_no_duplicate_approval(setup_service, monkeypatch):
+    svc, stub = setup_service
+    svc.cfg.workhub_cards_enabled = False
+    old = new_ticket(svc)
+    svc.cfg.workhub_cards_enabled = True
+    other = new_ticket(svc, "meegle")
+    manual = new_ticket(svc, policy="manual")
+    consult = new_ticket(svc, policy="auto")
+    review = new_ticket(svc, policy="auto", workflow="sgr-review")
+    started = []
+
+    def spawn(*args, ticket_id, **kwargs):
+        started.append(ticket_id)
+        svc.store.update_ticket(ticket_id, status="working")
+        return {"worker_id": "w-1"}
+
+    monkeypatch.setattr(svc, "spawn_worker", spawn)
+    snapshot = svc.store.get_ticket(review)
+    assert set(svc._dispatcher_once()["waiting_confirmation"]) == {review, other, old}
+    assert started == [consult]
+    assert not svc._request_ticket_confirmation(snapshot)
+    assert not svc._dispatcher_once()["waiting_confirmation"]
+    for tid in (old, other, manual, consult):
+        assert not svc.get_ticket(tid)["outbound"]
+    for kind in ("ask_user", "notify_user"):
+        with pytest.raises(ServiceError, match="WorkHub"):
+            svc.create_ticket_outbound(review, kind, text="请确认", target={"chat_id": "群"})
+    assert svc.process_outbound_once()["sent"] == 1
+    assert svc.process_outbound_once()["sent"] == 0
+    assert len(stub.cards) == 1
+    card = stub.cards[0]
+    assert card["kind"] == "ask" and review in card["title"]
+    assert card["title"].startswith("【AI回复】")
+    assert "receive_id" not in card and "chat_id" not in card
+    assert "不发送内部指令" not in json.dumps(card, ensure_ascii=False)
+    q, = card["ask"]["questions"]
+    assert all(x in q["question"] for x in ("小林", "活动预览", "检查预览页面", "sgr-review"))
+    assert [o["label"] for o in q["options"]] == ["执行", "暂缓", "取消"]
+    assert not q["multiSelect"]
+    assert not FeishuWorkHubAdapter(svc, "s-1", svc.cfg)._normalize_item(
+        {"messageId": "1", "chatId": "2", "text": card["title"], "chatType": 1})
+    svc.add_ticket_input(review, "执行", sender="来源群")
+    svc._dispatcher_once()
+    assert started == [consult]
+    stub.choose(0)
+    svc.process_outbound_once()
+    svc._dispatcher_once()
+    assert started == [consult, review]
+
+
+@pytest.mark.parametrize("index,status,policy", [
+    (0, "open", "auto"), (1, "waiting_human", "confirm"), (2, "cancelled", "confirm"),
+])
+def test_choice_after_restart_and_ack_lost(setup_service, index, status, policy):
+    svc, stub = setup_service
+    tid = send_card(svc)
+    seat = svc.workhub.seat_id
+    svc.close()
+    restarted = SuperagentService(svc.cfg)
+    try:
+        assert restarted.workhub.seat_id == seat
+        stub.choose(index)
+        stub.ack_fail = True
+        restarted.process_outbound_once()
+        assert stub.inbox
+        stub.ack_fail = False
+        restarted.workhub.next_poll = 0
+        stub.choose((index + 1) % 3, seq=2)
+        restarted.process_outbound_once()
+        assert not stub.inbox
+        assert len(stub.cards) == 1
+        assert all(r["message_id"] == "om_1" and r["ask_result"]["ok"] for r in stub.results)
+        assert len(stub.results) == 2
+        ticket = restarted.get_ticket(tid)
+        assert (ticket["status"], ticket["dispatch_policy"]) == (status, policy)
+        assert bool(ticket["closed_at"]) == (index == 2)
+        assert bool(ticket["open_question"]) == (index == 1)
+        assert ticket["waiting_on"] == ("human" if index == 1 else "")
+        assert len([x for x in ticket["history"] if x["kind"] == "workhub_choice"]) == 1
+        assert ticket["outbound"][0]["choice"] == ("执行", "暂缓", "取消")[index]
+        if index == 1:
+            assert not restarted._dispatcher_once()["waiting_confirmation"]
+    finally:
+        restarted.close()
+
+
+def test_only_owner_structured_single_choice(setup_service):
+    svc, stub = setup_service
+    tid = send_card(svc)
+    stub.choose(0, source="panel")
+    stub.choose(0, seq=2, kind="prompt")
+    stub.choose(0, seq=3, tool_call_id=tid + ":wrong")
+    stub.choose(0, seq=4, cancel=True)
+    stub.choose(False, seq=5)
+    stub.choose(-1, seq=6)
+    stub.choose(0, seq=7, answers=[{"questionIndex": 0, "optionIndexes": [0, 1]}])
+    stub.choose(0, seq=8, answers=[{"questionIndex": 0, "text": "执行"}])
+    stub.choose(0, seq=9, answers=[])
+    svc.process_outbound_once()
+    assert not stub.inbox
+    assert all(not result["ask_result"]["ok"] for result in stub.results)
+    assert svc.get_ticket(tid)["status"] == "waiting_human"
+    svc.close_ticket(tid)
+    svc.update_ticket(tid, status="open")
+    svc._dispatcher_once()
+    stub.choose(0, seq=10)
+    svc.process_outbound_once()
+    assert stub.results[-1]["ask_result"]["code"] == "not_found"
+    assert svc.get_ticket(tid)["status"] == "waiting_human"
+    assert len(stub.cards) == 1
+
+
+def test_no_fallback_on_unavailable_workhub_or_cancelled_ticket(setup_service):
+    svc, stub = setup_service
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    stub.caps.clear()
+    assert svc.process_outbound_once(now=1)["failed"] == 1
+    stub.caps.extend(["ask_card", "seat_channel", "per_owner_receiver"])
+    stub.thread = "non-private"
+    assert svc.process_outbound_once(now=20)["failed"] == 1
+    assert not stub.cards
+    svc.close_ticket(tid, "done")
+    assert svc.process_outbound_once(now=100)["cancelled"] == 1
+    assert not stub.cards
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), {"ok": False, "error": "服务端响应超时"},
+                                     {"ok": True, "message_id": ""}])
+def test_unconfirmed_delivery_never_resends(setup_service, failure):
+    svc, stub = setup_service
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    stub.failure = failure
+    assert svc.process_outbound_once(now=10)["dead"] == 1
+    assert svc.process_outbound_once(now=400)["sent"] == 0
+    assert len(stub.cards) == 1
+    assert svc.get_ticket(tid)["status"] == "waiting_human"
+    assert any(e["type"] == "outbound_dead" for e in svc.list_events("s-1"))
+    tid2 = new_ticket(svc)
+    svc._dispatcher_once()
+    assert svc.store.claim_due_ticket_outbound(500)["ticket_id"] == tid2
+    assert svc.process_outbound_once(now=600)["dead"] == 1
+    assert len(stub.cards) == 1
+
+
+def test_topic_deadline_and_reload_only_missing_session(setup_service, monkeypatch):
+    svc, _ = setup_service
+    svc.cfg.topic_agent_enabled = True
+    svc.store.set_adapter_state("topic_agent", "session", {
+        "conversation_id": "lost", "prompt_injected_at": "old",
+        "rules_version": svc._TOPIC_AGENT_RULES_VERSION})
+    calls = []
+
+    def classify(**kw):
+        calls.append(kw)
+        if kw["conversation_id"] == "lost":
+            raise AcpError("session/load: Conversation not found")
+        if kw["conversation_id"] == "fresh":
+            raise AcpError("session/prompt: timed out")
+        return {"session_id": "fresh", "result": json.dumps(
+            {"decisions": [{"message_id": "m1", "action": "new"}]})}
+
+    monkeypatch.setattr("superagent.service.run_turn", classify)
+    msg = {"message_id": "m1", "chat_id": "c1", "sender": "Alice", "trigger": "dm", "text": "请查一下"}
+    base = int(time.time()) - 120
+    assert svc.process_topic_messages("s-1", [msg], now=base)["created"] == 1
+    assert [c["conversation_id"] for c in calls] == ["lost", None]
+    assert svc._TOPIC_AGENT_RULES in calls[1]["prompt"]
+    assert svc.store.get_adapter_state("topic_agent", "session")["conversation_id"] == "fresh"
+    assert not svc.flush_topic_handoffs("s-1", now=base + 59)["handed"]
+    assert svc.flush_topic_handoffs("s-1", now=base + 60)["handed"] == 1
+    with pytest.raises(AcpError, match="timed out"):
+        svc._run_topic_agent("s-1", [msg], [])
+    assert len(calls) == 3

@@ -329,6 +329,7 @@ class Store:
             ("outbound", "ALTER TABLE tickets ADD COLUMN outbound TEXT NOT NULL DEFAULT '[]'"),
             ("outbound_pending", "ALTER TABLE tickets ADD COLUMN outbound_pending INTEGER NOT NULL DEFAULT 0"),
             ("reply_target", "ALTER TABLE tickets ADD COLUMN reply_target TEXT NOT NULL DEFAULT '{}'"),
+            ("workhub_card_id", "ALTER TABLE tickets ADD COLUMN workhub_card_id TEXT NOT NULL DEFAULT ''"),
             ("runner_pushes", "ALTER TABLE tickets ADD COLUMN runner_pushes INTEGER NOT NULL DEFAULT 0"),
         ):
             if ticket_cols and col not in ticket_cols:
@@ -701,19 +702,20 @@ class Store:
                       priority: int = 0, external_refs: list | None = None,
                       deliverables: list | None = None, status: str = "open",
                       origin_thread_id: str = "", workflow: str = "",
-                      instructions: str = "", dispatch_policy: str = "manual") -> dict:
+                      instructions: str = "", dispatch_policy: str = "manual",
+                      workhub_card_id: str = "") -> dict:
         now = _now()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO tickets (ticket_id,super_id,title,kind,status,priority,summary,"
                 "source,requester,cwd,external_refs,deliverables,open_question,waiting_on,"
                 "active_worker_id,origin_thread_id,workflow,instructions,dispatch_policy,"
-                "dispatch_attempts,created_at,updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'','','',?,?,?,?,0,?,?)",
+                "dispatch_attempts,created_at,updated_at,workhub_card_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'','','',?,?,?,?,0,?,?,?)",
                 (ticket_id, super_id, title, kind, status, int(priority), summary, source,
                  requester, cwd, json.dumps(external_refs or [], ensure_ascii=False),
                  json.dumps(deliverables or [], ensure_ascii=False), origin_thread_id or "",
-                 workflow or "", instructions or "", dispatch_policy or "manual", now, now))
+                 workflow or "", instructions or "", dispatch_policy or "manual", now, now, workhub_card_id))
         return self.get_ticket(ticket_id)
 
     def get_ticket(self, ticket_id: str) -> Optional[dict]:
@@ -764,6 +766,12 @@ class Store:
             return
         sets.append("updated_at=?")
         vals.append(_now())
+        # 人工改派、关单、改任务后，旧卡即使在重新打开工单后也不能授权新任务。
+        if (fields.get("status", "waiting_human") != "waiting_human"
+                or fields.get("dispatch_policy", "confirm") != "confirm"
+                or fields.get("waiting_on", "human") != "human"
+                or {"title", "summary", "instructions", "workflow", "source"} & fields.keys()):
+            sets.append("workhub_card_id=CASE WHEN status='waiting_human' THEN '' ELSE workhub_card_id END")
         vals.append(ticket_id)
         with self._lock, self._conn:
             self._conn.execute(f"UPDATE tickets SET {', '.join(sets)} WHERE ticket_id=?", vals)
@@ -1229,6 +1237,54 @@ class Store:
         return out
 
     # ---------------- ticket outbound actions（工单内嵌外发动作） ----------------
+    def request_ticket_confirmation(self, ticket: dict, question: str,
+                                    card: dict | None) -> bool:
+        """同一次状态变更只入队一张确认卡。快照有变化时交给下一轮调度重读。"""
+        tid, now = ticket["ticket_id"], _now()
+        actions = list(ticket["outbound"])
+        if card:
+            actions.append(card)
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                "UPDATE tickets SET status='waiting_human',waiting_on='human',open_question=?,"
+                "outbound=?,outbound_pending=?,updated_at=? WHERE ticket_id=? AND updated_at=? "
+                "AND dispatch_policy='confirm' AND status IN ('open','ready','failed')",
+                (question, json.dumps(actions, ensure_ascii=False),
+                 1 if card else ticket["outbound_pending"], now, tid, ticket["updated_at"]))
+            if not changed.rowcount:
+                return False
+            self._conn.execute(
+                "INSERT INTO ticket_history(ticket_id,kind,content,created_at) VALUES(?,?,?,?)",
+                (tid, "dispatch_confirmation_requested", question, now))
+            if card:
+                self._conn.execute(
+                    "INSERT INTO ticket_history(ticket_id,kind,content,created_at) VALUES(?,?,?,?)",
+                    (tid, "outbound_queued", "WorkHub 本人确认卡 " + card["action_id"], now))
+            return True
+
+    def commit_workhub_choice(self, ticket: dict, action_id: str, status: str,
+                              policy: str, label: str) -> bool:
+        """保存已校验的卡片答复和工单变更，拒绝并发修改后的过期快照。"""
+        tid, now = ticket["ticket_id"], _now()
+        waiting = status == "waiting_human"
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                "UPDATE tickets SET status=?,dispatch_policy=?,waiting_on=?,open_question=?,"
+                "closed_at=?,outbound=?,updated_at=?,workhub_card_id=? WHERE ticket_id=? "
+                "AND workhub_card_id=? AND updated_at=? AND source='feishu' "
+                "AND status='waiting_human' AND waiting_on='human' AND dispatch_policy='confirm' "
+                "AND NOT EXISTS (SELECT 1 FROM workers WHERE ticket_id=? "
+                "AND status IN ('queued','starting','running','needs_attention'))",
+                (status, policy, "human" if waiting else "", ticket["open_question"] if waiting else "",
+                 now if status == "cancelled" else None, json.dumps(ticket["outbound"], ensure_ascii=False),
+                 now, action_id if waiting else "", tid, action_id, ticket["updated_at"], tid))
+            if not changed.rowcount:
+                return False
+            self._conn.execute(
+                "INSERT INTO ticket_history(ticket_id,kind,content,created_at) VALUES(?,?,?,?)",
+                (tid, "workhub_choice", f"WorkHub 本人选择「{label}」 ({action_id})", now))
+            return True
+
     def add_ticket_outbound(self, ticket_id: str, action: dict) -> dict:
         tid = str(ticket_id or "")
         with self._lock, self._conn:
@@ -1268,6 +1324,8 @@ class Store:
                             lease_until = 0.0
                         if lease_until > now_ts:
                             continue
+                        if action.get("kind") == "dispatch_confirm":
+                            action["delivery_uncertain"] = True
                         action["status"] = "pending"
                         changed = True
                         status = "pending"

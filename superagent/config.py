@@ -107,8 +107,9 @@ class Config:
     outbound_max_attempts: int = 5
     outbound_echo_ttl_sec: float = 600.0
     feishu_adapter_enabled: bool = True
-    feishu_adapter_poll_interval_sec: float = 60.0
-    adapter_aggregate_window_sec: float = 300.0
+    workhub_cards_enabled: bool = True
+    feishu_adapter_poll_interval_sec: float = 10.0
+    adapter_aggregate_window_sec: float = 60.0
     urgent_senders: str = ""
     urgent_chat_patterns: str = ""
     urgent_text_patterns: str = "P0-,【紧急】,【P0】,紧急求助,线上故障"
@@ -116,7 +117,7 @@ class Config:
     feishu_adapter_overlap_sec: float = 2.0
     feishu_adapter_dm_session_idle_sec: float = 1800.0
     feishu_topic_batch_size: int = 20
-    feishu_topic_batch_max_wait_sec: float = 120.0
+    feishu_topic_batch_max_wait_sec: float = 20.0
     feishu_adapter_chat_refresh_sec: float = 600.0
     feishu_adapter_cli: str = "larkbridge"
     feishu_adapter_super_id: str = ""
@@ -224,10 +225,11 @@ class Config:
             outbound_echo_ttl_sec=_env_float(
                 "SUPERAGENT_OUTBOUND_ECHO_TTL_SEC", 600.0),
             feishu_adapter_enabled=_env_bool("SUPERAGENT_FEISHU_ADAPTER", True),
+            workhub_cards_enabled=_env_bool("SUPERAGENT_WORKHUB_CARDS", cls.workhub_cards_enabled),
             feishu_adapter_poll_interval_sec=_env_float(
-                "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", 60.0),
+                "SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", cls.feishu_adapter_poll_interval_sec),
             adapter_aggregate_window_sec=_env_float(
-                "SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC", 300.0),
+                "SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC", cls.adapter_aggregate_window_sec),
             urgent_senders=os.environ.get(
                 "SUPERAGENT_ADAPTER_URGENT_SENDERS", ""),
             urgent_chat_patterns=os.environ.get(
@@ -244,7 +246,7 @@ class Config:
             feishu_topic_batch_size=_env_int(
                 "SUPERAGENT_FEISHU_TOPIC_BATCH_SIZE", 20),
             feishu_topic_batch_max_wait_sec=_env_float(
-                "SUPERAGENT_FEISHU_TOPIC_BATCH_MAX_WAIT_SEC", 120.0),
+                "SUPERAGENT_FEISHU_TOPIC_BATCH_MAX_WAIT_SEC", cls.feishu_topic_batch_max_wait_sec),
             feishu_adapter_chat_refresh_sec=_env_float(
                 "SUPERAGENT_FEISHU_CHAT_REFRESH_SEC", 600.0),
             feishu_adapter_cli=os.environ.get("SUPERAGENT_FEISHU_CLI", "larkbridge"),

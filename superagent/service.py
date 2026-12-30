@@ -10,12 +10,14 @@ from collections import Counter
 from datetime import datetime
 from difflib import SequenceMatcher
 
+from .acp_client import AcpError
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
 from .agent_scheduler import AgentScheduler
 from .config import Config
 from .codex_runner import CodexCoordinator
 from .store import Store
 from .transcript import last_assistant_text, recent_sessions, session_detail, session_recovery_info
+from .workhub import WorkHubCards
 
 logger = logging.getLogger("superagent")
 
@@ -152,6 +154,7 @@ class SuperagentService:
         self.cfg = cfg
         self.default_cwd = os.path.abspath(cfg.cwd or os.getcwd())
         self.store = Store(os.path.join(os.path.abspath(cfg.data_dir), "superagent.db"))
+        self.workhub = WorkHubCards(self.store)
         self.codex = CodexCoordinator(self.store, cfg)
         self._lock = threading.RLock()
         self._turns: dict[str, AcpTurn] = {}
@@ -425,13 +428,16 @@ class SuperagentService:
                     if candidate.get(k)}
                 thread_reply_target.setdefault("channel", cref.get("type") or "feishu")
         ticket_id = "t-" + uuid.uuid4().hex[:9]
+        use_card = (source == "feishu" and policy == "confirm" and self.cfg.workhub_cards_enabled
+                    and self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled)
         self.store.create_ticket(
             ticket_id=ticket_id, super_id=sup["super_id"], title=title,
             kind=kind_value, summary=str(summary or ""),
             source=str(source or "superagent"), requester=str(requester or ""),
             cwd=work_cwd, priority=int(priority or 0), external_refs=refs, deliverables=dels,
             origin_thread_id=origin_thread_id, workflow=workflow,
-            instructions=str(instructions or ""), dispatch_policy=policy)
+            instructions=str(instructions or ""), dispatch_policy=policy,
+            workhub_card_id="wh-" + uuid.uuid4().hex if use_card else "")
         if thread_reply_target:
             self.store.update_ticket(ticket_id, reply_target=thread_reply_target)
         self.store.add_ticket_history(
@@ -838,6 +844,60 @@ class SuperagentService:
             target["is_owner"] = True
         return target
 
+    @staticmethod
+    def _new_outbound_action(ticket: dict, kind: str, target: dict, text: str,
+                             markdown: str = "", action_id: str = "") -> dict:
+        aid = action_id or "oa-" + uuid.uuid4().hex[:9]
+        return {
+            "action_id": aid, "kind": kind, "status": "pending", "target": target,
+            "text": text, "markdown": markdown,
+            "idempotency_key": f"ticket:{ticket['ticket_id']}:{aid}"[:50],
+            "attempts": 0, "next_retry_at": 0.0, "lease_until": 0.0,
+            "last_error": "", "provider_message_id": "", "created_at": _now(), "sent_at": "",
+        }
+
+    def _request_ticket_confirmation(self, ticket: dict) -> str:
+        question = f"确认执行工单「{ticket.get('title') or ticket['ticket_id']}」？"
+        card = None
+        if ticket["workhub_card_id"]:
+            card = self._new_outbound_action(
+                ticket, "dispatch_confirm", {"channel": "workhub", "is_owner": True},
+                question, action_id=ticket["workhub_card_id"])
+        if not self.store.request_ticket_confirmation(ticket, question, card):
+            return ""
+        return question
+
+    def apply_workhub_answer(self, call_id: str, choice: str, seq: int) -> tuple[str, str]:
+        """只由 WorkHub 本人席位调用。返回原卡消息 ID 和回执错误码。"""
+        tid, _, aid = call_id.partition(":")
+        ticket = self.store.get_ticket(tid)
+        if not ticket or not aid:
+            return "", "not_found"
+        action = next((a for a in ticket["outbound"]
+                       if a.get("action_id") == aid and a.get("kind") == "dispatch_confirm"), None)
+        if not action or action["status"] != "sent":
+            return "", "not_found"
+        message_id = action["provider_message_id"]
+        if action.get("choice"):
+            # ack 丢失时可重复回写同一份成功回执，不重复派发或覆盖已生效的选择。
+            if action.get("answer_seq") == seq and action["choice"] == choice:
+                return message_id, ""
+            return "", "not_found"
+        if (ticket["workhub_card_id"] != aid or ticket["status"] != "waiting_human"
+                or ticket["dispatch_policy"] != "confirm" or ticket["waiting_on"] != "human"):
+            return message_id, "not_found"
+        transitions = {"执行": ("open", "auto"), "暂缓": ("waiting_human", "confirm"),
+                       "取消": ("cancelled", "confirm")}
+        if choice not in transitions:
+            return message_id, "invalid_answer"
+        status, policy = transitions[choice]
+        action.update(choice=choice, answer_seq=seq, answered_at=_now())
+        if not self.store.commit_workhub_choice(ticket, aid, status, policy, choice):
+            return message_id, "not_found"
+        if status == "open":
+            self._wake_dispatcher()
+        return message_id, ""
+
     def create_ticket_outbound(self, ticket_id: str, kind: str, text: str = "",
                                markdown: str = "",
                                target: dict | None = None) -> dict:
@@ -851,24 +911,11 @@ class SuperagentService:
         markdown = str(markdown or "").strip()
         if not text and not markdown:
             raise ServiceError("text or markdown is required")
+        if (kind in ("ask_user", "notify_user") and ticket["workhub_card_id"]
+                and ticket["dispatch_policy"] == "confirm"):
+            raise ServiceError("该工单由 WorkHub 本人确认卡处理，请勿重复发送审批消息")
         resolved_target = self._resolve_outbound_target(ticket, kind, target or {})
-        action_id = "oa-" + uuid.uuid4().hex[:9]
-        action = {
-            "action_id": action_id,
-            "kind": kind,
-            "status": "pending",
-            "target": resolved_target,
-            "text": text,
-            "markdown": markdown,
-            "idempotency_key": f"ticket:{ticket['ticket_id']}:{action_id}"[:50],
-            "attempts": 0,
-            "next_retry_at": 0.0,
-            "lease_until": 0.0,
-            "last_error": "",
-            "provider_message_id": "",
-            "created_at": _now(),
-            "sent_at": "",
-        }
+        action = self._new_outbound_action(ticket, kind, resolved_target, text, markdown)
         self.store.add_ticket_outbound(ticket["ticket_id"], action)
         self.store.add_ticket_history(
             ticket["ticket_id"], "outbound_queued",
@@ -1735,10 +1782,10 @@ class SuperagentService:
             if not needs:
                 continue
             if policy == "confirm":
-                question = f"确认执行工单「{ticket.get('title') or tid}」？"
-                self.store.update_ticket(tid, status="waiting_human", waiting_on="human",
-                                         open_question=question)
-                self.store.add_ticket_history(tid, "dispatch_confirmation_requested", question)
+                question = self._request_ticket_confirmation(ticket)
+                if not question:
+                    stats["skipped"] += 1
+                    continue
                 self._emit_ticket_event(
                     ticket["super_id"], "ticket_attention",
                     f"工单 {tid} ({ticket.get('title') or ''}) 等待确认是否派发",
@@ -1968,7 +2015,7 @@ class SuperagentService:
         self._emit_source_events(sup["super_id"], items, urgent=urgent)
 
     # ------------------------------------------------------------------
-    # Topic Agent 层：飞书话题持久化管理（LLM 归属判定/新建/忽略 + 5分钟静默交主 Superagent + 清理）
+    # Topic Agent 层：飞书话题持久化管理（LLM 归属判定/新建/忽略 + 按配置静默交主 Superagent + 清理）
     # ------------------------------------------------------------------
     _TOPIC_AGENT_ADAPTER = "topic_agent"
     _TOPIC_AGENT_SESSION_KEY = "session"
@@ -2446,7 +2493,7 @@ class SuperagentService:
     def _fallback_topic_decisions(self, messages: list[dict], candidates: list,
                                   now_ts: float) -> dict:
         decisions: dict[str, dict] = {}
-        idle_sec = float(getattr(self.cfg, "adapter_aggregate_window_sec", 300.0) or 300.0)
+        idle_sec = self._topic_idle_seconds()
         recent_by_chat: dict[str, str] = {}
         text_topics: dict[tuple[str, str], str] = {}
         for cand in candidates or []:
@@ -2642,23 +2689,31 @@ class SuperagentService:
                 } for r in rows if str(r.get("message_id") or "") not in batch_ids]
                 if compact:
                     backfill_candidates[chat_id] = compact
-        prompt = self._build_topic_agent_prompt(
-            messages, candidates, self._TOPIC_AGENT_RULES, inject_rules,
-            backfill_candidates=backfill_candidates)
-        turn = AcpTurn()
-        self._topic_turn = turn
+
+        def classify(sid, inject):
+            prompt = self._build_topic_agent_prompt(
+                messages, candidates, self._TOPIC_AGENT_RULES, inject,
+                backfill_candidates=backfill_candidates)
+            turn = AcpTurn()
+            self._topic_turn = turn
+            try:
+                return run_turn(prompt=prompt, conversation_id=sid or None, cwd=cwd,
+                                acp_cli=acp_cli, turn=turn, timeout=self._turn_timeout())
+            finally:
+                if self._topic_turn is turn:
+                    self._topic_turn = None
+
         try:
-            res = run_turn(
-                prompt=prompt,
-                conversation_id=conversation_id or None,
-                cwd=cwd,
-                acp_cli=acp_cli,
-                turn=turn,
-                timeout=self._turn_timeout(),
-            )
-        finally:
-            if self._topic_turn is turn:
-                self._topic_turn = None
+            res = classify(conversation_id, inject_rules)
+        except AcpError as exc:
+            # 加载阶段报会话不存在时，当前批尚未投递。其他错误不可重放。
+            if (not conversation_id or self._stop_event.is_set()
+                    or not re.match(r"session/(load|resume): Conversation not found\b", str(exc), re.I)):
+                raise
+            logger.warning("Topic Agent 原会话已失效，重新创建并注入规则")
+            self.store.delete_adapter_state(self._TOPIC_AGENT_ADAPTER, self._TOPIC_AGENT_SESSION_KEY)
+            session, conversation_id = {}, ""
+            res = classify("", True)
         if res.get("cancelled") or res.get("is_error"):
             raise RuntimeError(str(
                 res.get("error") or res.get("stop_reason") or "topic agent turn failed"))
@@ -2748,16 +2803,17 @@ class SuperagentService:
             } for m in msgs],
         }
 
+    def _topic_idle_seconds(self) -> float:
+        try:
+            return max(0.0, float(self.cfg.adapter_aggregate_window_sec))
+        except (TypeError, ValueError):
+            return Config.adapter_aggregate_window_sec
+
     def flush_topic_handoffs(self, super_id: str, now: float | None = None) -> dict:
-        """把静默满 5 分钟（或含紧急消息）的话题未派发消息打包入库并交主 Superagent 路由。"""
+        """把静默满窗口（或含紧急消息）的话题未派发消息打包入库并交主 Superagent 路由。"""
         self._require_super(super_id)
         now_ts = float(now if now is not None else time.time())
-        idle_raw = getattr(self.cfg, "adapter_aggregate_window_sec", 300.0)
-        try:
-            idle_sec = float(idle_raw) if idle_raw is not None else 300.0
-        except (TypeError, ValueError):
-            idle_sec = 300.0
-        idle_sec = max(0.0, idle_sec)
+        idle_sec = self._topic_idle_seconds()
         stats = {"handed": 0, "topics": 0}
         topics = self.store.list_topics(super_id=super_id, limit=5000)
         bundles: list[dict] = []
@@ -3255,12 +3311,9 @@ class SuperagentService:
             group["workflow"] = str(ticket.get("workflow") or "")
             group["instructions"] = str(ticket.get("instructions") or "")
             if policy == "confirm" and status == "open":
-                question = f"确认执行工单「{group['ticket_title'] or tid}」？"
-                self.store.update_ticket(
-                    tid, status="waiting_human", waiting_on="human",
-                    open_question=question)
-                self.store.add_ticket_history(
-                    tid, "dispatch_confirmation_requested", question)
+                question = self._request_ticket_confirmation(ticket)
+                if not question:
+                    continue
                 group["open_question"] = question
                 group["waiting_human"] = True
                 group["confirmation_requested"] = True
