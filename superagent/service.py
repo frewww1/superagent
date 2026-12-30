@@ -184,6 +184,10 @@ class SuperagentService:
         actions = {
             "register": (self.mail.register, "agent"),
             "list": (self.mail.agents, "agents"),
+            "discover": (self.mail.discover, "targets"),
+            "schedule": (self.mail.schedule, "wake"),
+            "wakes": (self.mail.wakes, "wakes"),
+            "cancel": (self.mail.cancel, "wake"),
             "send": (self.mail.send, "message"),
             "inbox": (self.mail.inbox, "messages"),
             "finish": (self.mail.finish, "message"),
@@ -192,7 +196,10 @@ class SuperagentService:
             raise NotFound("unknown agent operation")
         fn, key = actions[action]
         try:
-            return {"ok": True, key: fn(**payload)}
+            response = {"ok": True, key: fn(**payload)}
+            if action == "list":
+                response["targets"] = self.mail.discover()
+            return response
         except (TypeError, ValueError) as exc:
             raise ServiceError(str(exc)) from exc
 
@@ -1503,6 +1510,7 @@ class SuperagentService:
                     on_event=on_event,
                     on_interaction=on_interaction,
                     preserve_mode=bool(mail_id),
+                    mcp_servers=self.mail.peer_tools(worker_id, mail_id),
                     timeout=self._turn_timeout(),
                 )
                 final_sid = str(res.get("session_id") or conv_id or "")
@@ -4178,12 +4186,13 @@ class SuperagentService:
         for peer in peers:
             peer["busy"] = peer["id"] in active
 
-        routes = set(self.mail.runtimes) | {"buddycn", "codebuddy", "dsh", "codex"}
+        routes = set(self.mail.runtimes)
         addresses = supers + workers + peers
         routes.update(x["runtime"] for x in addresses)
-        runtimes = [{"name": key, "configured": key in self.mail.runtimes,
+        runtimes = [{"name": key, "configured": self.mail.runtimes.get(key, {}).get("available", False),
                      "count": sum(x["runtime"] == key for x in addresses),
-                     "transport": self.cfg.codex_transport if key == "codex" else "acp"}
+                     "transport": self.cfg.codex_transport if key == "codex" else
+                                  self.mail.runtimes.get(key, {}).get("transport", "acp")}
                     for key in sorted(routes)]
         summary = {
             "as_of": _now(),
@@ -4470,6 +4479,7 @@ class SuperagentService:
                 conversation_id=conversation_id,
                 cwd=sup.get("cwd") or self.default_cwd,
                 acp_cli=sup.get("acp_cli") or self.cfg.acp_cli,
+                mcp_servers=self.mail.peer_tools(super_id),
                 turn=turn,
                 timeout=self._turn_timeout(),
             )

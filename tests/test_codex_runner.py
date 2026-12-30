@@ -28,7 +28,7 @@ def relay(tmp_path, monkeypatch):
     fake = str(Path(__file__).resolve().with_name("fake_acp_server.py"))
     runtimes.write_text(json.dumps({"dsh": {"argv": [sys.executable, fake]}}))
     cfg = Config(data_dir=str(tmp_path / "db"), cwd=str(tmp_path), port=0,
-                 runtime_file=str(runtimes), codex_bin=str(tmp_path / "offline.exe"),
+                 runtime_file=str(runtimes), codex_bin=sys.executable,
                  poll_interval_sec=.02, max_delivery_attempts=2, turn_timeout_sec=4,
                  feishu_adapter_enabled=False, meegle_adapter_enabled=False,
                  dispatcher_enabled=False, recovery_enabled=False,

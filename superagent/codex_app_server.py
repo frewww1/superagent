@@ -5,6 +5,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 
 from .acp_client import AcpClient, AcpError
 
@@ -63,7 +64,7 @@ def _match(turns, mid, expected=""):
 
 
 def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *,
-              timeout=None, rpc_timeout=20, recovery=None):
+              timeout=None, rpc_timeout=20, recovery=None, bind_session=None):
     """Normal delivery or read-only reconciliation. Never submit from the recovery path."""
     tid, cwd = endpoint["session_id"], endpoint["cwd"]
     events = queue.Queue()
@@ -154,6 +155,15 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
         call("initialize", clientInfo=dict(name="agent_relay", version="1.0"),
              capabilities=dict(experimentalApi=True))
         client.notify("initialized")
+        if not tid:
+            if recovery is not None or bind_session is None:
+                raise CodexProtocolError("missing original thread")
+            thread = call("thread/start", cwd=cwd)["thread"]
+            tid = str(uuid.UUID(thread["id"]))
+            _check_thread(thread, tid, cwd)
+            bind_session(tid)
+            submission["threadId"] = tid
+            return start_direct()
         thread = call("thread/read", threadId=tid, includeTurns=False)["thread"]
         _check_thread(thread, tid, cwd)
         if recovery is not None:

@@ -12,6 +12,7 @@ from .config import Config
 from .codex_runner import caller
 from .http_api import create_server
 from .service import SuperagentService
+from .relay_identity import agent_call
 
 
 def _base_url(args) -> str:
@@ -49,7 +50,8 @@ def _print(obj) -> None:
 def _cmd_agent(args) -> int:
     payload = {k: v for k, v in vars(args).items()
                if k not in ("url", "func", "command", "action") and v is not None}
-    result = _call(args, "POST", "/api/agents/" + args.action, payload)
+    result = agent_call(lambda op, data: _call(args, "POST", "/api/agents/" + op, data),
+                        args.action, payload)
     _print(result)
     return 0 if result.get("ok") else 1
 
@@ -270,6 +272,10 @@ def build_parser() -> argparse.ArgumentParser:
     for action, required, optional in (
         ("register", ("runtime", "cwd"), ("session_id", "name")),
         ("list", (), ()),
+        ("discover", (), ()),
+        ("schedule", ("task", "request_id"), ("at", "delay_seconds", "interval_seconds")),
+        ("wakes", (), ("include_inactive",)),
+        ("cancel", ("wake_id",), ()),
         ("send", ("source_id", "target_id", "task", "request_id"), ("parent_id",)),
         ("inbox", ("agent_id",), ("message_id", "after")),
         ("finish", ("agent_id", "message_id", "result"), ("failed",)),
@@ -278,10 +284,11 @@ def build_parser() -> argparse.ArgumentParser:
         operation.add_argument("--url", default="")
         for key in required + optional:
             flag = "--" + key.replace("_", "-")
-            if key == "failed":
+            if key in ("failed", "include_inactive"):
                 operation.add_argument(flag, action="store_true")
             else:
-                operation.add_argument(flag, required=key in required, type=int if key == "after" else str)
+                number = key in ("after", "delay_seconds", "interval_seconds")
+                operation.add_argument(flag, required=key in required, type=int if number else str)
         operation.set_defaults(func=_cmd_agent)
 
     sp = sub.add_parser("serve", help="启动协调服务（HTTP API + 唤醒循环）")

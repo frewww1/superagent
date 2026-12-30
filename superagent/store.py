@@ -187,6 +187,20 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, request_id)
 );
+CREATE TABLE IF NOT EXISTS agent_wakes (
+    wake_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    task TEXT NOT NULL,
+    schedule TEXT NOT NULL,
+    interval_seconds INTEGER,
+    next_at REAL,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_message_id TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(agent_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_wake_due ON agent_wakes(status, next_at);
 CREATE TABLE IF NOT EXISTS codex_deliveries (
     message_id TEXT PRIMARY KEY REFERENCES agent_messages(message_id),
     route TEXT NOT NULL CHECK(route IN ('direct','owner')),
@@ -305,6 +319,9 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_SCHEMA)
+        for table, column in (("agent_messages", "wake_id"), ("agent_endpoints", "profile")):
+            if column not in {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
         if "last_attempt_at" not in cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN last_attempt_at TEXT")
@@ -1599,6 +1616,12 @@ class Store:
                                      (agent_id,)).fetchone()
             return dict(row) if row else None
 
+    def registered_session(self, runtime, sid):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agent_endpoints WHERE runtime=? AND session_id=?", (runtime, sid)).fetchone()
+            return dict(row) if row else None
+
     def endpoints(self):
         with self._lock:
             return [dict(r) for r in self._conn.execute("SELECT * FROM agent_endpoints ORDER BY rowid")]
@@ -1612,11 +1635,81 @@ class Store:
             ).rowcount:
                 raise ValueError("unexpected ACP session change")
 
+    def schedule_wake(self, aid, request, task, schedule, interval, first, now):
+        with self._lock, self._conn:
+            old = self._conn.execute("SELECT * FROM agent_wakes WHERE agent_id=? AND request_id=?",
+                                     (aid, request)).fetchone()
+            if old:
+                if (old["task"], old["schedule"]) != (task, schedule):
+                    raise ValueError("request_id already used for a different wake")
+                return dict(old)
+            if first <= now:
+                raise ValueError("first wake must be in the future")
+            wid = "wake-" + uuid.uuid4().hex
+            self._conn.execute(
+                "INSERT INTO agent_wakes(wake_id,agent_id,request_id,task,schedule,interval_seconds,"
+                "next_at,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (wid, aid, request, task, schedule, interval, first, _now()))
+            return self._wake(aid, wid)
+
+    def _wake(self, aid, wid):
+        row = self._conn.execute("SELECT * FROM agent_wakes WHERE agent_id=? AND wake_id=?",
+                                 (aid, wid)).fetchone()
+        if not row:
+            raise ValueError("unknown wake for this agent")
+        return dict(row)
+
+    def wakes(self, aid, include_inactive=False):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(
+                "SELECT w.*,m.status AS last_status FROM agent_wakes w LEFT JOIN agent_messages m "
+                "ON m.message_id=w.last_message_id WHERE w.agent_id=? AND "
+                "(? OR w.status='active' OR m.status='queued') ORDER BY w.next_at,w.rowid",
+                (aid, include_inactive))]
+
+    def cancel_wake(self, aid, wid):
+        with self._lock, self._conn:
+            wake = self._wake(aid, wid)
+            removed = self._conn.execute(
+                "UPDATE agent_messages SET status='failed',error='wake cancelled',updated_at=? "
+                "WHERE wake_id=? AND message_id=? AND target_id=? AND status='queued'",
+                (_now(), wid, wake["last_message_id"], aid)).rowcount
+            if removed or wake["status"] == "active":
+                self._conn.execute("UPDATE agent_wakes SET status='cancelled',next_at=NULL "
+                                   "WHERE wake_id=?", (wid,))
+            return self._wake(aid, wid)
+
+    def fire_due_wakes(self, now):
+        # 一个事务内推进计划并入队。休眠或前一轮阻塞时跳过错过的周期。
+        with self._lock, self._conn:
+            if not self._conn.execute("SELECT 1 FROM agent_wakes WHERE status='active' AND next_at<=? "
+                                      "LIMIT 1", (now,)).fetchone():
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            rows = self._conn.execute(
+                "SELECT w.*,m.status AS last_status FROM agent_wakes w LEFT JOIN agent_messages m "
+                "ON m.message_id=w.last_message_id WHERE w.status='active' AND w.next_at<=? "
+                "ORDER BY w.next_at,w.rowid", (now,)).fetchall()
+            for w in rows:
+                mid, due, interval = w["last_message_id"], w["next_at"], w["interval_seconds"]
+                if w["last_status"] in (None, "done", "failed"):
+                    mid = self._insert_message(w["agent_id"], w["agent_id"], w["task"],
+                                               wake=w["wake_id"])["message_id"]
+                next_at = due + (int((now - due) // interval) + 1) * interval if interval else None
+                self._conn.execute(
+                    "UPDATE agent_wakes SET next_at=?,status=?,last_message_id=? WHERE wake_id=?",
+                    (next_at, "active" if interval else "fired", mid, w["wake_id"]))
+
+    @staticmethod
+    def _mail(row):
+        # 保留旧库 task/result 的 CHECK 约束，带 wake_id 的自投递在读出时区分。
+        return dict(row, kind="wake") if row["wake_id"] else dict(row)
+
     def agent_message(self, message_id):
         with self._lock:
             row = self._conn.execute("SELECT * FROM agent_messages WHERE message_id=?",
                                      (message_id,)).fetchone()
-            return dict(row) if row else None
+            return self._mail(row) if row else None
 
     def inbox(self, agent_id, message_id="", after=0):
         with self._lock:
@@ -1624,19 +1717,19 @@ class Store:
                 "SELECT * FROM agent_messages WHERE target_id=? AND seq>? "
                 "AND (?='' OR message_id=?) ORDER BY seq LIMIT 50",
                 (agent_id, after, message_id, message_id))
-            return [dict(r) for r in rows]
+            return [self._mail(r) for r in rows]
 
-    def _insert_message(self, source, target, body, *, request=None, parent=None, reply=None):
+    def _insert_message(self, source, target, body, *, request=None, parent=None, reply=None, wake=None):
         mid = "m-" + uuid.uuid4().hex
         now = _now()
         self._conn.execute(
             "INSERT INTO agent_messages(message_id,source_id,target_id,kind,body,"
-            "request_id,parent_id,reply_for,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "request_id,parent_id,reply_for,created_at,updated_at,wake_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (mid, source, target, "result" if reply else "task", body,
-             request, parent, reply, now, now))
+             request, parent, reply, now, now, wake))
         return self.agent_message(mid)
 
-    def enqueue_task(self, source, target, body, request, parent=None, depth=8):
+    def enqueue_task(self, source, target, body, request, parent=None, depth=8, provision=None):
         with self._lock, self._conn:
             old = self._conn.execute(
                 "SELECT * FROM agent_messages WHERE source_id=? AND request_id=?",
@@ -1649,7 +1742,7 @@ class Store:
                 raise ValueError("cannot delegate to self")
             if parent:
                 task = self.agent_message(parent)
-                if not task or task["target_id"] != source or task["kind"] != "task" or (
+                if not task or task["target_id"] != source or task["kind"] not in ("task", "wake") or (
                     task["status"] not in ("running", "delivered", "waiting")
                 ):
                     raise ValueError("parent must be an active task of the sender")
@@ -1661,12 +1754,18 @@ class Store:
                     task = self.agent_message(task["parent_id"])
                 else:
                     raise ValueError("delegation depth exceeded")
+            if provision:
+                self._conn.execute(
+                    "INSERT INTO agent_endpoints(agent_id,name,runtime,cwd,session_id,created_at,profile) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (target, provision["name"], provision["runtime"], provision["cwd"],
+                     provision["session_id"], _now(), provision["profile"]))
             return self._insert_message(source, target, body, request=request, parent=parent)
 
     def ready_messages(self, now):
         # Preserve FIFO on retries. A waiting parent does not block replies from children.
         with self._lock:
-            return [dict(row) for row in self._conn.execute(
+            return [self._mail(row) for row in self._conn.execute(
                 "SELECT * FROM agent_messages WHERE seq IN (SELECT min(seq) FROM agent_messages "
                 "WHERE status IN ('queued','running','uncertain') GROUP BY target_id) "
                 "AND status='queued' AND retry_at<=? ORDER BY seq", (now,))]
@@ -1692,7 +1791,7 @@ class Store:
 
     def codex_recoveries(self):
         with self._lock:
-            return [dict(row) for row in self._conn.execute(
+            return [self._mail(row) for row in self._conn.execute(
                 "SELECT m.*, c.route, c.turn_id FROM agent_messages m "
                 "JOIN codex_deliveries c ON c.message_id=m.message_id "
                 "WHERE m.status='uncertain' ORDER BY m.seq")]
@@ -1726,12 +1825,15 @@ class Store:
                     "SELECT agent_id AS id,name,runtime,session_id IS NOT NULL AS bound "
                     "FROM agent_endpoints ORDER BY created_at DESC"),
                 "deliveries": rows(
-                    "SELECT m.seq,m.message_id AS id,m.kind,m.source_id,m.target_id,m.status,m.parent_id,"
+                    "SELECT m.seq,m.message_id AS id,"
+                    "CASE WHEN m.wake_id IS NOT NULL THEN 'wake' ELSE m.kind END AS kind,"
+                    "m.source_id,m.target_id,m.status,m.parent_id,"
                     "m.reply_for,m.attempts,m.retry_at,m.created_at,m.updated_at,c.route,c.turn_id "
                     "FROM agent_messages m LEFT JOIN codex_deliveries c ON c.message_id=m.message_id "
                     "ORDER BY m.seq DESC LIMIT 200"),
                 "mail_counts": counts("SELECT status,count(*) FROM agent_messages GROUP BY status"),
-                "mail_kinds": counts("SELECT kind,count(*) FROM agent_messages GROUP BY kind"),
+                "mail_kinds": counts("SELECT CASE WHEN wake_id IS NOT NULL THEN 'wake' ELSE kind END,"
+                                     "count(*) FROM agent_messages GROUP BY 1"),
                 "events": rows(
                     "SELECT seq,super_id,worker_id,type,created_at,attempts,delivered_at,seen_at "
                     "FROM events ORDER BY seq DESC LIMIT 100"),
@@ -1778,7 +1880,7 @@ class Store:
 
     def _settle(self, msg, text, failed):
         mid = msg["message_id"]
-        if msg["kind"] == "task" and not failed:
+        if msg["kind"] in ("task", "wake") and not failed:
             outstanding = self._conn.execute(
                 "SELECT 1 FROM agent_messages t LEFT JOIN agent_messages r ON r.reply_for=t.message_id "
                 "WHERE t.parent_id=? AND (r.status IS NULL OR r.status NOT IN ('done','failed')) LIMIT 1",

@@ -133,9 +133,9 @@ python -m superagent events --super-id <id>
 ```powershell
 $project = (Get-Location).Path
 $source = python -m superagent agent register --runtime codex --cwd $project --session-id $env:CODEX_THREAD_ID | ConvertFrom-Json
-$target = python -m superagent agent register --runtime dsh --cwd $project --name review | ConvertFrom-Json
+python -m superagent agent list
 $request = [guid]::NewGuid().ToString()
-python -m superagent agent send --source-id $source.agent.agent_id --target-id $target.agent.agent_id --request-id $request --task "只读检查 README 中的启动步骤，返回结论"
+python -m superagent agent send --source-id $source.agent.agent_id --target-id new:dsh --request-id $request --task "只读检查 README 中的启动步骤，返回结论"
 ```
 
 `agent list` 查看已有地址。复用返回的 agent_id 即可续问。已有 ACP 会话传原工作区和 `--session-id`，新会话在首个任务到达时才启动。同一发件人重试同一任务要复用 request_id。任务已入队即可结束调用方本轮，无需循环查询。除了 MCP 还有 CLI 和本机 JSON HTTP 接口。仅信任同一台机器上的调用方，地址与消息 ID 仅用于路由，不能充当身份认证。
@@ -144,7 +144,7 @@ python -m superagent agent send --source-id $source.agent.agent_id --target-id $
 
 | 接收方式 | 何时完成 |
 |---|---|
-| CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。额外注入的 `agent_mail` 只提供 `my_message` 与 `delegate`，支持主动转派。 |
+| CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。受限的 agent_mail 提供 my_message、list_agents、delegate 与本会话的自唤醒工具。 |
 | Codex，默认 `app-server` | 收到 `[Agent Relay task]` 或 `[Agent Relay result]` 时直接在本轮作答。调度器自动关联回合与消息，回传最终答复。无需 Stop Hook、主动查收或调用 finish。 |
 | Codex，兼容模式 `queue` | `codex queue` 仅入队。使用 `agent_inbox` 读取摘要对应的正文，处理后用 `finish_agent_task` 或下面的 CLI 确认。 |
 | 外部自管的 Agent | 可通过 `POST /api/agents/finish` 对已派发消息报告完成。若使用结束 Hook，必须能关联到原回合的 agent_id、message_id。普通会话结束事件不自动匹配定向任务。原 Worker Hook 仍走 `/api/hooks/event`。 |
@@ -155,6 +155,35 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 ```
 
 失败时在 finish 增加 `--failed`。task 完成仅生成一次反向 result，确认 result 不再产生回执。转派用 `--parent-id` 关联当前 task。上游先提交等待，等所有子任务的回执处理完，再用最后一轮的汇总回传。多子任务由接收方合并结果。禁止转回祖先会话，普通端点的嵌套委托只能发给普通端点。
+
+### 发现、选择和复用目标
+
+用 `list_agents` 或 `python -m superagent agent list` 读取 `targets`。`agents` 保留原始地址簿，含暂停或已结束的托管会话。受限调用方的 `list_agents` 只返回本轮可选目标。服务不会为了列出目标创建会话、遍历历史或探测远端。
+
+| target_id 示例 | 选择依据 |
+|---|---|
+| `new:dsh`、`new:codex` | 用指定运行时在发件工作区按需创建会话。不同 request_id 创建独立地址，重复请求返回同一任务。Codex 仅 App Server 支持新建。 |
+| `agent:codebuddy:review` | 复用配置指定的会话，未指定 session_id 时在首次使用后绑定。可配置说明和独立工作区。 |
+| `a-…`、`s-…`、`w-…` | 复用已登记的普通、主调或 Worker 会话。可以直接使用上次派发返回的 `message.target_id`。 |
+
+MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别当前会话。受限的 `agent_mail.delegate` 自动填写来源和父任务，不能将普通委托转入工单流程。请求不接受命令、任意 URL 或凭据。
+
+### 为当前会话安排唤醒
+
+`schedule_agent_wake` 的 `task` 是唤醒时要处理的内容。`request_id` 在本会话内唯一，重试复用。`at` 必须是带时区的未来 ISO 时间，如 `2030-01-02T09:00:00+08:00`。也可以用 `delay_seconds`。`interval_seconds` 表示固定重复间隔，未指定起点时首次在一个间隔后执行。时长均为正整数秒。
+
+`list_agent_wakes` 列出当前会话的活动计划及待投递的单次唤醒，`include_inactive=true` 包含历史。`cancel_agent_wake(wake_id)` 取消未来和仍在排队的唤醒，不中断已开始的回合。下一次时间按 UTC 返回。CLI 对应操作如下。
+
+```powershell
+python -m superagent agent schedule --task "复查构建" --delay-seconds 600 --request-id build-check
+python -m superagent agent schedule --task "汇总未结事项" --at "2030-01-02T09:00:00+08:00" --interval-seconds 86400 --request-id daily
+python -m superagent agent wakes
+python -m superagent agent cancel --wake-id $wakeId
+```
+
+受限 ACP 工具由服务绑定本会话。其他宿主为 MCP 或 CLI 设置已登记的 `SUPERAGENT_AGENT_ID`。Relay 启动的 CLI/stdio 子进程还会收到 `SUPERAGENT_MESSAGE_ID`。Codex 可使用宿主提供的 `CODEX_THREAD_ID` 及 `SUPERAGENT_CWD`（默认当前目录）。若 MCP 宿主未传线程 ID，可在当前 Codex 线程中使用 CLI。没有宿主身份时自唤醒工具返回错误，不猜测最近会话。
+
+本机 HTTP 调用 `POST /api/agents/{discover,schedule,wakes,cancel}` 时传入本人的 `agent_id`，受限回合同时传入 `message_id`。接口仍是受信任的本机控制面。按原授权处理 `[Agent wake]` 或 `[Agent Relay wake]`，自动收尾后不向自己发回执。旧版 Codex queue 仍需确认。定时计划依赖服务运行，停机错过多次只补一次，前一次未结束时跳过该周期。目标已移除、关联工单关闭或不再允许派发时，停止后续周期。
 
 ### Codex 的两条投递路径
 
@@ -171,11 +200,28 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 
 ```json
 {
-  "codebuddy": {"argv": ["node", "/opt/codebuddy/bin/codebuddy", "--acp"]},
+  "codebuddy": {
+    "argv": ["node", "/opt/codebuddy/bin/codebuddy", "--acp"],
+    "description": "通用开发",
+    "agents": {
+      "review": {"name": "评审", "description": "检查变更", "agent": "review"},
+      "existing": {"session_id": "existing-session-id", "cwd": "/work/project"}
+    }
+  },
   "dsh": {"argv": ["dsh", "--profile", "acp"], "env": {"DSH_HOME": "/path/to/dsh-home"}},
-  "codex": {"argv": ["/opt/codex/bin/codex"]}
+  "codex": {"argv": ["/opt/codex/bin/codex"]},
+  "local": {"transport": "cli", "argv": ["/opt/assistant", "--print"]},
+  "sdk": {"transport": "stdio", "argv": ["/opt/agent-bridge"]},
+  "remote": {"transport": "http", "url": "https://example.org/relay", "token_env": "RELAY_TOKEN"}
 }
 ```
+
+服务启动时加载配置，改动后重启。仅可用的已配置启动器、带绝对路径的 `SUPERAGENT_CODEX_BIN` 及已有托管地址可调度。没有配置时不会自动启用 PATH 上的客户端。`agents` 按运行时定义，默认使用服务工作区。ACP 的 `agent` 指定运行时支持的选项，若未能选中则不投递正文。
+
+- `acp` 是默认协议。支持 ACP stdio 和恢复会话的客户端直接配置 `argv`。
+- `cli` 通过 UTF-8 标准输入传入完整提示，读取标准输出。会话上下文由命令自行管理。进程还会收到 `SUPERAGENT_PROFILE` 与 `SUPERAGENT_SESSION_ID`。
+- `stdio` 在标准输入读取一条 JSON，`http` 接收相同的 POST JSON。字段为 `agent_id, message_id, kind, profile, session_id, cwd, prompt`。返回 `{"result":"结论","session_id":"可选的会话ID","failed":false}`。绑定后不能变更会话 ID。HTTP 只访问固定 URL，不跟随重定向。可选 `token_env` 指定保存 Bearer 凭据的服务端环境变量。远端必须受信任且获准接收工作区与任务内容。
+- `cli`、`stdio`、`http` 遵循服务回合超时，未配置时默认 600 秒。协议不匹配时需先实现对应桥接。未能确认提交结果时按 uncertain 处理。
 
 ## 外部 / 已存在会话的完成感知（Hook）
 
@@ -220,7 +266,8 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 | 工具 | 作用 |
 |---|---|
 | `get_agent_dashboard` | 只读双层汇总及本机看板地址 |
-| `register_agent / list_agents` | 登记和查找会话地址 |
+| `register_agent / list_agents` | 登记会话，查询可选目标与地址簿 |
+| `schedule_agent_wake / list_agent_wakes / cancel_agent_wake` | 安排、查看和取消当前会话的唤醒 |
 | `send_agent_task / agent_inbox / finish_agent_task` | 异步派发、查收和按消息 ID 完成 |
 | `list_workers(super_id?)` | 列出 worker（状态/结果摘要/会话 id/待审批数） |
 | `get_worker(worker_id)` | 单个 worker 完整状态、结果、待审批交互 |

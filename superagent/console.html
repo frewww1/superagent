@@ -383,7 +383,7 @@ const sum=(o,keys)=>keys.reduce((s,k)=>s+(o[k]||0),0);
 const fmt=(t,long=false)=>t?String(t).replace('T',' ').slice(long?0:5,long?19:16):'—';
 const shortId=v=>String(v||'').length>15?String(v).slice(0,10)+'…':v||'—';
 const keyText=(obj,k)=>Object.hasOwn(obj,k)?obj[k]:k||'—';
-const labels={waiting_human:'待人工',working:'处理中',ready:'待派发',open:'新建',blocked:'已阻塞',done:'已完成',completed:'已完成',stopped:'已停止',cancelled:'已取消',failed:'失败',idle:'空闲',starting:'启动中',running:'执行中',needs_attention:'待处理',delivered:'已投递',waiting:'等待子任务',uncertain:'待核对',pending:'待投递',queued:'排队中',auto:'自动',confirm:'待确认',manual:'手动',sent:'已送达',waking:'唤醒中',paused:'暂停唤醒',registered:'已登记',unbound:'待建会话',processing:'处理中',direct:'直接恢复',owner:'原窗口队列',task:'委托',result:'回执',feishu:'飞书',meegle:'Meegle',superagent:'SuperAgent',worker_completed:'Worker 完成',worker_failed:'Worker 失败',worker_stopped:'Worker 停止',ticket_attention:'工单待处理',ticket_input:'工单补充输入',interaction_request:'请求交互',routing_request:'话题待路由',worker_stalled:'Worker 停滞'};
+const labels={waiting_human:'待人工',working:'处理中',ready:'待派发',open:'新建',blocked:'已阻塞',done:'已完成',completed:'已完成',stopped:'已停止',cancelled:'已取消',failed:'失败',idle:'空闲',starting:'启动中',running:'执行中',needs_attention:'待处理',delivered:'已投递',waiting:'等待子任务',uncertain:'待核对',pending:'待投递',queued:'排队中',auto:'自动',confirm:'待确认',manual:'手动',sent:'已送达',waking:'唤醒中',paused:'暂停唤醒',registered:'已登记',unbound:'待建会话',processing:'处理中',direct:'直接恢复',owner:'原窗口队列',task:'委托',result:'回执',wake:'自唤醒',feishu:'飞书',meegle:'Meegle',superagent:'SuperAgent',worker_completed:'Worker 完成',worker_failed:'Worker 失败',worker_stopped:'Worker 停止',ticket_attention:'工单待处理',ticket_input:'工单补充输入',interaction_request:'请求交互',routing_request:'话题待路由',worker_stalled:'Worker 停滞'};
 const runtimeNames={buddycn:'CodeBuddy IDE',codebuddy:'CodeBuddy CLI',dsh:'DSH',codex:'Codex',acp:'其他 ACP'};
 const label=k=>keyText(labels,k),runtime=k=>keyText(runtimeNames,k);
 function color(s){return ['waiting_human','waiting','needs_attention','queued','pending','ready','open'].includes(s)?'amber':['failed','uncertain','blocked'].includes(s)?'red':['running','working','waking','starting','processing'].includes(s)?'blue':['done','completed','sent','delivered','registered'].includes(s)?'brand':'sub'}
@@ -486,10 +486,10 @@ function rail(r){
   const info={buddycn:['code','blue'],codebuddy:['terminal','brand'],codex:['command','accent'],dsh:['diamond','amber']};
   const rows=r.runtimes.map(rt=>{
     const [glyph,c]=info[rt.name]||['layers','sub'];
-    const transport=rt.transport==='acp'?'ACP':rt.transport==='app-server'?'App Server':'CLI 队列';
+    const transport=({acp:'ACP','app-server':'App Server',queue:'CLI 队列',cli:'CLI',stdio:'JSON stdio',http:'HTTP'})[rt.transport] || '未知';
     return `<div class="runtime"><span class="symbol" style="--c:var(--${c})">${icon(glyph)}</span>
       <span class="grow"><strong>${esc(runtime(rt.name))}</strong>
-      <small>${transport} · ${rt.configured?'已配置':rt.name==='acp'?'自定义':'内置'}</small></span>
+      <small>${transport} · ${rt.configured?'已配置':rt.name==='acp'?'自定义':'未配置'}</small></span>
       <b class="${rt.count?'':'zero'}">${rt.count}</b></div>`;
   }).join('');
   const counts=Object.entries(data.summary.business.workers).filter(([,n])=>n);

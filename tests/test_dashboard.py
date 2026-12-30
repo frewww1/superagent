@@ -1,5 +1,6 @@
 """Two-layer dashboard contracts use a local service with no coordinator or adapters."""
 import json
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -16,6 +17,8 @@ from superagent.service import SuperagentService
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    (tmp_path / "agent_runtimes.json").write_text(json.dumps({
+        key: {"argv": [sys.executable]} for key in ("dsh", "codebuddy", "codex")}))
     svc = SuperagentService(Config(data_dir=str(tmp_path), cwd=str(tmp_path), port=0,
                                    feishu_adapter_enabled=False, meegle_adapter_enabled=False,
                                    dispatcher_enabled=False, topic_agent_enabled=False,

@@ -25,6 +25,7 @@ from mcp.server.fastmcp import FastMCP
 
 from .autostart import ensure_service
 from .peer_mcp import with_notification
+from .relay_identity import agent_call
 
 BASE_URL = os.environ.get("SUPERAGENT_URL", "http://127.0.0.1:8765").rstrip("/")
 DEFAULT_SUPER_ID = os.environ.get("SUPERAGENT_ID", "").strip()
@@ -41,6 +42,7 @@ mcp = FastMCP(
         "管理后台 worker 会话（spawn/continue/stop/adopt/list/get）、"
         "查看最近会话及内容（list_recent_sessions/get_session_detail）、"
         "读取事件与审批挂起。收到 [Superagent event digest] 时据此决定继续/停止/忽略。"
+        "list_agents 的 targets 列出可选目标。schedule_agent_wake 可安排当前会话单次或周期自唤醒。"
         "send_agent_task 异步派发。排队后可结束本轮，无需轮询。任务完成或确定失败后自动回传并尝试唤醒 source_id。"
         "收到 [Agent task] 或 [Agent result] 摘要后按 ID 用 agent_inbox 查收。"
         "收到 [Agent Relay task] 或 [Agent Relay result] 直接返回答复，无需确认。"
@@ -495,7 +497,8 @@ def noop(reason: str = "") -> str:
 
 
 def _agent_call(action: str, data: dict) -> str:
-    response = _request("POST", "/api/agents/" + action, data)
+    response = agent_call(lambda op, payload: _request("POST", "/api/agents/" + op, payload),
+                          action, data)
     if action == "send":
         response = with_notification(response)
     return json.dumps(response, ensure_ascii=False)
@@ -521,14 +524,35 @@ def get_agent_dashboard() -> str:
 
 @mcp.tool()
 def list_agents() -> str:
-    """List registered peers and managed super/worker IDs, including their workspaces."""
+    """查看 targets 选择 target_id。new:运行时按需新建，agent:运行时:名称选择具名 Agent，
+    已登记的会话 ID 可续用。agents 为地址簿，可能包含暂停或已结束的托管会话。"""
     return _agent_call("list", {})
+
+
+@mcp.tool()
+def schedule_agent_wake(task: str, request_id: str, at: str = "", delay_seconds: int | None = None,
+                        interval_seconds: int | None = None) -> str:
+    """只为当前会话安排自唤醒。指定带时区 ISO 时间 at 或延迟 delay_seconds，二选一。
+    加 interval_seconds 周期执行，只填间隔则首次在一个间隔后。重试复用 request_id。"""
+    return _agent_call("schedule", locals())
+
+
+@mcp.tool()
+def list_agent_wakes(include_inactive: bool = False) -> str:
+    """查看本会话的计划和排队中的唤醒。include_inactive 也返回已触发和取消的计划。"""
+    return _agent_call("wakes", locals())
+
+
+@mcp.tool()
+def cancel_agent_wake(wake_id: str) -> str:
+    """取消本会话指定计划，已提交的回合不受影响。"""
+    return _agent_call("cancel", locals())
 
 
 @mcp.tool()
 def send_agent_task(source_id: str, target_id: str, task: str, request_id: str,
                     parent_id: str = "") -> str:
-    """异步派发已授权任务。source_id 必须是自己的可接收会话，target_id 是执行方。
+    """异步派发已授权任务。source_id 用自己的地址或 self（宿主绑定），target_id 从 list_agents 的 targets 选择。
     每个新任务用唯一 request_id，重试原任务复用它。转派时 parent_id 填当前任务的 message_id。
     先看 message.status 和 notification。queued 仅表示排队，记下 message_id 即可结束本轮，无需轮询。
     任务完成或确定失败后，服务自动向 source_id 回传 result 并尝试唤醒，reply_for 关联原任务。

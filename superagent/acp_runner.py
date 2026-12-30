@@ -557,6 +557,8 @@ def run_turn(
                               and (opt.get("id") or opt.get("configId")) != "mode"]
         config_result = _apply_config(client, conv_id, config_options, model, agent)
 
+        if preserve_mode and agent and not config_result.get("agent_applied"):
+            raise AcpError("configured ACP agent unavailable")
         if before_prompt is not None:
             before_prompt(conv_id)
         state["emitting"] = True
