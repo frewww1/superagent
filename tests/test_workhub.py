@@ -251,8 +251,8 @@ def test_topic_deadline_and_reload_only_missing_session(setup_service, monkeypat
     assert [c["conversation_id"] for c in calls] == ["lost", None]
     assert svc._TOPIC_AGENT_RULES in calls[1]["prompt"]
     assert svc.store.get_adapter_state("topic_agent", "session")["conversation_id"] == "fresh"
-    assert not svc.flush_topic_handoffs("s-1", now=base + 59)["handed"]
-    assert svc.flush_topic_handoffs("s-1", now=base + 60)["handed"] == 1
+    assert not svc.flush_topic_handoffs("s-1", now=base + 119)["handed"]
+    assert svc.flush_topic_handoffs("s-1", now=base + 120)["handed"] == 1
     with pytest.raises(AcpError, match="timed out"):
         svc._run_topic_agent("s-1", [msg], [])
     assert len(calls) == 3

@@ -147,11 +147,11 @@ AGENTS.md / overview.md / README.md
 
 ### 4.3 Topic 话题管理
 
-飞书适配器默认每 10 秒执行一轮 `poll_once`：
+飞书适配器默认每 60 秒执行一轮 `poll_once`：
 
 1. `larkbridge events --since --limit --json` 分页取事件（游标 `adapter_state feishu/cursor:events`，重叠 `feishu_adapter_overlap_sec` 2s 防漏）。
 2. `_normalize_item` 过滤：删除/系统消息、忽略名字（默认 workhub/系统消息/机器人/bot/robot）、outbound echo；`is_self=true` 保留但 **trigger 清空**（仅当 `ignore_self=false` 才给 dm/self_at）；非 self 按 `dm → at_me → urgent` 赋 trigger；`urgent` 含关键字/发送人/群名配置。
-3. 消息进入 `topic_batch` 缓冲（默认 batch_size=20 或 max_wait=20s，或含紧急立即触发）→ `process_topic_messages`。
+3. 消息进入 `topic_batch` 缓冲（默认 batch_size=20 或 max_wait=120s，或含紧急立即触发）→ `process_topic_messages`。
 4. `process_topic_messages`：
    - 去重：`topic_seen`（已处理消息跳过）；
    - 显式锚点：`thread_id` / `reply_to_id` 命中已有话题直接 merge；
@@ -160,7 +160,7 @@ AGENTS.md / overview.md / README.md
    - **self 护栏**：`is_self` 消息的 `new` 决策强制降级 `ignore`；其他消息若 merge 到 `pending:<self_id>`，把该消息升为 new 锚点；`_fallback_topic_decisions` 中 self 可 merge 到已有话题但绝不 new；
    - `new` 合并同批 `pending:` merge 成员与 `backfill_message_ids`（只能从同会话 `topic_recent_messages` unassigned 里选），创建 topic + topic_messages；`merge` 追加到已有话题；其余 `ignore` 标 seen 保留在 recent unassigned 供后续 backfill；
    - 记录 `_record_recent_messages`（topic_backfill 开启时所有批次消息 unassigned；被 new/merge 的 claim 为 assigned）。
-5. `flush_topic_handoffs`：对每个 topic 取 undispatched 消息；含紧急或静默 ≥ `adapter_aggregate_window_sec`（默认 60s）时打包 `_topic_bundle_from_topic`（topic/messages/channel_ref/reply_target/chat 信息）→ `submit_closed_topics`；消息标 dispatched、topic 标 handed。
+5. `flush_topic_handoffs`：对每个 topic 取 undispatched 消息；含紧急或静默 ≥ `adapter_aggregate_window_sec`（默认 120s）时打包 `_topic_bundle_from_topic`（topic/messages/channel_ref/reply_target/chat 信息）→ `submit_closed_topics`；消息标 dispatched、topic 标 handed。
 6. `submit_closed_topics`（确定性 ingest + 路由）：
    - 每条消息调用 `handle_source_message(..., emit_events=False, defer_dispatch=True)` 入库 thread；
    - 若 thread 订阅的 **未关闭** 单工单 → 路由为该工单 input（defer 窗口）；
@@ -235,7 +235,7 @@ AGENTS.md / overview.md / README.md
 larkbridge 新消息（DM/群）
   → FeishuWorkHubAdapter._normalize_item（过滤/trigger/batch）
   → process_topic_messages（Topic Agent merge/new/ignore；self 护栏）
-  → 静默 60 秒/紧急 → flush_topic_handoffs → submit_closed_topics
+  → 静默 120 秒/紧急 → flush_topic_handoffs → submit_closed_topics
   → thread + needs_routing → routing_request 事件
   → Coordinator 唤醒主 Superagent（digest event# id, thread id）
   → 主 Superagent get_thread → route_thread_message(new_ticket={kind:question, workflow:"", dispatch_policy:"auto"})

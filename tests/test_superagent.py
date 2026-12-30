@@ -2201,19 +2201,19 @@ def test_adapter_poll_and_urgent_config_defaults(monkeypatch):
     for key in keys:
         monkeypatch.delenv(key, raising=False)
     defaults = Config()
-    assert defaults.feishu_adapter_poll_interval_sec == 10.0
+    assert defaults.feishu_adapter_poll_interval_sec == 60.0
     assert defaults.meegle_adapter_poll_interval_sec == 300.0
-    assert defaults.adapter_aggregate_window_sec == 60.0
-    assert defaults.feishu_topic_batch_max_wait_sec == 20.0
+    assert defaults.adapter_aggregate_window_sec == 120.0
+    assert defaults.feishu_topic_batch_max_wait_sec == 120.0
     assert defaults.workhub_cards_enabled
     assert defaults.urgent_senders == ""
     assert defaults.urgent_chat_patterns == ""
     assert defaults.urgent_text_patterns == "P0-,【紧急】,【P0】,紧急求助,线上故障"
     cfg = Config.from_env()
-    assert cfg.feishu_adapter_poll_interval_sec == 10.0
+    assert cfg.feishu_adapter_poll_interval_sec == 60.0
     assert cfg.meegle_adapter_poll_interval_sec == 300.0
-    assert cfg.adapter_aggregate_window_sec == 60.0
-    assert cfg.feishu_topic_batch_max_wait_sec == 20.0
+    assert cfg.adapter_aggregate_window_sec == 120.0
+    assert cfg.feishu_topic_batch_max_wait_sec == 120.0
     assert cfg.workhub_cards_enabled
     assert cfg.urgent_senders == ""
     assert cfg.urgent_chat_patterns == ""
@@ -2222,7 +2222,7 @@ def test_adapter_poll_and_urgent_config_defaults(monkeypatch):
     monkeypatch.setenv("SUPERAGENT_WORKHUB_CARDS", "0")
     monkeypatch.setenv("SUPERAGENT_FEISHU_POLL_INTERVAL_SEC", "12")
     monkeypatch.setenv("SUPERAGENT_MEEGLE_POLL_INTERVAL_SEC", "34")
-    monkeypatch.setenv("SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC", "120")
+    monkeypatch.setenv("SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC", "90")
     monkeypatch.setenv("SUPERAGENT_ADAPTER_URGENT_SENDERS", "Ops,Arks平台")
     monkeypatch.setenv("SUPERAGENT_ADAPTER_URGENT_CHATS", "告警群,值班")
     monkeypatch.setenv("SUPERAGENT_ADAPTER_URGENT_KEYWORDS", "P2-,紧急")
@@ -2231,7 +2231,7 @@ def test_adapter_poll_and_urgent_config_defaults(monkeypatch):
     assert cfg2.feishu_topic_batch_max_wait_sec == 8.0
     assert not cfg2.workhub_cards_enabled
     assert cfg2.meegle_adapter_poll_interval_sec == 34.0
-    assert cfg2.adapter_aggregate_window_sec == 120.0
+    assert cfg2.adapter_aggregate_window_sec == 90.0
     assert cfg2.urgent_senders == "Ops,Arks平台"
     assert cfg2.urgent_chat_patterns == "告警群,值班"
     assert cfg2.urgent_text_patterns == "P2-,紧急"

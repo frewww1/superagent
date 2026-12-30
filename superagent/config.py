@@ -108,8 +108,8 @@ class Config:
     outbound_echo_ttl_sec: float = 600.0
     feishu_adapter_enabled: bool = True
     workhub_cards_enabled: bool = True
-    feishu_adapter_poll_interval_sec: float = 10.0
-    adapter_aggregate_window_sec: float = 60.0
+    feishu_adapter_poll_interval_sec: float = 60.0
+    adapter_aggregate_window_sec: float = 120.0
     urgent_senders: str = ""
     urgent_chat_patterns: str = ""
     urgent_text_patterns: str = "P0-,【紧急】,【P0】,紧急求助,线上故障"
@@ -117,7 +117,7 @@ class Config:
     feishu_adapter_overlap_sec: float = 2.0
     feishu_adapter_dm_session_idle_sec: float = 1800.0
     feishu_topic_batch_size: int = 20
-    feishu_topic_batch_max_wait_sec: float = 20.0
+    feishu_topic_batch_max_wait_sec: float = 120.0
     feishu_adapter_chat_refresh_sec: float = 600.0
     feishu_adapter_cli: str = "larkbridge"
     feishu_adapter_super_id: str = ""

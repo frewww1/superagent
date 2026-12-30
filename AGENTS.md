@@ -130,7 +130,7 @@ larkbridge 飞书事件
   → 批次缓冲 topic_batch（普通消息按 batch_size 或 max_wait；紧急立即）
   → process_topic_messages：Topic Agent 判定 merge/new/ignore + 回溯上下文；
     确定性护栏：is_self 消息不可作 new 锚点/触发回复，仅可 merge/backfill/ignore
-  → 话题静默满 aggregate_window（默认 60s）或含紧急 → flush_topic_handoffs
+  → 话题静默满 aggregate_window（默认 120s）或含紧急 → flush_topic_handoffs
   → submit_closed_topics：消息入库到 thread，已订阅且未关闭的单工单确定性追加输入；
     其余消息 needs_routing → 发 routing_request 事件
   → 主 Superagent：get_thread → route_thread_message(已有工单/新建工单) → 路由完成
@@ -255,10 +255,10 @@ python -m pytest tests -q          # 全量通过
 | 恢复 | `SUPERAGENT_RECOVERY` 等 | `1` | 启动恢复/轮询 |
 | 派发 | `SUPERAGENT_DISPATCHER` / `_POLL_INTERVAL_SEC` / `_MAX_CONCURRENCY` / `SUPERAGENT_WORKER_SPAWN_RETRIES` / `_WORKER_SPAWN_RETRY_BACKOFF_SEC` | `1` / `2.0` / `0` / `1` / `1.5` | 工单派发循环与 spawn 瞬态失败退避重试 |
 | 路由/openspec | `SUPERAGENT_ROUTER_SKILL` / `SUPERAGENT_AGENT` / `SUPERAGENT_REVIEW_WORKFLOW` / `SUPERAGENT_OPENSPEC_CHANGES_DIR` | `superagent-router` / `superagent` / `sgr-review` / 空 | 技能名、agent md 名、评审工作流、变更目录 |
-| Topic | `SUPERAGENT_TOPIC_AGENT` / `_MAX_BATCH` / `SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC` / `SUPERAGENT_TOPIC_CANDIDATE_*` / `SUPERAGENT_TOPIC_MAX_PENDING` / `SUPERAGENT_TOPIC_CLEANUP_INTERVAL_SEC` / `SUPERAGENT_TOPIC_RESOLVED_RETENTION_SEC` / `SUPERAGENT_TOPIC_BACKFILL_*` | 开启 / 30 / 300s / … / 500 / 3600 / 86400 / 开启 | 话题归属、静默交接、清理与回溯 |
+| Topic | `SUPERAGENT_TOPIC_AGENT` / `_MAX_BATCH` / `SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC` / `SUPERAGENT_TOPIC_CANDIDATE_*` / `SUPERAGENT_TOPIC_MAX_PENDING` / `SUPERAGENT_TOPIC_CLEANUP_INTERVAL_SEC` / `SUPERAGENT_TOPIC_RESOLVED_RETENTION_SEC` / `SUPERAGENT_TOPIC_BACKFILL_*` | 开启 / 30 / 120s / … / 500 / 3600 / 86400 / 开启 | 话题归属、静默交接、清理与回溯 |
 | 外发 | `SUPERAGENT_OUTBOUND` / `_POLL_INTERVAL_SEC` / `SUPERAGENT_FEISHU_SEND_CLI` / `SUPERAGENT_OWNER_FEISHU_OPEN_ID` / `_OWNER_FEISHU_CHAT_ID` / `_MAX_ATTEMPTS` / `_ECHO_TTL_SEC` | `1` / 2.0 / `larkcli-plus` / 空 / 空 / 5 / 600 | 工单 outbound 发送与目标解析 |
-| 工单确认卡 | `SUPERAGENT_WORKHUB_CARDS` / `SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC` | `1` / `60` | 新飞书 confirm 工单由 WorkHub 私聊确认，话题静默秒数 |
-| 飞书适配器 | `SUPERAGENT_FEISHU_ADAPTER` / `_POLL_INTERVAL_SEC` / `SUPERAGENT_FEISHU_CLI` / `SUPERAGENT_FEISHU_INITIAL_LOOKBACK_SEC` / `_OVERLAP_SEC` / `_TOPIC_BATCH_SIZE` / `_TOPIC_BATCH_MAX_WAIT_SEC` / `_IGNORE_SELF` / `_IGNORE_NAMES` / `SUPERAGENT_ADAPTER_URGENT_*` | `1` / 10 / `larkbridge` / 600 / 2 / 20 / 20 / `1` / `workhub` / P0 等 | 取数、过滤、批次、紧急规则 |
+| 工单确认卡 | `SUPERAGENT_WORKHUB_CARDS` | `1` | 新飞书 confirm 工单由 WorkHub 私聊确认 |
+| 飞书适配器 | `SUPERAGENT_FEISHU_ADAPTER` / `_POLL_INTERVAL_SEC` / `SUPERAGENT_FEISHU_CLI` / `SUPERAGENT_FEISHU_INITIAL_LOOKBACK_SEC` / `_OVERLAP_SEC` / `_TOPIC_BATCH_SIZE` / `_TOPIC_BATCH_MAX_WAIT_SEC` / `_IGNORE_SELF` / `_IGNORE_NAMES` / `SUPERAGENT_ADAPTER_URGENT_*` | `1` / 60 / `larkbridge` / 600 / 2 / 20 / 120 / `1` / `workhub` / P0 等 | 取数、过滤、批次、紧急规则 |
 | Meegle 适配器 | `SUPERAGENT_MEEGLE_ADAPTER` / `_POLL_INTERVAL_SEC` / `SUPERAGENT_MEEGLE_CLI` / `_ACTION` / `_TODO_SCOPE` / `_MAX_PAGES` / `_NOTIFY_EXISTING` | `1` / 300 / `meegle` / `todo` / `all` / 10 / `0` | 待办变更 → 话题/工单事件 |
 | 启动 | `SUPERAGENT_AUTO_START` / `SUPERAGENT_URL` | `1` / `http://127.0.0.1:8765` | MCP/CLI 自动拉起服务 |
 
