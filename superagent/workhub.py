@@ -17,8 +17,11 @@ _PREFIX = "/api/link-agent/agent-dispatch"
 _CARD_TITLE = "【AI回复】Superagent · 工单待确认"
 
 
+_REVIEW_TITLE = "【AI回复】Superagent · 子任务待决策"
+
+
 def is_confirmation_card(text: str) -> bool:
-    return _CARD_TITLE in text
+    return _CARD_TITLE in text or _REVIEW_TITLE in text
 
 
 class DeliveryUnknown(Exception):
@@ -83,6 +86,67 @@ def _card(ticket: dict, action: dict) -> dict:
     }
 
 
+def _review_options(row):
+    if row["kind"] == "permission":
+        return [("仅本次允许", "allow", None), ("拒绝", "deny", None)]
+    props = row["details"]["schema"].get("properties") or {}
+    options = []
+    if len(props) == 1:
+        key, field = next(iter(props.items()))
+        values = field.get("enum") or ([True, False] if field.get("type") == "boolean" else [])
+        if 0 < len(values) <= 8 and all(len(str(v)) <= 60 for v in values):
+            options = [(str(v), "answer", {key: v}) for v in values]
+    return options + [("拒绝回答", "deny", None)]
+
+
+def _review_card(row):
+    details = row["details"]
+    options = _review_options(row)
+    fields = [f"子任务 {row['task_id']} · {row['child_id']}", details["title"]]
+    if details.get("operation"):
+        fields.append(details["operation"])
+    if row["kind"] == "elicitation" and len(options) == 1:
+        props = details["schema"].get("properties") or {}
+        fields.append("请在其他答案中输入" + ("回答" if len(props) == 1 else " JSON 对象"))
+        fields.append(json.dumps(props, ensure_ascii=False))
+    question = "\n".join(fields)
+    if len(question) > 3000:
+        raise ValueError("request too long for a review card")
+    return {"title": _REVIEW_TITLE, "text": question, "kind": "ask", "fresh": True,
+            "ask": {"tool_call_id": "relay:" + row["interaction_id"], "questions": [{
+                "header": "子任务审批" if row["kind"] == "permission" else "子任务提问",
+                "question": question, "multiSelect": False,
+                "options": [{"label": label, "description": "", "hasPreview": False}
+                            for label, _, _ in options]}]}}
+
+
+def review_choice(row, payload):
+    answers = payload.get("answers")
+    if (payload.get("cancel") or not isinstance(answers, list) or len(answers) != 1
+            or not isinstance(answers[0], dict)):
+        raise ValueError("no single decision")
+    answer = answers[0]
+    if type(answer.get("questionIndex")) is not int or answer["questionIndex"] != 0:
+        raise ValueError("wrong question")
+    indexes = answer.get("optionIndexes", [])
+    options = _review_options(row)
+    if answer.get("text"):
+        if indexes != [] or row["kind"] != "elicitation" or not isinstance(answer["text"], str):
+            raise ValueError("unexpected text")
+        props = row["details"]["schema"].get("properties") or {}
+        value = answer["text"].strip()
+        if not value:
+            raise ValueError("empty answer")
+        if len(props) == 1:
+            key, field = next(iter(props.items()))
+            return "answer", {key: value if field.get("type", "string") == "string" else json.loads(value)}
+        return "answer", json.loads(value)
+    if (not isinstance(indexes, list) or len(indexes) != 1 or type(indexes[0]) is not int
+            or not 0 <= indexes[0] < len(options)):
+        raise ValueError("invalid choice")
+    return options[indexes[0]][1:]
+
+
 class WorkHubCards:
     """与 outbox 共用单个轮询线程。首次发卡时注册，服务重启后沿用原席位。"""
 
@@ -116,8 +180,13 @@ class WorkHubCards:
         self.heartbeat_at = time.monotonic() + 30
 
     def send(self, ticket: dict, action: dict) -> dict:
+        return self._send(_card(ticket, action))
+
+    def send_review(self, row):
+        return self._send(_review_card(row))
+
+    def _send(self, body):
         self._register()
-        body = _card(ticket, action)
         try:
             data = _request(f"/seat/{self.seat_id}/notify", body, timeout=25.0)
         except (OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
@@ -157,7 +226,8 @@ class WorkHubCards:
     def _answer(self, payload, seq, apply_answer):
         if not isinstance(payload, dict) or not isinstance(payload.get("tool_call_id"), str):
             return
-        message_id, code = apply_answer(payload["tool_call_id"], _choice(payload), seq)
+        call_id = payload["tool_call_id"]
+        message_id, code = apply_answer(call_id, payload if call_id.startswith("relay:") else _choice(payload), seq)
         if not message_id:
             return
         # 决策已经落库。原卡被撤回等原因导致回写失败时，不能堵住其他工单的答案。
@@ -167,8 +237,8 @@ class WorkHubCards:
             logger.warning("WorkHub 原卡回写失败 seq=%s：%s", seq, exc)
 
     def _report(self, message_id: str, code: str):
-        reasons = {"invalid_answer": "请仅选择一个工单选项，未执行任何操作",
-                   "not_found": "工单状态已变化，本次选择未生效"}
+        reasons = {"invalid_answer": "请核对原问题和选项，未执行任何操作",
+                   "not_found": "请求状态已变化，本次选择未生效"}
         self._seat("notify", {
             "kind": "ask_result", "message_id": message_id,
             "ask_result": {"ok": not code, "code": code, "reason": reasons.get(code, "")},

@@ -2,8 +2,9 @@
 import json
 import os
 import sqlite3
-import uuid
 import threading
+import time
+import uuid
 from datetime import datetime
 from typing import Any, Optional
 
@@ -187,6 +188,26 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, request_id)
 );
+CREATE TABLE IF NOT EXISTS agent_interactions (
+    interaction_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES agent_messages(message_id),
+    child_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    details TEXT NOT NULL,
+    reviewer_id TEXT,
+    route_id TEXT,
+    notice_id TEXT,
+    state TEXT NOT NULL DEFAULT 'pending',
+    decision TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT 'null',
+    provider_id TEXT NOT NULL DEFAULT '',
+    answer_seq INTEGER,
+    deadline REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(task_id,request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_interactions ON agent_interactions(state,reviewer_id);
 CREATE TABLE IF NOT EXISTS agent_wakes (
     wake_id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -319,7 +340,8 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_SCHEMA)
-        for table, column in (("agent_messages", "wake_id"), ("agent_endpoints", "profile")):
+        for table, column in (("agent_messages", "wake_id"), ("agent_messages", "interaction_id"), ("agent_messages", "progress_for"),
+                              ("agent_endpoints", "profile")):
             if column not in {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
@@ -1635,6 +1657,118 @@ class Store:
             ).rowcount:
                 raise ValueError("unexpected ACP session change")
 
+    # ---- Relay 交互与原回合绑定，通知与交互状态在同一事务提交 ----
+    @staticmethod
+    def _interaction(row):
+        if row is None:
+            return None
+        return dict(row, details=json.loads(row["details"]), content=json.loads(row["content"]))
+
+    def interaction(self, iid):
+        with self._lock:
+            return self._interaction(self._conn.execute(
+                "SELECT * FROM agent_interactions WHERE interaction_id=?", (iid,)).fetchone())
+
+    def pending_reviews(self, aid):
+        with self._lock:
+            return [self._interaction(r) for r in self._conn.execute(
+                "SELECT * FROM agent_interactions WHERE reviewer_id=? AND state NOT IN ('resolved','expired') "
+                "ORDER BY rowid", (aid,))]
+
+    def _notice(self, iid, route):
+        row = self.interaction(iid)
+        target = route["source_id"]
+        if target == row["child_id"] or route["kind"] != "task" or route["status"] not in (
+                "running", "waiting", "delivered"):
+            raise ValueError("no active parent task")
+        body = json.dumps(dict(interaction_id=iid, task_id=row["task_id"], kind=row["kind"],
+                               details=row["details"]), ensure_ascii=False)
+        notice = self._insert_message(row["child_id"], target, body, interaction=iid)
+        self._conn.execute("UPDATE agent_interactions SET reviewer_id=?,route_id=?,notice_id=? "
+                           "WHERE interaction_id=?", (target, route["message_id"], notice["message_id"], iid))
+        return self.interaction(iid)
+
+    def open_review(self, task_id, child_id, request, kind, details, deadline):
+        with self._lock, self._conn:
+            task = self.agent_message(task_id)
+            if (not task or task["target_id"] != child_id or task["kind"] != "task"
+                    or task["status"] not in ("running", "delivered")):
+                raise ValueError("an active delegated task is required")
+            old = self._interaction(self._conn.execute(
+                "SELECT * FROM agent_interactions WHERE task_id=? AND request_id=?",
+                (task_id, request)).fetchone())
+            if old:
+                if old["kind"] != kind or old["details"] != details:
+                    raise ValueError("request_id already used for another interaction")
+                return old
+            iid = "i-" + uuid.uuid4().hex
+            self._conn.execute(
+                "INSERT INTO agent_interactions(interaction_id,task_id,child_id,request_id,kind,details,"
+                "deadline,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (iid, task_id, child_id, request, kind, json.dumps(details), deadline, _now()))
+            return self._notice(iid, task)
+
+    def _retire_notice(self, notice_id):
+        self._conn.execute("UPDATE agent_messages SET status='done',updated_at=? WHERE message_id=? "
+                           "AND status IN ('queued','delivered') AND interaction_id IS NOT NULL",
+                           (_now(), notice_id))
+
+    def decide_review(self, row, decision, content, *, seq=None):
+        iid = row["interaction_id"]
+        with self._lock, self._conn:
+            live = self.interaction(iid)
+            if (not live or live["notice_id"] != row["notice_id"] or live["reviewer_id"] != row["reviewer_id"]
+                    or live["state"] != ("sent" if seq is not None else "pending")
+                    or self.agent_message(live["task_id"])["status"] not in ("running", "delivered")
+                    or (live["deadline"] and live["deadline"] <= time.time())):
+                raise ValueError("interaction no longer pending")
+            self._retire_notice(live["notice_id"])
+            if decision == "escalate":
+                route = self.agent_message(live["route_id"])
+                parent = self.agent_message(route["parent_id"])
+                if not parent or parent["target_id"] != live["reviewer_id"]:
+                    raise ValueError("no higher parent; use ask_user for a user decision")
+                return self._notice(iid, parent)
+            if decision == "ask_user":
+                self._conn.execute("UPDATE agent_interactions SET state='card_queued' WHERE interaction_id=?",
+                                   (iid,))
+            else:
+                self._conn.execute(
+                    "UPDATE agent_interactions SET state='resolved',decision=?,content=?,answer_seq=? "
+                    "WHERE interaction_id=?", (decision, json.dumps(content), seq, iid))
+            return self.interaction(iid)
+
+    def claim_review_card(self):
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT i.interaction_id FROM agent_interactions i JOIN agent_messages m "
+                "ON m.message_id=i.task_id WHERE i.state='card_queued' AND (i.deadline=0 OR i.deadline>?) "
+                "AND m.status IN ('running','delivered') ORDER BY i.rowid LIMIT 1", (time.time(),)).fetchone()
+            if row and self._conn.execute("UPDATE agent_interactions SET state='sending' "
+                                         "WHERE interaction_id=? AND state='card_queued'", (row[0],)).rowcount:
+                return self.interaction(row[0])
+
+    def sent_review_card(self, iid, state, provider_id=""):
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE agent_interactions SET state=?,provider_id=? "
+                               "WHERE interaction_id=? AND state='sending'", (state, provider_id, iid))
+
+    def _expire_reviews(self, clause, args=()):
+        rows = self._conn.execute(
+            "SELECT interaction_id,notice_id FROM agent_interactions WHERE state NOT IN ('resolved','expired') "
+            "AND (" + clause + ")", args).fetchall()
+        for iid, notice in rows:
+            self._conn.execute("UPDATE agent_interactions SET state='expired' WHERE interaction_id=?", (iid,))
+            self._retire_notice(notice)
+
+    def expire_reviews(self, now):
+        with self._lock, self._conn:
+            self._expire_reviews("deadline>0 AND deadline<=?", (now,))
+
+    def close_reviews(self, task_id):
+        with self._lock, self._conn:
+            self._expire_reviews("task_id=?", (task_id,))
+
     def schedule_wake(self, aid, request, task, schedule, interval, first, now):
         with self._lock, self._conn:
             old = self._conn.execute("SELECT * FROM agent_wakes WHERE agent_id=? AND request_id=?",
@@ -1703,6 +1837,10 @@ class Store:
     @staticmethod
     def _mail(row):
         # 保留旧库 task/result 的 CHECK 约束，带 wake_id 的自投递在读出时区分。
+        if row["progress_for"]:
+            return dict(row, kind="progress")
+        if row["interaction_id"]:
+            return dict(row, kind="interaction_request")
         return dict(row, kind="wake") if row["wake_id"] else dict(row)
 
     def agent_message(self, message_id):
@@ -1719,15 +1857,32 @@ class Store:
                 (agent_id, after, message_id, message_id))
             return [self._mail(r) for r in rows]
 
-    def _insert_message(self, source, target, body, *, request=None, parent=None, reply=None, wake=None):
+    def _insert_message(self, source, target, body, *, request=None, parent=None, reply=None, wake=None, interaction=None, progress=None):
         mid = "m-" + uuid.uuid4().hex
         now = _now()
         self._conn.execute(
             "INSERT INTO agent_messages(message_id,source_id,target_id,kind,body,"
-            "request_id,parent_id,reply_for,created_at,updated_at,wake_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "request_id,parent_id,reply_for,created_at,updated_at,wake_id,interaction_id,progress_for) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (mid, source, target, "result" if reply else "task", body,
-             request, parent, reply, now, now, wake))
+             request, parent, reply, now, now, wake, interaction, progress))
         return self.agent_message(mid)
+
+    def report_progress(self, child, mid, request, body):
+        with self._lock, self._conn:
+            task = self.agent_message(mid)
+            if (not task or task["kind"] != "task" or task["target_id"] != child
+                    or task["status"] not in ("running", "delivered")):
+                raise ValueError("an active delegated task is required")
+            # 请求键与普通委托隔离，同一子任务重试不重复唤醒父会话。
+            key = f"/progress/{mid}/{request}"
+            prior = self._conn.execute("SELECT * FROM agent_messages WHERE source_id=? AND request_id=?",
+                                       (child, key)).fetchone()
+            if prior:
+                if prior["body"] != body:
+                    raise ValueError("request_id already used for different progress")
+                return self._mail(prior)
+            return self._insert_message(child, task["source_id"], body, request=key, progress=mid)
 
     def enqueue_task(self, source, target, body, request, parent=None, depth=8, provision=None):
         with self._lock, self._conn:
@@ -1826,13 +1981,17 @@ class Store:
                     "FROM agent_endpoints ORDER BY created_at DESC"),
                 "deliveries": rows(
                     "SELECT m.seq,m.message_id AS id,"
-                    "CASE WHEN m.wake_id IS NOT NULL THEN 'wake' ELSE m.kind END AS kind,"
+                    "CASE WHEN m.progress_for IS NOT NULL THEN 'progress' "
+                    "WHEN m.interaction_id IS NOT NULL THEN 'interaction_request' "
+                    "WHEN m.wake_id IS NOT NULL THEN 'wake' ELSE m.kind END AS kind,"
                     "m.source_id,m.target_id,m.status,m.parent_id,"
                     "m.reply_for,m.attempts,m.retry_at,m.created_at,m.updated_at,c.route,c.turn_id "
                     "FROM agent_messages m LEFT JOIN codex_deliveries c ON c.message_id=m.message_id "
                     "ORDER BY m.seq DESC LIMIT 200"),
                 "mail_counts": counts("SELECT status,count(*) FROM agent_messages GROUP BY status"),
-                "mail_kinds": counts("SELECT CASE WHEN wake_id IS NOT NULL THEN 'wake' ELSE kind END,"
+                "mail_kinds": counts("SELECT CASE WHEN progress_for IS NOT NULL THEN 'progress' "
+                                     "WHEN interaction_id IS NOT NULL THEN 'interaction_request' "
+                                     "WHEN wake_id IS NOT NULL THEN 'wake' ELSE kind END,"
                                      "count(*) FROM agent_messages GROUP BY 1"),
                 "events": rows(
                     "SELECT seq,super_id,worker_id,type,created_at,attempts,delivered_at,seen_at "
@@ -1849,6 +2008,7 @@ class Store:
     def recover_messages(self):
         # The external side effect may have happened, even if the process died before commit.
         with self._lock, self._conn:
+            self._expire_reviews("1")
             self._conn.execute("UPDATE agent_messages SET status='uncertain', updated_at=?, "
                                "error='interrupted during delivery; verify before confirming' "
                                "WHERE status='running'", (_now(),))
@@ -1880,6 +2040,10 @@ class Store:
 
     def _settle(self, msg, text, failed):
         mid = msg["message_id"]
+        if msg["kind"] == "task":
+            self._expire_reviews("task_id=?", (mid,))
+        if msg["kind"] == "interaction_request" and failed:
+            self._expire_reviews("notice_id=? AND state='pending'", (mid,))
         if msg["kind"] in ("task", "wake") and not failed:
             outstanding = self._conn.execute(
                 "SELECT 1 FROM agent_messages t LEFT JOIN agent_messages r ON r.reply_for=t.message_id "

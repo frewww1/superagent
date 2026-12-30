@@ -400,6 +400,7 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
         return stats
     if cfg.workhub_cards_enabled:
         service.workhub.poll(service.apply_workhub_answer)
+        service.mail.reviews.process_card()
     now_ts = float(now if now is not None else time.time())
     max_attempts = max(1, int(getattr(cfg, "outbound_max_attempts", 5) or 5))
     store = service.store

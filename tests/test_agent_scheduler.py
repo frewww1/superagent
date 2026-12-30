@@ -270,11 +270,16 @@ def test_worker_keeps_ticket_and_never_auto_grants_peer_permissions(svc, monkeyp
     assert status(svc, m) == "queued"
     db.update_ticket("t-one", status="open")
     svc.start()
+    wait_for(lambda: svc.mail.reviews.pending(a))
+    assert status(svc, m) == "running"
+    review, = svc.mail.reviews.pending(a)
+    svc.mail.reviews.resolve(a, review["interaction_id"], "deny")
     wait_for(lambda: status(svc, m) == "done")
     assert db.get_worker("w-one")["ticket_id"] == "t-one"
     assert events(svc, "permission_result")[0]["optionId"] != "allow"
     assert not events(svc, "set_config")
-    assert svc.mail.inbox(a)[0]["reply_for"] == m["message_id"]
+    assert svc.mail.inbox(a)[0]["kind"] == "interaction_request"
+    assert svc.mail.inbox(a)[1]["reply_for"] == m["message_id"]
 
 
 def test_unknown_delivery_cannot_silently_replay_or_leak(svc, monkeypatch):

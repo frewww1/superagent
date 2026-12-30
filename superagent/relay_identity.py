@@ -1,5 +1,6 @@
 """MCP 与 CLI 从宿主读取自己的地址，计划工具不接受任意收件人。"""
 import os
+import time
 
 
 def current_agent(call):
@@ -28,7 +29,7 @@ def agent_call(call, action, data):
                 if row["runtime"] == "codex" and row["session_id"] == tid:
                     return call("discover", {"agent_id": row["agent_id"]})
         return call("discover", {})
-    if action in ("schedule", "wakes", "cancel", "discover") or (
+    if action in ("schedule", "wakes", "cancel", "discover", "request", "interactions", "resolve", "progress") or (
             action == "send" and data.get("source_id") == "self"):
         owner = current_agent(call)
         if not owner.get("ok"):
@@ -38,5 +39,12 @@ def agent_call(call, action, data):
             if owner["message_id"]:
                 data["parent_id"] = owner["message_id"]
         else:
-            data = dict(data, agent_id=owner["agent_id"], message_id=owner["message_id"])
+            mid = owner["message_id"] or data.get("message_id", "")
+            data = dict(data, agent_id=owner["agent_id"], message_id=mid)
+    if action == "request":
+        while True:
+            response = call(action, data)
+            if not response.get("ok") or response["interaction"]["state"] != "waiting":
+                return response
+            time.sleep(1)
     return call(action, data)

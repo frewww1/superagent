@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-024）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-025）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -55,6 +55,7 @@ superagent/
   service.py     ★协调核心：superagent/worker/ticket/thread/topic/event 生命周期、
                  Topic Agent 调用、Dispatcher 派发、外发动作、恢复、事件摘要与唤醒
   agent_scheduler.py  Agent Relay 定向投递，peer_mcp.py 限定本轮转派
+  relay_interactions.py 子任务审批、提问、逐级转交和 WorkHub 决策
   relay_catalog.py 可信配置与具名 Agent，relay_bridge.py CLI、stdio、HTTP 桥接
   relay_identity.py MCP 与 CLI 的当前会话解析
   codex_runner.py 本地 Codex CLI 任务执行、查询和回投
@@ -121,6 +122,8 @@ http_api / mcp_server / cli / hook
 - 主 Superagent 需要详情时自己调 MCP 工具（`get_ticket` / `get_worker` / `get_thread` / `list_events` / `list_pending_actions` 等）。
 - 创建会话时通过 bootstrap prompt 注入 `superagent.md` 规则并设置 `prompt_injected_at`；正常唤醒只发摘要（`prompt_injected_at` 为空的旧/异常记录首次唤醒会补注规则）。成功唤醒推进 `last_wake_at`，失败释放事件按退避重试。
 - 主 Superagent 处理完事件需 `ack_events`。
+
+R23 / D-025 的 Relay 子任务审批必须对应活动请求和当前审核会话。禁止自动允许、持久授权、使用普通回执作决议或将已转交的审批收回自批。
 
 R22 / D-024 只从服务配置和登记地址发现目标，不扫描历史或接受调用方指定的命令与 URL。自唤醒绑定会话，禁止生成自回执。
 

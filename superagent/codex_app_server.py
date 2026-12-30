@@ -1,6 +1,7 @@
 """Codex App Server over stdio. One connection per delivery, never two writers."""
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
@@ -25,6 +26,45 @@ def _decline(method, params):
     if method == "mcpServer/elicitation/request":
         return {"action": "decline", "content": None, "_meta": None}
     raise CodexProtocolError("interactive request requires the original client")
+
+
+def _review(method, params, ask):
+    if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+                  "item/permissions/requestApproval"):
+        available = params.get("availableDecisions")
+        once = available is None or "accept" in available
+        # 权限配置覆盖整个回合，不能冒充一次工具批准。仍通知父会话。
+        once = once and method != "item/permissions/requestApproval" and not params.get("grantRoot")
+        action = {key: params[key] for key in (
+            "command", "cwd", "itemId", "permissions", "additionalPermissions", "grantRoot",
+            "networkApprovalContext") if params.get(key)}
+        title = method.split("/")[1] + " · " + str(params.get("reason") or "审批请求")
+        decision, _ = ask("permission", title, operation=json.dumps(action, ensure_ascii=False),
+                          can_allow=bool(once))
+        if decision == "allow" and once:
+            return {"decision": "accept"}
+        return _decline(method, params)
+    if method == "mcpServer/elicitation/request" and params.get("mode") == "form":
+        decision, answer = ask("elicitation", params.get("message") or "question",
+                               schema=params.get("requestedSchema"))
+        if decision == "answer":
+            return {"action": "accept", "content": answer, "_meta": None}
+        return _decline(method, params)
+    if method == "item/tool/requestUserInput":
+        fields = {}
+        for q in params.get("questions", []):
+            if q.get("isSecret") or not q.get("id") or q["id"] in fields:
+                return {"answers": {}}
+            field = {"type": "string", "description": q["question"]}
+            if q.get("options") and not q.get("isOther"):
+                field["enum"] = [o["label"] for o in q["options"]]
+            fields[q["id"]] = field
+        if not fields:
+            return {"answers": {}}
+        decision, answer = ask("elicitation", "Codex 请求输入", schema={
+            "type": "object", "properties": fields, "required": list(fields)})
+        return {"answers": {k: {"answers": [v]} for k, v in answer.items()} if decision == "answer" else {}}
+    return _decline(method, params)
 
 
 def _check_thread(thread, thread_id, cwd):
@@ -64,11 +104,13 @@ def _match(turns, mid, expected=""):
 
 
 def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *,
-              timeout=None, rpc_timeout=20, recovery=None, bind_session=None):
+              timeout=None, rpc_timeout=20, recovery=None, bind_session=None, on_review=None):
     """Normal delivery or read-only reconciliation. Never submit from the recovery path."""
     tid, cwd = endpoint["session_id"], endpoint["cwd"]
     events = queue.Queue()
     watch_pending = threading.Event()
+    # 回合结束或已混入用户输入后，迟到的审批不能作用于原委托。
+    invalid_turns = set()
     rpc_timeout = max(1, rpc_timeout)
     deadline = time.monotonic() + (timeout or 7200)
 
@@ -84,7 +126,12 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
                 watch_pending.set()
                 events.put(("changed", None))
         elif data.get("threadId") == tid and method in ("item/completed", "turn/completed"):
-            if method == "turn/completed" or data.get("item", {}).get("type") in ("userMessage", "agentMessage"):
+            item = data.get("item") or {}
+            if method == "turn/completed":
+                invalid_turns.add(data.get("turn", {}).get("id"))
+            elif item.get("type") == "userMessage" and item.get("clientId") != mid:
+                invalid_turns.add(data.get("turnId"))
+            if method == "turn/completed" or item.get("type") in ("userMessage", "agentMessage"):
                 events.put((method, data))
 
     def next_event():
@@ -96,11 +143,31 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
     def call(method, **params):
         return client.request(method, params, timeout=min(remaining(), rpc_timeout))
 
+    submitted = threading.Event()
+    bound = threading.Event()
+    active_turn = None
+
+    def reverse(method, params):
+        if (on_review is not None and recovery is None and submitted.is_set()
+                and not handle.cancelled and params.get("threadId") == tid
+                and params.get("turnId") and bound.wait(rpc_timeout)
+                and params["turnId"] == active_turn and active_turn not in invalid_turns
+                and not handle.cancelled):
+            response = _review(method, params, on_review)
+            if (params["turnId"] == active_turn and active_turn not in invalid_turns
+                    and not handle.cancelled and time.monotonic() < deadline):
+                return response
+        return _decline(method, params)
+
     def start_direct():
+        nonlocal active_turn
         before_submit("direct")
+        submitted.set()
         reply = call("turn/start", **submission)
         turn_id = reply["turn"]["id"]
         bind_turn(turn_id)
+        active_turn = turn_id
+        bound.set()
         messages = []
         while True:
             kind, data = next_event()
@@ -148,7 +215,7 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
 
     submission = dict(threadId=tid, clientUserMessageId=mid, input=[dict(type="text", text=prompt)])
     client = AcpClient([binary, "app-server", "--listen", "stdio://"], cwd=cwd,
-                       on_notification=notify, on_request=_decline, name="codex",
+                       on_notification=notify, on_request=reverse, name="codex",
                        on_disconnect=lambda: events.put(("closed", None)))
     handle.attach(client)
     try:
@@ -179,4 +246,7 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
             raise CodexProtocolError("thread not idle")
         return start_direct()
     finally:
+        submitted.clear()
+        active_turn = None
+        bound.set()
         client.close(timeout=2)

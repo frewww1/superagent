@@ -17,8 +17,21 @@ def log(obj):
     if not _LOG:
         return
     try:
-        with open(_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        # Windows 多个模拟 ACP 进程同时追加会覆盖彼此的半行，按整条记录串行写入。
+        with _WRITE_LOCK, open(_LOG + ".lock", "a+b") as guard:
+            if os.name == "nt":
+                import msvcrt
+                guard.seek(0)
+                for _ in range(300):
+                    try:
+                        msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(.005)
+                else:
+                    raise TimeoutError("log lock")
+            with open(_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(obj, ensure_ascii=False) + "\n")
     except Exception:
         pass
 

@@ -182,6 +182,10 @@ class SuperagentService:
     def agent_action(self, action: str, payload: dict) -> dict:
         """Shared validation and response contract for the local HTTP/MCP/CLI clients."""
         actions = {
+            "progress": (self.mail.reviews.progress, "message"),
+            "request": (self.mail.reviews.request, "interaction"),
+            "interactions": (self.mail.reviews.pending, "interactions"),
+            "resolve": (self.mail.reviews.resolve, "interaction"),
             "register": (self.mail.register, "agent"),
             "list": (self.mail.agents, "agents"),
             "discover": (self.mail.discover, "targets"),
@@ -874,8 +878,12 @@ class SuperagentService:
             return ""
         return question
 
-    def apply_workhub_answer(self, call_id: str, choice: str, seq: int) -> tuple[str, str]:
+    def apply_workhub_answer(self, call_id: str, choice: str | dict, seq: int) -> tuple[str, str]:
         """只由 WorkHub 本人席位调用。返回原卡消息 ID 和回执错误码。"""
+        if call_id.startswith("relay:"):
+            if not isinstance(choice, dict) or choice.get("tool_call_id") != call_id:
+                return "", "invalid_answer"
+            return self.mail.reviews.card_answer(call_id[6:], choice, seq)
         tid, _, aid = call_id.partition(":")
         ticket = self.store.get_ticket(tid)
         if not ticket or not aid:
@@ -1475,8 +1483,12 @@ class SuperagentService:
                 live["phase"] = "finishing"
 
         def on_interaction(kind: str, payload: dict):
-            if mail_id and kind == "permission" and self.cfg.approval_policy != "ask":
-                return {"outcome": {"outcome": "cancelled"}}
+            if mail_id:
+                message = self.store.agent_message(mail_id)
+                if message["kind"] == "task":
+                    return self.mail.reviews.acp(message, turn, kind, payload)
+                if kind == "permission" and self.cfg.approval_policy != "ask":
+                    return {"outcome": {"outcome": "cancelled"}}
             return self._handle_interaction(worker_id, kind, payload)
 
         worker = self.store.get_worker(worker_id) or {}
@@ -3731,13 +3743,15 @@ class SuperagentService:
         title = str(payload.get("title") or "Approval")
         if self.cfg.approval_policy != "ask":
             return auto_permission_response(options)
-        waiter, request_id = self._open_interaction(
-            worker_id, "permission",
-            {"request_id": "", "kind": "permission", "title": title,
-             "options": options, "created_at": _now()})
-        self._emit_interaction_event(worker_id, request_id, kind="permission",
-                                     title=title,
-                                     summary=f"worker {worker_id} 等待审批: {title}")
+        # 先发布对应事件，再让查询方看到待决请求。等待决议时不持锁。
+        with self._lock:
+            waiter, request_id = self._open_interaction(
+                worker_id, "permission",
+                {"request_id": "", "kind": "permission", "title": title,
+                 "options": options, "created_at": _now()})
+            self._emit_interaction_event(worker_id, request_id, kind="permission",
+                                         title=title,
+                                         summary=f"worker {worker_id} 等待审批: {title}")
         result = self._wait_interaction(worker_id, request_id, waiter)
         if not isinstance(result, dict):
             return self._permission_response("deny", options)
@@ -3756,12 +3770,14 @@ class SuperagentService:
             "requested_schema": schema if isinstance(schema, dict) else {},
             "request": request, "created_at": _now(),
         }
-        waiter, request_id = self._open_interaction(worker_id, "elicitation", record)
-        self._emit_interaction_event(
-            worker_id, request_id, kind="elicitation", title=message,
-            summary=f"worker {worker_id} 需要回答: {message[:200]}",
-            extra={"message": message, "mode": mode,
-                   "requested_schema": record["requested_schema"]})
+        # 先发布对应事件，再让查询方看到待决请求。等待决议时不持锁。
+        with self._lock:
+            waiter, request_id = self._open_interaction(worker_id, "elicitation", record)
+            self._emit_interaction_event(
+                worker_id, request_id, kind="elicitation", title=message,
+                summary=f"worker {worker_id} 需要回答: {message[:200]}",
+                extra={"message": message, "mode": mode,
+                       "requested_schema": record["requested_schema"]})
         result = self._wait_interaction(worker_id, request_id, waiter)
         if not isinstance(result, dict):
             return {"action": "cancel"}

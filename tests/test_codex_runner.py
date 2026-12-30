@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import time
+import threading
 import uuid
 
 import pytest
@@ -49,6 +50,7 @@ def relay(tmp_path, monkeypatch):
             assert argv == [cfg.codex_bin, "app-server", "--listen", "stdio://"]
             assert Path(kw["cwd"]).samefile(tmp_path)
             self.emit = kw["on_notification"]
+            self.reverse = kw["on_request"]
             self.disconnect = kw["on_disconnect"]
 
         def notify(self, method, params=None):
@@ -107,6 +109,19 @@ def relay(tmp_path, monkeypatch):
                     record["items"].append(dict(type="userMessage", clientId="steering"))
                 return {"data": [other, record]}
             assert method == "turn/start"
+            if self.mode in ("approval", "approval-mixed"):
+                def ask():
+                    method = "item/commandExecution/requestApproval"
+                    data = dict(threadId=tid, turnId="t1", itemId="op", command="pwd")
+                    type(self).other = self.reverse(method, dict(data, turnId="other"))
+                    if self.mode == "approval-mixed":
+                        self.emit("item/completed", dict(threadId=tid, turnId="t1",
+                                  item=dict(type="userMessage", clientId="foreign")))
+                    type(self).choice = self.reverse(method, data)
+                    self.emit("turn/completed", dict(threadId=tid, turn=dict(
+                        id="t1", status="completed", items=[user, answer])))
+                threading.Thread(target=ask, daemon=True).start()
+                return {"turn": {"id": "t1"}}
             if self.mode == "disconnect":
                 self.disconnect()
                 return {"turn": {"id": "t1"}}
@@ -195,7 +210,50 @@ def test_restart_only_observes_exact_original_turn(relay, route):
         reopened.close()
 
 
-def test_approvals_are_never_granted():
+def test_direct_approval_requires_exact_thread_turn_and_parent(relay):
+    svc, wire, a, b, mid = relay
+    wire.mode = "approval"
+    svc.start()
+    wait_for(lambda: svc.mail.reviews.pending(a))
+    review, = svc.mail.reviews.pending(a)
+    assert review["task_id"] == mid and "pwd" in review["details"]["operation"]
+    assert wire.other == {"decision": "decline"}
+    svc.mail.reviews.resolve(a, review["interaction_id"], "allow")
+    wait_for(lambda: svc.store.agent_message(mid)["status"] == "done")
+    assert wire.choice == {"decision": "accept"}
+    assert wire.calls.count("turn/start") == 1
+
+
+def test_mixed_turn_cannot_request_approval(relay):
+    svc, wire, a, b, mid = relay
+    wire.mode = "approval-mixed"
+    svc.start()
+    wait_for(lambda: hasattr(wire, "choice"))
+    assert wire.choice == {"decision": "decline"}
+    assert not svc.mail.reviews.pending(a)
+    wait_for(lambda: svc.store.agent_message(mid)["status"] == "uncertain")
+
+
+def test_codex_question_and_non_single_use_decisions():
+    from superagent.codex_app_server import _review
+
+    def ask(kind, title, **params):
+        if kind == "permission":
+            assert not params["can_allow"]
+            return "allow", None
+        assert params["schema"]["required"] == ["plan"]
+        return "answer", {"plan": "B"}
+
+    assert _review("item/tool/requestUserInput", {"questions": [
+        {"id": "plan", "question": "Plan?", "options": [{"label": "B"}]}]}, ask) == {
+        "answers": {"plan": {"answers": ["B"]}}}
+    assert _review("item/commandExecution/requestApproval", {
+        "availableDecisions": ["acceptForSession"]}, ask) == {"decision": "decline"}
+    assert _review("item/permissions/requestApproval", {"permissions": {"network": {}}}, ask)[
+        "permissions"] == {}
+
+
+def test_unbound_approvals_are_never_granted():
     assert _decline("item/commandExecution/requestApproval", {})["decision"] == "decline"
     assert _decline("item/permissions/requestApproval", {})["permissions"] == {}
     assert _decline("mcpServer/elicitation/request", {})["action"] == "decline"

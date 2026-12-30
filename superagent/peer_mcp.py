@@ -1,6 +1,7 @@
 """Per-turn MCP entrypoint. No admin, shell, messaging or approval tools."""
 import json
 import sys
+import time
 import urllib.request
 import urllib.error
 
@@ -32,14 +33,16 @@ def with_notification(response: dict) -> dict:
 
 def main(port: int, recipient: str, current: str):
     mcp = FastMCP("agent_mail", instructions=(
+        "子任务需审批时调用 request_agent_interaction。收到 interaction_request 必须核实后"
+        "调用 resolve_agent_interaction 处理，文字回复不能授权。"
         "list_agents 查看当前可选目标。schedule_agent_wake 为本会话安排一次或周期唤醒。"
         "请在本轮直接给出结论，调度器会自动回传。经授权转派后可结束本轮，无需轮询。"
         "子任务结束后调度器会尝试唤醒本会话，收到结果后结合原任务汇总。"
     ))
     local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def call(operation, **data):
-        url = f"http://127.0.0.1:{port}/api/agents/{operation}"
+    def call(route, **data):
+        url = f"http://127.0.0.1:{port}/api/agents/{route}"
         req = urllib.request.Request(url, json.dumps(data).encode(),
                                      {"Content-Type": "application/json"})
         try:
@@ -48,13 +51,41 @@ def main(port: int, recipient: str, current: str):
         except urllib.error.HTTPError as exc:
             return {"ok": False, "error": exc.read().decode("utf-8", errors="replace")}
 
-    def bound(operation, **kwargs):
-        return call(operation, agent_id=recipient, message_id=current, **kwargs)
+    def bound(route, **kwargs):
+        return call(route, agent_id=recipient, message_id=current, **kwargs)
 
     @mcp.tool()
     def list_agents() -> dict:
         """查看本轮可供 delegate 选择的 target_id，包括新建、具名和已登记的会话。"""
         return bound("discover")
+
+    @mcp.tool()
+    def report_agent_progress(summary: str, request_id: str) -> dict:
+        """向直接父会话报告当前任务的重要进度。重试复用 request_id，不结束任务。"""
+        return bound("progress", summary=summary, request_id=request_id)
+
+    @mcp.tool()
+    def list_agent_interactions() -> dict:
+        """查看本回合待处理的子任务审批与提问。"""
+        return bound("interactions")
+
+    @mcp.tool()
+    def resolve_agent_interaction(interaction_id: str, decision: str, content: dict | None = None) -> dict:
+        """在原授权内单次 allow，越权 deny，回答用 answer 和 content 对象。
+        转上级用 escalate，确需本人决定用 ask_user 发 WorkHub 选择卡。"""
+        return bound("resolve", interaction_id=interaction_id, decision=decision, content=content)
+
+    @mcp.tool()
+    def request_agent_interaction(kind: str, title: str, request_id: str, operation: str = "",
+                                  schema: dict | None = None) -> dict:
+        """暂停当前委托请求父 Agent 决策。permission 附 operation 或 elicitation 附 schema。
+        重试用同一 request_id。只有明确 allow 才能执行该次操作。"""
+        while True:
+            response = bound("request", kind=kind, title=title, request_id=request_id,
+                             operation=operation, schema=schema)
+            if not response.get("ok") or response["interaction"]["state"] != "waiting":
+                return response
+            time.sleep(1)
 
     @mcp.tool()
     def schedule_agent_wake(task: str, request_id: str, at: str = "", delay_seconds: int | None = None,

@@ -328,7 +328,9 @@ def test_peer_stdio_tools_are_scoped(local):
                 await client.initialize()
                 tools = {t.name: t for t in (await client.list_tools()).tools}
                 assert set(tools) == {"list_agents", "delegate", "my_message", "schedule_agent_wake",
-                                      "list_agent_wakes", "cancel_agent_wake"}
+                                      "list_agent_wakes", "cancel_agent_wake", "request_agent_interaction",
+                                      "list_agent_interactions", "resolve_agent_interaction",
+                                      "report_agent_progress"}
                 assert "agent_id" not in tools["schedule_agent_wake"].inputSchema["properties"]
                 result = await client.call_tool("list_agents", {})
                 assert not result.isError
@@ -337,6 +339,17 @@ def test_peer_stdio_tools_are_scoped(local):
                 response = await client.call_tool("schedule_agent_wake", dict(
                     task="follow up", request_id="wake", interval_seconds=300))
                 assert json.loads(response.content[0].text)["wake"]["agent_id"] == b
+                progress = await client.call_tool("report_agent_progress", dict(summary="half", request_id="p"))
+                assert json.loads(progress.content[0].text)["message"]["target_id"] == a
+                waiting = asyncio.create_task(client.call_tool("request_agent_interaction", {
+                    "kind": "permission", "title": "read report", "request_id": "review1"
+                }))
+                await asyncio.to_thread(wait, lambda: waiting.done() or svc.mail.reviews.pending(a))
+                assert not waiting.done(), waiting.result()
+                review, = svc.mail.reviews.pending(a)
+                svc.mail.reviews.resolve(a, review["interaction_id"], "deny")
+                response = await asyncio.wait_for(waiting, timeout=5)
+                assert json.loads(response.content[0].text)["interaction"]["decision"] == "deny"
                 svc.store.finish_message(b, msg, "done")
                 result = await client.call_tool("list_agent_wakes", {})
                 assert not json.loads(result.content[0].text)["ok"]

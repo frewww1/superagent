@@ -273,6 +273,10 @@ def build_parser() -> argparse.ArgumentParser:
         ("register", ("runtime", "cwd"), ("session_id", "name")),
         ("list", (), ()),
         ("discover", (), ()),
+        ("interactions", (), ()),
+        ("progress", ("request_id", "summary"), ("message_id",)),
+        ("resolve", ("interaction_id", "decision"), ("content",)),
+        ("request", ("kind", "title", "request_id"), ("message_id", "schema", "operation")),
         ("schedule", ("task", "request_id"), ("at", "delay_seconds", "interval_seconds")),
         ("wakes", (), ("include_inactive",)),
         ("cancel", ("wake_id",), ()),
@@ -284,7 +288,9 @@ def build_parser() -> argparse.ArgumentParser:
         operation.add_argument("--url", default="")
         for key in required + optional:
             flag = "--" + key.replace("_", "-")
-            if key in ("failed", "include_inactive"):
+            if key in ("content", "schema"):
+                operation.add_argument(flag, type=json.loads)
+            elif key in ("failed", "include_inactive"):
                 operation.add_argument(flag, action="store_true")
             else:
                 number = key in ("after", "delay_seconds", "interval_seconds")

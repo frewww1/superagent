@@ -144,7 +144,7 @@ python -m superagent agent send --source-id $source.agent.agent_id --target-id n
 
 | 接收方式 | 何时完成 |
 |---|---|
-| CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。受限的 agent_mail 提供 my_message、list_agents、delegate 与本会话的自唤醒工具。 |
+| CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。受限的 agent_mail 提供本轮消息、目标选择、转派、进度、交互与自唤醒工具。 |
 | Codex，默认 `app-server` | 收到 `[Agent Relay task]` 或 `[Agent Relay result]` 时直接在本轮作答。调度器自动关联回合与消息，回传最终答复。无需 Stop Hook、主动查收或调用 finish。 |
 | Codex，兼容模式 `queue` | `codex queue` 仅入队。使用 `agent_inbox` 读取摘要对应的正文，处理后用 `finish_agent_task` 或下面的 CLI 确认。 |
 | 外部自管的 Agent | 可通过 `POST /api/agents/finish` 对已派发消息报告完成。若使用结束 Hook，必须能关联到原回合的 agent_id、message_id。普通会话结束事件不自动匹配定向任务。原 Worker Hook 仍走 `/api/hooks/event`。 |
@@ -167,6 +167,33 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 | `a-…`、`s-…`、`w-…` | 复用已登记的普通、主调或 Worker 会话。可以直接使用上次派发返回的 `message.target_id`。 |
 
 MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别当前会话。受限的 `agent_mail.delegate` 自动填写来源和父任务，不能将普通委托转入工单流程。请求不接受命令、任意 URL 或凭据。
+
+### 子任务审批、提问和进度
+
+收到 `[Agent interaction_request]` 或 `[Agent Relay interaction_request]` 表示子任务正在等决定。用 `list_agent_interactions()` 核对原任务、实际操作和待决编号，再用 `resolve_agent_interaction(interaction_id, decision, content?)` 处理。普通文字回复、通知投递完成、任务回执和原工单确认都不能批准这次操作。
+
+| decision | 适用情况 |
+|---|---|
+| `allow` | 原委托已明确授权且运行时提供单次许可。不能授予会话级或永久权限。 |
+| `deny` | 超出授权、无法核验或拒绝回答。 |
+| `answer` | 用 `content` 对象回答问题，按 schema 填写必需字段。 |
+| `escalate` | 沿原始任务链向上转交一级。旧审核方立即失去决策权。 |
+| `ask_user` | 确需本人判断时通过 WorkHub 发选择卡。此后仅原卡的本人席位答案有效。 |
+
+子任务可用 `request_agent_interaction(kind, title, request_id, …)` 主动暂停。`permission` 附 `operation` 说明具体操作，`elicitation` 附对象 `schema`。工具等待到答复或失效。只在收到明确 `allow` 后执行该次操作，遇到连接错误不得推定同意。用 `report_agent_progress(summary, request_id)` 主动报告重要进度，不会结算任务。普通任务完成或失败仍只产生一次 `result`。这些消息单独进入 Relay 收件箱，不用 `ack_events`。
+
+```powershell
+python -m superagent agent interactions
+python -m superagent agent resolve --interaction-id $id --decision escalate
+python -m superagent agent resolve --interaction-id $id --decision answer --content '{"plan":"B"}'
+python -m superagent agent request --kind permission --title "读取构建报告" --operation "读取 build/report.txt" --request-id read-report
+python -m superagent agent progress --summary "已完成检查" --request-id check-done
+```
+
+- 受限 MCP 自动绑定当前回合。CLI 和通用 MCP 使用下文的宿主标识，未注入消息 ID 时，主动申请和报告进度需带当前委托的 `message_id`。仅限可信本机的 `POST /api/agents/{request,interactions,resolve,progress}` 使用同一参数及 `agent_id`。HTTP 的 `request` 在等待时返回 `waiting`，重试必须复用同一请求键和内容，CLI/MCP 自动等待。
+- Relay 托管的 ACP 任务与 Codex App Server 直接执行的已核验回合可拦截原生请求。Codex 由其他窗口持有的回合、旧队列及通用 CLI、JSON 和 HTTP 桥接需主动调用工具或接口。外部窗口原生审批继续由原窗口处理。普通工单 Worker 沿用原审批策略和 `resolve_interaction`，不会因 Relay 授权改变派单权限。
+- WorkHub 需启用飞书适配器、出站和本人卡片。权限卡只能单选本次允许或拒绝。单字段枚举可直接点选，复杂回答需按字段提交。发卡失败或结果不明时终止请求，不回退群聊、不重复发送。
+- 等待沿用 `SUPERAGENT_APPROVAL_TIMEOUT_SEC`（0 表示不单设审批时限），还受原运行时和回合超时限制。原任务终止、超时或服务重启后旧决议失效，不能恢复已中断的进程请求。服务重启后需核实 uncertain 消息。
 
 ### 为当前会话安排唤醒
 
@@ -267,6 +294,8 @@ python -m superagent agent cancel --wake-id $wakeId
 |---|---|
 | `get_agent_dashboard` | 只读双层汇总及本机看板地址 |
 | `register_agent / list_agents` | 登记会话，查询可选目标与地址簿 |
+| `request_agent_interaction / report_agent_progress` | 向直接父会话发起交互或报告进度 |
+| `list_agent_interactions / resolve_agent_interaction` | 查看、答复和转交子任务请求 |
 | `schedule_agent_wake / list_agent_wakes / cancel_agent_wake` | 安排、查看和取消当前会话的唤醒 |
 | `send_agent_task / agent_inbox / finish_agent_task` | 异步派发、查收和按消息 ID 完成 |
 | `list_workers(super_id?)` | 列出 worker（状态/结果摘要/会话 id/待审批数） |
