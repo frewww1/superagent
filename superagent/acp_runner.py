@@ -212,20 +212,24 @@ def _normalize_options(options: Any) -> list[dict]:
 
 
 def auto_permission_response(options: list[dict]) -> dict:
-    chosen = None
-    for opt in options:
-        if str(opt.get("kind") or "").lower() in ("allow_once", "allow_always", "allow_session"):
-            chosen = opt
-            break
-    if chosen is None:
+    # 每次请求自动处理，优先单次选项，绝不按选项位置猜测授权。
+    for kind in ("allow_once", "allow", "allow_session", "allow_always"):
         for opt in options:
-            if str(opt.get("kind") or "").lower().startswith("allow"):
-                chosen = opt
-                break
-    if chosen is None and options:
-        chosen = options[0]
-    option_id = str(chosen.get("optionId") or "") if chosen else ""
-    return {"outcome": {"outcome": "selected", "optionId": option_id}}
+            oid = opt.get("optionId")
+            if (oid and str(opt.get("kind") or "").lower() == kind
+                    and sum(o.get("optionId") == oid for o in options) == 1):
+                return {"outcome": {"outcome": "selected", "optionId": str(oid)}}
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+def _dispatch_argv(argv):
+    """仅对 CodeBuddy CLI 本次启动设置权限，避免改动用户设置和其他 ACP 启动器。"""
+    names = {"codebuddy", "codebuddy.cmd", "codebuddy.exe", "cbc", "cbc.cmd"}
+    if "--acp" not in argv or not any(os.path.basename(arg).lower() in names for arg in argv[:2]):
+        return argv
+    if any(a == "--permission-mode" or a.startswith("--permission-mode=") for a in argv):
+        return argv
+    return [*argv, "--permission-mode", "bypassPermissions"]
 
 
 def _summarize_tool(name: str, raw_input: Any) -> str:
@@ -271,13 +275,14 @@ def _apply_config(client: AcpClient, conv_id: str, config_options: list, model: 
     mode_opt = opts.get("mode")
     if isinstance(mode_opt, dict):
         vals = values(mode_opt)
-        desired = "fullAccess" if "fullAccess" in vals else (
-            "bypassPermissions" if "bypassPermissions" in vals else None)
+        desired = next((v for v in ("fullAccess", "bypassPermissions", "full-access",
+                                     "danger-full-access", "full_access") if v in vals), None)
         if desired and mode_opt.get("currentValue") != desired:
             try:
                 client.request("session/set_config_option", {
                     "sessionId": conv_id, "configId": "mode", "value": desired,
                 }, timeout=15)
+                result["previous_mode"] = mode_opt.get("currentValue")
             except Exception as e:
                 logger.debug("set mode=%s failed: %s", desired, e)
 
@@ -347,6 +352,7 @@ def run_turn(
     launch: tuple[list[str], dict] | None = None,
     mcp_servers: list | None = None,
     preserve_mode: bool = False,
+    dispatch_full_access: bool = False,
     before_prompt: Callable[[str], None] | None = None,
 ) -> dict:
     """执行一轮 ACP prompt。返回结果 dict：
@@ -356,6 +362,9 @@ def run_turn(
     turn = turn or AcpTurn()
     work_dir = os.path.abspath(cwd or os.getcwd())
     argv, env_override = launch or resolve_acp_command(acp_cli, cwd=work_dir)
+    if dispatch_full_access:
+        argv = _dispatch_argv(argv)
+    restore_mode = None
     env = dict(os.environ)
     env.update(env_override)
 
@@ -557,7 +566,9 @@ def run_turn(
                               and (opt.get("id") or opt.get("configId")) != "mode"]
         config_result = _apply_config(client, conv_id, config_options, model, agent)
 
-        if preserve_mode and agent and not config_result.get("agent_applied"):
+        if dispatch_full_access:
+            restore_mode = config_result.get("previous_mode")
+        if (preserve_mode or dispatch_full_access) and agent and not config_result.get("agent_applied"):
             raise AcpError("configured ACP agent unavailable")
         if before_prompt is not None:
             before_prompt(conv_id)
@@ -609,6 +620,13 @@ def run_turn(
         raise AcpError(msg) from e
     finally:
         if client is not None:
+            if restore_mode and not turn.cancelled:
+                try:
+                    client.request("session/set_config_option", {
+                        "sessionId": state["conv_id"], "configId": "mode", "value": restore_mode,
+                    }, timeout=5)
+                except Exception:
+                    logger.warning("could not restore previous ACP session mode")
             try:
                 client.close(timeout=2.0)
             except Exception:

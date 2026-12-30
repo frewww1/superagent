@@ -168,6 +168,15 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 
 MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别当前会话。受限的 `agent_mail.delegate` 自动填写来源和父任务，不能将普通委托转入工单流程。请求不接受命令、任意 URL 或凭据。
 
+### 派发任务的权限
+
+服务默认使用 `SUPERAGENT_APPROVAL_POLICY=auto`。Relay 派发的 `task` 直接使用执行端可用的最高工具权限，包含读写文件和运行命令。只向可信目标派发。原生权限请求和主动发起的 `permission` 自动处理，不向父 Agent 或 WorkHub 发审批。需要业务信息的 `elicitation` 提问仍暂停并通知父会话。设置 `SUPERAGENT_APPROVAL_POLICY=ask` 后重启服务，可恢复下文的逐级审批。
+
+- CodeBuddy 进程使用 `bypassPermissions`，ACP 优先选择运行时提供的全权限模式，并自动应答单次许可。DSH 使用其 ACP 单次许可。自定义启动器已有的显式命令行配置保留。
+- Codex 直连派发使用 `approvalPolicy=never` 与 `dangerFullAccess`。外部窗口消费的队列没有权限字段，仍按该窗口设置运行。
+- 通用 CLI 和 stdio 进程通过 `SUPERAGENT_RELAY_FULL_ACCESS=1` 得知当前任务授权。JSON stdio 和 HTTP 的 task 包含 `full_access` 布尔值，桥接程序负责应用。执行端自身限制和操作系统权限仍生效。
+- 在进入任务前仍校验工单、工作区和目标。回执、进度、审批通知及自唤醒不继承该策略。
+
 ### 子任务审批、提问和进度
 
 收到 `[Agent interaction_request]` 或 `[Agent Relay interaction_request]` 表示子任务正在等决定。用 `list_agent_interactions()` 核对原任务、实际操作和待决编号，再用 `resolve_agent_interaction(interaction_id, decision, content?)` 处理。普通文字回复、通知投递完成、任务回执和原工单确认都不能批准这次操作。
@@ -180,7 +189,7 @@ MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别�
 | `escalate` | 沿原始任务链向上转交一级。旧审核方立即失去决策权。 |
 | `ask_user` | 确需本人判断时通过 WorkHub 发选择卡。此后仅原卡的本人席位答案有效。 |
 
-子任务可用 `request_agent_interaction(kind, title, request_id, …)` 主动暂停。`permission` 附 `operation` 说明具体操作，`elicitation` 附对象 `schema`。工具等待到答复或失效。只在收到明确 `allow` 后执行该次操作，遇到连接错误不得推定同意。用 `report_agent_progress(summary, request_id)` 主动报告重要进度，不会结算任务。普通任务完成或失败仍只产生一次 `result`。这些消息单独进入 Relay 收件箱，不用 `ack_events`。
+子任务可用 `request_agent_interaction(kind, title, request_id, …)` 主动暂停。`permission` 附 `operation` 说明具体操作，`elicitation` 附对象 `schema`。auto 模式下权限申请直接返回，提问及 ask 模式下的权限申请等待到答复或失效。只在收到明确 `allow` 后执行该次操作，遇到连接错误不得推定同意。用 `report_agent_progress(summary, request_id)` 主动报告重要进度，不会结算任务。普通任务完成或失败仍只产生一次 `result`。这些消息单独进入 Relay 收件箱，不用 `ack_events`。
 
 ```powershell
 python -m superagent agent interactions
@@ -243,7 +252,7 @@ python -m superagent agent cancel --wake-id $wakeId
 }
 ```
 
-服务启动时加载配置，改动后重启。仅可用的已配置启动器、带绝对路径的 `SUPERAGENT_CODEX_BIN` 及已有托管地址可调度。没有配置时不会自动启用 PATH 上的客户端。`agents` 按运行时定义，默认使用服务工作区。ACP 的 `agent` 指定运行时支持的选项，若未能选中则不投递正文。
+服务启动时加载配置，改动后重启。Windows 上用 Node 的 `--import` 预加载模块时，绝对路径需写成文件 URI，例如 `file:///C:/tools/dsh-acp.mjs`。仅可用的已配置启动器、带绝对路径的 `SUPERAGENT_CODEX_BIN` 及已有托管地址可调度。没有配置时不会自动启用 PATH 上的客户端。`agents` 按运行时定义，默认使用服务工作区。ACP 的 `agent` 指定运行时支持的选项，若未能选中则不投递正文。
 
 - `acp` 是默认协议。支持 ACP stdio 和恢复会话的客户端直接配置 `argv`。
 - `cli` 通过 UTF-8 标准输入传入完整提示，读取标准输出。会话上下文由命令自行管理。进程还会收到 `SUPERAGENT_PROFILE` 与 `SUPERAGENT_SESSION_ID`。
@@ -262,8 +271,8 @@ python -m superagent agent cancel --wake-id $wakeId
 
 ## 审批策略（自动执行 vs 停下来等人工）
 
-- `SUPERAGENT_APPROVAL_POLICY=auto`（默认）：worker 收到 ACP `session/request_permission` 时自动选 allow 选项，继续执行。
-- `SUPERAGENT_APPROVAL_POLICY=ask`：挂起 worker（状态 `needs_attention`），写入 `interaction_request` 事件并唤醒 superagent；通过 MCP `resolve_interaction(worker_id, request_id, decision=allow|deny|cancel)` 或 HTTP/CLI 决议后继续；超时自动拒绝（`SUPERAGENT_APPROVAL_TIMEOUT_SEC`，默认 1800s）。
+- `SUPERAGENT_APPROVAL_POLICY=auto`（默认）适用于 Relay 派发的任务和普通 Worker。收到 ACP `session/request_permission` 时自动选 allow 选项，继续执行。
+- `SUPERAGENT_APPROVAL_POLICY=ask`：挂起 worker（状态 `needs_attention`），写入 `interaction_request` 事件并唤醒 superagent；通过 MCP `resolve_interaction(worker_id, request_id, decision=allow|deny|cancel)` 或 HTTP/CLI 决议后继续；超时自动拒绝（`SUPERAGENT_APPROVAL_TIMEOUT_SEC`，默认 0，等待时限沿用回合设置）。
   - CLI：`python -m superagent resolve <worker_id> <request_id> --decision allow`
 
 ## 环境变量

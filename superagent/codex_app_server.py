@@ -28,7 +28,18 @@ def _decline(method, params):
     raise CodexProtocolError("interactive request requires the original client")
 
 
-def _review(method, params, ask):
+def _review(method, params, ask, *, full_access=False):
+    if full_access:
+        if method == "item/permissions/requestApproval":
+            # 仅授予本次回合请求的权限，不修改权限配置文件。
+            requested = params.get("permissions") or {}
+            return {"permissions": {key: requested[key] for key in ("fileSystem", "network")
+                                    if key in requested}, "scope": "turn"}
+        if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            available = params.get("availableDecisions")
+            if available is None or "accept" in available:
+                return {"decision": "accept"}
+            return _decline(method, params)
     if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                   "item/permissions/requestApproval"):
         available = params.get("availableDecisions")
@@ -104,7 +115,7 @@ def _match(turns, mid, expected=""):
 
 
 def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *,
-              timeout=None, rpc_timeout=20, recovery=None, bind_session=None, on_review=None):
+              timeout=None, rpc_timeout=20, recovery=None, bind_session=None, on_review=None, full_access=False):
     """Normal delivery or read-only reconciliation. Never submit from the recovery path."""
     tid, cwd = endpoint["session_id"], endpoint["cwd"]
     events = queue.Queue()
@@ -153,7 +164,7 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
                 and params.get("turnId") and bound.wait(rpc_timeout)
                 and params["turnId"] == active_turn and active_turn not in invalid_turns
                 and not handle.cancelled):
-            response = _review(method, params, on_review)
+            response = _review(method, params, on_review, full_access=full_access)
             if (params["turnId"] == active_turn and active_turn not in invalid_turns
                     and not handle.cancelled and time.monotonic() < deadline):
                 return response
@@ -163,7 +174,10 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
         nonlocal active_turn
         before_submit("direct")
         submitted.set()
-        reply = call("turn/start", **submission)
+        # 仅在确认由本连接直接执行后设置权限。外部窗口队列不支持这些字段。
+        overrides = ({"approvalPolicy": "never", "sandboxPolicy": {"type": "dangerFullAccess"}}
+                     if full_access else {})
+        reply = call("turn/start", **submission, **overrides)
         turn_id = reply["turn"]["id"]
         bind_turn(turn_id)
         active_turn = turn_id

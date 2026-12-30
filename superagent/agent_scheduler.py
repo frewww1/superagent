@@ -411,6 +411,7 @@ class AgentScheduler:
     def _deliver(self, ep, m, turn, recovering=False):
         aid, mid = ep["agent_id"], m["message_id"]
         submitted = recovering
+        full_access = not recovering and self.reviews.full_access(m)
 
         def before_codex(route):
             nonlocal submitted
@@ -443,6 +444,7 @@ class AgentScheduler:
                     lambda tid: self.store.bind_codex_turn(mid, tid),
                     timeout=self.service._turn_timeout(), rpc_timeout=self.cfg.queue_timeout_sec,
                     recovery=m if recovering else None, bind_session=bind_session,
+                    full_access=full_access,
                     on_review=lambda *a, **kw: self.reviews.wait(m, turn, *a, **kw))
                 self.store.finish_message(aid, mid, text, failed)
                 return
@@ -451,7 +453,7 @@ class AgentScheduler:
             if spec.get("transport", "acp") != "acp":
                 text, failed = run_bridge(spec, ep, m, self._prompt(m), turn, submit,
                                           bind_session, self.service._turn_timeout() or 600,
-                                          self.cfg.port)
+                                          self.cfg.port, full_access=full_access)
                 self.store.finish_message(aid, mid, text, failed)
                 return
             response = run_turn(
@@ -461,7 +463,8 @@ class AgentScheduler:
                 agent=self.profiles.get(ep.get("profile"), {}).get("agent"),
                 mcp_servers=self.peer_tools(aid, mid),
                 on_interaction=lambda kind, p: self.reviews.acp(m, turn, kind, p),
-                preserve_mode=True, timeout=self.service._turn_timeout())
+                preserve_mode=not full_access, dispatch_full_access=full_access,
+                timeout=self.service._turn_timeout())
             failed = bool(response.get("is_error") or response.get("cancelled"))
             if self.service._shutting_down and turn.cancelled:
                 self.store.mark_delivery(mid, "uncertain", "interrupted during shutdown")

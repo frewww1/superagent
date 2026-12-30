@@ -42,6 +42,7 @@ def local(tmp_path, monkeypatch):
         "sdk": {"transport": "stdio", "argv": [sys.executable, "-c",
                 "import sys,json,os; d=json.load(sys.stdin);"
                 "assert d['agent_id']==os.environ['SUPERAGENT_AGENT_ID'];"
+                "assert d['full_access'] and os.environ['SUPERAGENT_RELAY_FULL_ACCESS']=='1';"
                 "print(json.dumps(dict(session_id='sdk1',result=d['session_id'] or 'new')))"]}}
     running = []
 
@@ -167,6 +168,7 @@ def test_fixed_http_bridge(local, monkeypatch):
         assert svc.mail.endpoint(m["target_id"])["session_id"] == "remote"
         assert records[0][:2] == ("/run", "Bearer hidden")
         assert records[0][2]["message_id"] == m["message_id"]
+        assert records[0][2]["full_access"] is True
         thread.join(2)
 
 
@@ -197,6 +199,8 @@ def test_new_codex_binds_before_submission(local, monkeypatch):
             else:
                 assert params["threadId"] == tid and m.endpoint(b)["session_id"] == tid
             if method == "turn/start":
+                assert params["approvalPolicy"] == "never"
+                assert params["sandboxPolicy"] == {"type": "dangerFullAccess"}
                 turn = dict(id="t", status="completed", items=[dict(type="agentMessage", text="yes")])
                 self.emit("turn/completed", dict(threadId=tid, turn=turn))
                 return dict(turn=turn)
@@ -341,6 +345,12 @@ def test_peer_stdio_tools_are_scoped(local):
                 assert json.loads(response.content[0].text)["wake"]["agent_id"] == b
                 progress = await client.call_tool("report_agent_progress", dict(summary="half", request_id="p"))
                 assert json.loads(progress.content[0].text)["message"]["target_id"] == a
+                response = await client.call_tool("request_agent_interaction", {
+                    "kind": "permission", "title": "read report", "request_id": "auto1"
+                })
+                assert json.loads(response.content[0].text)["interaction"]["decision"] == "allow"
+                assert not svc.mail.reviews.pending(a)
+                svc.cfg.approval_policy = "ask"
                 waiting = asyncio.create_task(client.call_tool("request_agent_interaction", {
                     "kind": "permission", "title": "read report", "request_id": "review1"
                 }))

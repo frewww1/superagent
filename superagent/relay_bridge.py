@@ -40,10 +40,12 @@ def _post(spec, data, turn, submit, timeout):
         connection.close()
 
 
-def run_bridge(spec, ep, message, prompt, turn, submit, bind_session, timeout, port):
+def run_bridge(spec, ep, message, prompt, turn, submit, bind_session, timeout, port, *, full_access=False):
     kind = spec["transport"]
     envelope = dict(agent_id=ep["agent_id"], message_id=message["message_id"], kind=message["kind"],
                     profile=ep.get("profile"), session_id=ep["session_id"], cwd=ep["cwd"], prompt=prompt)
+    if message["kind"] == "task":
+        envelope["full_access"] = full_access
     data = (prompt if kind == "cli" else json.dumps(envelope, ensure_ascii=False)).encode("utf-8") + b"\n"
     if kind == "http":
         raw = _post(spec, data, turn, submit, timeout)
@@ -51,6 +53,7 @@ def run_bridge(spec, ep, message, prompt, turn, submit, bind_session, timeout, p
         env = {**os.environ, **spec.get("env", {}), "SUPERAGENT_AGENT_ID": ep["agent_id"],
                "SUPERAGENT_MESSAGE_ID": message["message_id"], "SUPERAGENT_PROFILE": ep.get("profile") or "",
                "SUPERAGENT_SESSION_ID": ep["session_id"] or ""}
+        env["SUPERAGENT_RELAY_FULL_ACCESS"] = "1" if full_access else "0"
         if port:
             env["SUPERAGENT_URL"] = f"http://127.0.0.1:{port}"
         with tempfile.TemporaryFile() as output, subprocess.Popen(

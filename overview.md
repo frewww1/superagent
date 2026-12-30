@@ -298,7 +298,9 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
 
-## Agent Relay 跨运行时调度（R16、R17、R22、R23）
+## Agent Relay 跨运行时调度（R16、R17、R22、R23、R24）
+
+D-026 在派发 task 时读取服务的 SUPERAGENT_APPROVAL_POLICY。auto 默认直接使用全权限，权限申请无需通知，主动申请沿用请求键幂等。ask 仍按 D-025。仅直接可控的回合可以设置运行时权限，外部窗口不改变。飞书派单确认以及所有业务提问保持原流程。
 
 D-025 由 relay_interactions.py 处理审批与提问。子任务的交互与父会话定向通知同事务落库，等待方保留原协议请求。父会话可答复、向上转交一级或交给 WorkHub 本人，只有当前审核方的结构化决议生效。可通过 report_agent_progress 向直接父会话报告进度。通知完成不结算原委托。发卡复用 outbox 线程和本人席位，回传按独立前缀分流，异常中断作废待决交互。
 

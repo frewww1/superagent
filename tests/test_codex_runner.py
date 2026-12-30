@@ -85,7 +85,12 @@ def relay(tmp_path, monkeypatch):
                 return {}
             if method in ("turn/start", "thread/queue/add"):
                 assert p["clientUserMessageId"] == mid
-                assert set(p) == {"clientUserMessageId", "input", "threadId"}
+                keys = {"clientUserMessageId", "input", "threadId"}
+                if method == "turn/start" and cfg.approval_policy == "auto":
+                    assert p["approvalPolicy"] == "never"
+                    assert p["sandboxPolicy"] == {"type": "dangerFullAccess"}
+                    keys.update({"approvalPolicy", "sandboxPolicy"})
+                assert set(p) == keys
                 assert "local test marker" in p["input"][0]["text"]
                 assert "[Agent Relay task]" in p["input"][0]["text"]
                 assert "finish_agent_task" not in p["input"][0]["text"]
@@ -213,6 +218,7 @@ def test_restart_only_observes_exact_original_turn(relay, route):
 def test_direct_approval_requires_exact_thread_turn_and_parent(relay):
     svc, wire, a, b, mid = relay
     wire.mode = "approval"
+    svc.cfg.approval_policy = "ask"
     svc.start()
     wait_for(lambda: svc.mail.reviews.pending(a))
     review, = svc.mail.reviews.pending(a)
@@ -222,6 +228,32 @@ def test_direct_approval_requires_exact_thread_turn_and_parent(relay):
     wait_for(lambda: svc.store.agent_message(mid)["status"] == "done")
     assert wire.choice == {"decision": "accept"}
     assert wire.calls.count("turn/start") == 1
+
+
+def test_direct_auto_permission_no_parent_notice(relay):
+    svc, wire, a, b, mid = relay
+    wire.mode = "approval"
+    svc.start()
+    wait_for(lambda: svc.store.agent_message(mid)["status"] == "done")
+    assert wire.other == {"decision": "decline"}
+    assert wire.choice == {"decision": "accept"}
+    assert [m["kind"] for m in svc.mail.inbox(a)] == ["result"]
+    assert not svc.mail.reviews.pending(a)
+
+
+def test_auto_codex_turn_permissions_do_not_swallow_questions():
+    from superagent.codex_app_server import _review
+
+    def ask(kind, title, **kwargs):
+        assert kind == "elicitation"
+        return "answer", {"plan": "B"}
+
+    perms = {"fileSystem": {"read": ["/workspace"]}, "network": {"enabled": True}}
+    assert _review("item/permissions/requestApproval", {"permissions": perms}, ask, full_access=True) == {
+        "permissions": perms, "scope": "turn"}
+    assert _review("item/fileChange/requestApproval", {}, ask, full_access=True) == {"decision": "accept"}
+    assert _review("item/tool/requestUserInput", {"questions": [{"id": "plan", "question": "Plan?"}]},
+                   ask, full_access=True) == {"answers": {"plan": {"answers": ["B"]}}}
 
 
 def test_mixed_turn_cannot_request_approval(relay):

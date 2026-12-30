@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-025）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-026）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -123,7 +123,7 @@ http_api / mcp_server / cli / hook
 - 创建会话时通过 bootstrap prompt 注入 `superagent.md` 规则并设置 `prompt_injected_at`；正常唤醒只发摘要（`prompt_injected_at` 为空的旧/异常记录首次唤醒会补注规则）。成功唤醒推进 `last_wake_at`，失败释放事件按退避重试。
 - 主 Superagent 处理完事件需 `ack_events`。
 
-R23 / D-025 的 Relay 子任务审批必须对应活动请求和当前审核会话。禁止自动允许、持久授权、使用普通回执作决议或将已转交的审批收回自批。
+R24 / D-026 的默认 auto 只对已派发的 Relay task 开全权限。不要更改原窗口全局配置或把提问当成权限请求。ask 模式沿用 R23 / D-025，必须核对当前审核会话，不得自动允许。
 
 R22 / D-024 只从服务配置和登记地址发现目标，不扫描历史或接受调用方指定的命令与 URL。自唤醒绑定会话，禁止生成自回执。
 
@@ -170,7 +170,7 @@ Dispatcher 循环只看工单状态与策略，不做语义判断：
 - 每个 ACP turn 起一个 `acp_runner` 子进程；worker 会话状态由 IDE/CLI 持久化，按 `conversation_id` 续轮。
 - 启动时 `recover_orphaned_workers` 扫描 DB 中在途 worker：能判定终态则补终态与事件，不能则派 recovery watch 线程轮询；`_repair_terminal_events` 修复终态事件。
 - `hook_event` 支持外部/被接管会话的 `Stop / SessionEnd / Notification` 上报；服务驱动的 worker turn 忽略 hook 防重复；`SessionEnd` 不作为完成信号；空闲通知与终态 worker 的通知类事件不改状态；closed 工单不受 worker 生命周期影响；重复 Stop 归一/前缀/高相似（120s 内）去重；spawn 瞬态错误按配置退避重试（D-016）。
-- 审批/交互策略：`approval_policy=auto` 对 ACP permission 自动放行，`ask` 时挂起 worker 为 `needs_attention`，发 `interaction_request` 事件，`resolve_interaction` 决议；ACP `elicitation/create`（worker 提问）不自动取消，始终挂起并转发 `interaction_request`（kind=elicitation），主 Superagent 优先自行查证后 `resolve_interaction(action="accept", content={...})`，确实需要用户时才 `ask_user`。
+- 审批/交互策略：`approval_policy=auto` 对 Worker 和 Relay 派发任务的 permission 自动放行，`ask` 时挂起 worker 为 `needs_attention`，发 `interaction_request` 事件，`resolve_interaction` 决议；ACP `elicitation/create`（worker 提问）不自动取消，始终挂起并转发 `interaction_request`（kind=elicitation），主 Superagent 优先自行查证后 `resolve_interaction(action="accept", content={...})`，确实需要用户时才 `ask_user`。
 
 ## 5. 修改代码的强制约定
 

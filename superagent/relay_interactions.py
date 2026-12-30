@@ -4,6 +4,7 @@ import logging
 import time
 import uuid
 
+from .acp_runner import auto_permission_response
 from .relay_catalog import safe_id, text
 
 log = logging.getLogger("superagent")
@@ -64,13 +65,22 @@ class RelayInteractions:
         self.store = mail.store
         self.cfg = mail.cfg
 
+    def full_access(self, message):
+        """仅派发任务继承自动执行策略。回执、进度、交互及自唤醒沿用原权限。"""
+        return self.cfg.approval_policy == "auto" and message["kind"] == "task"
+
     def _open(self, agent_id, message_id, request_id, kind, details):
         if self.mail.service._shutting_down:
             raise ValueError("service shutting down")
         timeout = self.cfg.approval_timeout_sec
-        return self.store.open_review(safe_id(message_id, "message_id"), safe_id(agent_id, "agent_id"),
+        mid = safe_id(message_id, "message_id")
+        agent_id = safe_id(agent_id, "agent_id")
+        auto = kind == "permission" and self.cfg.approval_policy == "auto"
+        if auto:
+            self._check_worker(agent_id)
+        return self.store.open_review(mid, agent_id,
                                       safe_id(request_id, "request_id"), kind, details,
-                                      time.time() + timeout if timeout > 0 else 0)
+                                      time.time() + timeout if timeout > 0 else 0, auto_allow=auto)
 
     def progress(self, agent_id, message_id, request_id, summary):
         return self.store.report_progress(safe_id(agent_id, "agent_id"), safe_id(message_id, "message_id"),
@@ -108,6 +118,17 @@ class RelayInteractions:
         title = payload.get("title") or kind
         if kind == "permission":
             options = payload.get("options", [])
+            if self.full_access(message):
+                active = self.store.agent_message(message["message_id"])
+                if (not active or active["status"] != "running" or turn.cancelled
+                        or self.mail.service._shutting_down):
+                    return {"outcome": {"outcome": "cancelled"}}
+                try:
+                    self._check_worker(active["target_id"])
+                except ValueError:
+                    return {"outcome": {"outcome": "cancelled"}}
+                return auto_permission_response(options)
+
             def unique_option(kind):
                 ids = [o["optionId"] for o in options if o.get("kind") == kind and o.get("optionId")]
                 if len(ids) != 1 or sum(o.get("optionId") == ids[0] for o in options) != 1:

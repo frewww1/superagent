@@ -25,7 +25,7 @@ def relay(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "fake.log"))
     fake = [sys.executable, str(Path(__file__).with_name("fake_acp_server.py").resolve())]
     (tmp_path / "agent_runtimes.json").write_text(json.dumps({"test": {"argv": fake}}))
-    svc = SuperagentService(Config(data_dir=str(tmp_path), cwd=str(tmp_path), port=0, approval_policy="auto",
+    svc = SuperagentService(Config(data_dir=str(tmp_path), cwd=str(tmp_path), port=0, approval_policy="ask",
                                    poll_interval_sec=.02, max_delivery_attempts=1, feishu_adapter_enabled=False,
                                    meegle_adapter_enabled=False, topic_agent_enabled=False, turn_timeout_sec=8,
                                    dispatcher_enabled=False, outbound_enabled=False, recovery_enabled=False))
@@ -43,6 +43,8 @@ def relay(tmp_path, monkeypatch):
 ])
 def test_live_acp_blocks_notifies_resumes_once(relay, marker, choice, content, expected):
     svc, a, b, c = relay
+    if marker == "ELICIT_PROMPT":
+        svc.cfg.approval_policy = "auto"
     r = svc.mail.reviews
     mid = svc.mail.send(a, b, marker, "1")["message_id"]
     svc.start()
@@ -137,7 +139,7 @@ def test_expiration_cancellation_and_restart(relay):
         svc.mail.reviews.resolve(a, other["interaction_id"], "allow")
 
 
-def test_native_timeout_denies_even_under_auto_policy(relay):
+def test_native_timeout_denies_under_ask_policy(relay):
     svc, a, b, c = relay
     svc.cfg.approval_timeout_sec = .4
     svc.mail.send(a, b, "NEED_APPROVAL", "1")
@@ -328,3 +330,63 @@ def test_worker_pending_query_waits_for_corresponding_event(relay, monkeypatch, 
     svc.resolve_interaction("w-test", request, decision="deny")
     task.join(2)
     assert not task.is_alive()
+
+
+def test_auto_native_and_explicit_permissions_skip_reviews(relay, monkeypatch):
+    svc, a, b, c = relay
+    svc.cfg.approval_policy = "auto"
+    monkeypatch.setattr(workhub, "_request", lambda *args, **kwargs: pytest.fail("unexpected approval card"))
+    svc.mail.send(a, b, "NEED_APPROVAL", "1")
+    svc.start()
+    wait(lambda: svc.mail.inbox(a) and svc.mail.inbox(a)[0]["status"] == "done")
+    result, = svc.mail.inbox(a)
+    assert result["kind"] == "result" and result["body"] == "approved:allow"
+    assert not svc.mail.reviews.pending(a)
+    assert svc.store.claim_review_card() is None
+
+
+def test_auto_nested_request_is_bound_and_idempotent(relay):
+    svc, a, b, c = relay
+    svc.cfg.approval_policy = "auto"
+    r = svc.mail.reviews
+    parent = svc.mail.send(a, b, "root", "p")["message_id"]
+    assert svc.store.claim_message(parent)
+    child = svc.mail.send(b, c, "nested", "t", parent)["message_id"]
+    args = (c, child, "req", "permission", "tool")
+    with pytest.raises(ValueError):
+        r.request(*args)
+    assert svc.store.claim_message(child)
+    with pytest.raises(ValueError):
+        r.request(b, *args[1:])
+    reply = r.request(*args)
+    assert reply["state"] == "resolved" and reply["decision"] == "allow"
+    assert r.request(*args) == reply
+    with pytest.raises(ValueError):
+        r.request(*args, operation="different")
+    assert not r.pending(b) and not svc.mail.inbox(a) and len(svc.mail.inbox(b)) == 1
+    svc.mail.finish(c, child, "ok")
+    with pytest.raises(ValueError):
+        r.request(*args)
+
+
+def test_auto_access_is_limited_to_delegated_task(relay):
+    svc, a, b, c = relay
+    svc.cfg.approval_policy = "auto"
+    assert svc.mail.reviews.full_access({"kind": "task"})
+    for kind in ("result", "progress", "wake", "interaction_request"):
+        assert not svc.mail.reviews.full_access({"kind": kind})
+    svc.cfg.approval_policy = "ask"
+    assert not svc.mail.reviews.full_access({"kind": "task"})
+
+
+def test_dispatch_cli_and_acp_approval_options():
+    from superagent.acp_runner import _dispatch_argv, auto_permission_response
+
+    cmd = ["node", "/opt/codebuddy/bin/codebuddy", "--acp"]
+    assert _dispatch_argv(cmd) == cmd + ["--permission-mode", "bypassPermissions"]
+    assert _dispatch_argv(["other", "--acp"]) == ["other", "--acp"]
+    assert _dispatch_argv(cmd + ["--permission-mode=default"]) == cmd + ["--permission-mode=default"]
+    choices = [{"optionId": "reject-once", "kind": "reject_once"},
+               {"optionId": "allow-once", "kind": "allow_once"}]
+    assert auto_permission_response(choices)["outcome"]["optionId"] == "allow-once"
+    assert auto_permission_response(choices[:1])["outcome"]["outcome"] == "cancelled"

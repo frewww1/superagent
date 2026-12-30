@@ -1482,9 +1482,11 @@ class SuperagentService:
             elif kind == "result":
                 live["phase"] = "finishing"
 
+        message = self.store.agent_message(mail_id) if mail_id else None
+        full_access = self.mail.reviews.full_access(message) if message else False
+
         def on_interaction(kind: str, payload: dict):
-            if mail_id:
-                message = self.store.agent_message(mail_id)
+            if message:
                 if message["kind"] == "task":
                     return self.mail.reviews.acp(message, turn, kind, payload)
                 if kind == "permission" and self.cfg.approval_policy != "ask":
@@ -1521,7 +1523,8 @@ class SuperagentService:
                     turn=turn,
                     on_event=on_event,
                     on_interaction=on_interaction,
-                    preserve_mode=bool(mail_id),
+                    preserve_mode=bool(mail_id) and not full_access,
+                    dispatch_full_access=full_access,
                     mcp_servers=self.mail.peer_tools(worker_id, mail_id),
                     timeout=self._turn_timeout(),
                 )

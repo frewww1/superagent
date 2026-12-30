@@ -102,7 +102,8 @@ def test_acp_to_codex_callback_resume_and_ack(svc, monkeypatch):
     sid = svc.mail.endpoint(b)["session_id"]
     assert sid and [p["sessionId"] for p in events(svc, "prompt")] == [sid, sid]
     assert len(events(svc, "new_session")) == len(events(svc, "load_session")) == 1
-    assert not events(svc, "set_config")
+    assert [e["value"] for e in events(svc, "set_config")] == [
+        "fullAccess", "default", "fullAccess", "default"]
     first, second = svc.mail.inbox(a)
     assert first["reply_for"] == one["message_id"] and first["task_status"] == "done"
     assert svc.mail.inbox(a, after=first["seq"]) == [second]
@@ -256,7 +257,9 @@ def test_http_cli_and_mcp(svc, monkeypatch, capsys):
         server.server_close()
 
 
-def test_worker_keeps_ticket_and_never_auto_grants_peer_permissions(svc, monkeypatch):
+@pytest.mark.parametrize("policy", ["auto", "ask"])
+def test_worker_keeps_ticket_and_respects_dispatch_policy(svc, monkeypatch, policy):
+    svc.cfg.approval_policy = policy
     db, cwd = svc.store, svc.cfg.cwd
     monkeypatch.setattr(svc.mail, "_queue_codex", lambda *args: None)
     a = reg(svc)
@@ -270,16 +273,22 @@ def test_worker_keeps_ticket_and_never_auto_grants_peer_permissions(svc, monkeyp
     assert status(svc, m) == "queued"
     db.update_ticket("t-one", status="open")
     svc.start()
-    wait_for(lambda: svc.mail.reviews.pending(a))
-    assert status(svc, m) == "running"
-    review, = svc.mail.reviews.pending(a)
-    svc.mail.reviews.resolve(a, review["interaction_id"], "deny")
+    if policy == "ask":
+        wait_for(lambda: svc.mail.reviews.pending(a))
+        assert status(svc, m) == "running"
+        review, = svc.mail.reviews.pending(a)
+        svc.mail.reviews.resolve(a, review["interaction_id"], "deny")
     wait_for(lambda: status(svc, m) == "done")
     assert db.get_worker("w-one")["ticket_id"] == "t-one"
-    assert events(svc, "permission_result")[0]["optionId"] != "allow"
-    assert not events(svc, "set_config")
-    assert svc.mail.inbox(a)[0]["kind"] == "interaction_request"
-    assert svc.mail.inbox(a)[1]["reply_for"] == m["message_id"]
+    assert svc.mail.inbox(a)[-1]["reply_for"] == m["message_id"]
+    if policy == "ask":
+        assert events(svc, "permission_result")[0]["optionId"] == "deny"
+        assert not events(svc, "set_config")
+        assert svc.mail.inbox(a)[0]["kind"] == "interaction_request"
+    else:
+        assert events(svc, "permission_result")[0]["optionId"] == "allow"
+        assert [e["value"] for e in events(svc, "set_config")] == ["fullAccess", "default"]
+        assert len(svc.mail.inbox(a)) == 1
 
 
 def test_unknown_delivery_cannot_silently_replay_or_leak(svc, monkeypatch):

@@ -1688,7 +1688,7 @@ class Store:
                            "WHERE interaction_id=?", (target, route["message_id"], notice["message_id"], iid))
         return self.interaction(iid)
 
-    def open_review(self, task_id, child_id, request, kind, details, deadline):
+    def open_review(self, task_id, child_id, request, kind, details, deadline, *, auto_allow=False):
         with self._lock, self._conn:
             task = self.agent_message(task_id)
             if (not task or task["target_id"] != child_id or task["kind"] != "task"
@@ -1706,6 +1706,11 @@ class Store:
                 "INSERT INTO agent_interactions(interaction_id,task_id,child_id,request_id,kind,details,"
                 "deadline,created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (iid, task_id, child_id, request, kind, json.dumps(details), deadline, _now()))
+            if auto_allow and kind == "permission":
+                # 保留请求键和已执行决议，重复请求不得新增通知或覆盖之前的答复。
+                self._conn.execute("UPDATE agent_interactions SET state='resolved',decision='allow' "
+                                   "WHERE interaction_id=?", (iid,))
+                return self.interaction(iid)
             return self._notice(iid, task)
 
     def _retire_notice(self, notice_id):
