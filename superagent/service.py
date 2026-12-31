@@ -222,6 +222,9 @@ class SuperagentService:
             return
         self._stop_event.clear()
         self._shutting_down = False
+        if (self.cfg.feishu_dispatch_chat_id and self.cfg.mobile_dispatch()
+                and self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled):
+            self._upgrade_confirmation_cards()
         if (self.cfg.feishu_dispatch_chat_id and self.cfg.feishu_confirm_port
                 and self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled):
             from .dispatch_confirm import ConfirmServer
@@ -232,7 +235,8 @@ class SuperagentService:
                 self.cfg.feishu_confirm_port = 0
                 logger.exception("本机群卡确认端口不可用，停用本机确认按钮")
             else:
-                self._upgrade_confirmation_cards()
+                if not self.cfg.mobile_dispatch():
+                    self._upgrade_confirmation_cards()
         self.store.recover_messages()
         relay_runner.reconcile(self.mail)
         self.mail.resume_codex_watchers()
@@ -476,7 +480,9 @@ class SuperagentService:
                     if candidate.get(k)}
                 thread_reply_target.setdefault("channel", cref.get("type") or "feishu")
         ticket_id = "t-" + uuid.uuid4().hex[:9]
-        use_card = (source == "feishu" and policy == "confirm" and self.cfg.workhub_cards_enabled
+        eligible = source == "feishu" or (source == "meegle" and self.cfg.mobile_dispatch()
+                                           and self.cfg.feishu_dispatch_chat_id)
+        use_card = (eligible and policy == "confirm" and self.cfg.workhub_cards_enabled
                     and self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled)
         self.store.create_ticket(
             ticket_id=ticket_id, super_id=sup["super_id"], title=title,
@@ -943,13 +949,43 @@ class SuperagentService:
                 continue
             ticket = self.store.get_ticket(key[len(prefix):])
             scope = decision_scope(self.store, ticket)
-            if not scope or (binding.get("scope") == scope and binding.get("decision_id")
-                             and binding.get("confirm_port") == self.cfg.feishu_confirm_port):
+            if not scope:
+                continue
+            if self.cfg.mobile_dispatch():
+                # Startup can upgrade an already-issued choice. Never create a private approval here.
+                if binding.get("mobile") and (not binding.get("claim") or (
+                        not ticket["workhub_card_id"] and binding.get("scope") == scope)):
+                    continue
+            elif (binding.get("scope") == scope and binding.get("decision_id")
+                  and binding.get("confirm_port") == self.cfg.feishu_confirm_port):
                 continue
             notice = self._dispatch_notice(ticket, "confirm")
             if notice:
                 notice["refresh_message_id"] = binding["message_id"]
                 self.store.update_ticket(ticket["ticket_id"], dispatch_notice=notice)
+
+    def attach_mobile_choice(self, tid, expected_mid):
+        """Explicit migration for one verified pending group message. Not invoked on startup."""
+        chat = self.cfg.feishu_dispatch_chat_id
+        if not (chat and self.cfg.mobile_dispatch() and self.cfg.workhub_cards_enabled
+                and self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled):
+            raise ServiceError("需要启用本人群和 WorkHub 移动确认")
+        key = chat + ":" + tid
+        binding = self.store.get_adapter_state("dispatch_cards", key, {})
+        ticket = self.store.get_ticket(tid)
+        scope = decision_scope(self.store, ticket)
+        if (not scope or not expected_mid or binding.get("message_id") != expected_mid
+                or binding.get("phase") != "confirm" or binding.get("scope") != scope
+                or ticket["source"] not in ("feishu", "meegle") or ticket["workhub_card_id"]
+                or any(a.get("kind") == "dispatch_confirm" for a in ticket["outbound"])):
+            return False
+        card = self._new_outbound_action(
+            ticket, "dispatch_confirm", {"channel": "workhub", "is_owner": True},
+            ticket["open_question"], action_id="wh-" + uuid.uuid4().hex)
+        card["mobile_owner"] = True
+        notice = self._dispatch_notice(ticket, "confirm")
+        notice["refresh_message_id"] = expected_mid
+        return self.store.attach_mobile_choice(ticket, key, binding, card, notice)
 
     def _request_ticket_confirmation(self, ticket: dict) -> str:
         question = f"确认执行工单「{ticket.get('title') or ticket['ticket_id']}」？"
@@ -958,6 +994,8 @@ class SuperagentService:
             card = self._new_outbound_action(
                 ticket, "dispatch_confirm", {"channel": "workhub", "is_owner": True},
                 question, action_id=ticket["workhub_card_id"])
+            if self.cfg.mobile_dispatch():
+                card["mobile_owner"] = True
         notice = self._dispatch_notice(ticket, "confirm")
         if not self.store.request_ticket_confirmation(ticket, question, card, notice):
             return ""
@@ -978,6 +1016,8 @@ class SuperagentService:
         if not action or action["status"] != "sent":
             return "", "not_found"
         message_id = action["provider_message_id"]
+        if ticket["source"] != "feishu" and not (ticket["source"] == "meegle" and action.get("mobile_owner")):
+            return "", "not_found"
         if action.get("answer_channel") == "dispatch_group":
             return message_id, "not_found"
         if action.get("choice"):

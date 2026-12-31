@@ -110,6 +110,7 @@ class Config:
     feishu_owner_chat_id: str = ""
     feishu_dispatch_chat_id: str = ""
     feishu_confirm_port: int = 8766
+    feishu_mobile: bool = False
     outbound_max_attempts: int = 5
     outbound_echo_ttl_sec: float = 600.0
     feishu_adapter_enabled: bool = True
@@ -288,4 +289,12 @@ class Config:
                 path = Path(cfg.data_dir) / "dispatch_chat_id"
                 chat = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
             cfg.feishu_dispatch_chat_id = chat.strip()
+        if "feishu_mobile" not in overrides:
+            path = Path(cfg.data_dir) / "dispatch_mobile"
+            enabled = bool(cfg.feishu_dispatch_chat_id and path.is_file()
+                           and path.read_text(encoding="utf-8-sig").strip() == cfg.feishu_dispatch_chat_id)
+            cfg.feishu_mobile = _env_bool("SUPERAGENT_FEISHU_MOBILE", enabled)
         return cfg
+
+    def mobile_dispatch(self):
+        return self.feishu_mobile or (Path(self.data_dir) / "dispatch_bot.json").is_file()

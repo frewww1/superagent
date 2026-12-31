@@ -299,6 +299,10 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
 
+## 移动端与群机器人（R31）
+
+移动端使用飞书消息定位链接进入 WorkHub 本人选择卡，免去跨设备访问服务主机。私有群的自定义机器人负责提醒。打开链接不会授权。Webhook 只传递通知卡，不能接收选择或请求派发。尚无本人卡的旧单可对专用群原卡点赞，或按卡片提示发送领卡码，仅请求本人卡。原有本人群卡升级时仍按原消息 ID 更新，机器人通知在状态改变时独立投递。详见 D-033。
+
 ## 主路由与派发选择（R30）
 
 Superagent 汇总事件、选择执行者、跟踪和验收。创建主路由用 `create_superagent(router_agent="new:codebuddy")`，创建工单或 Worker 用 `worker_agent="agent:运行时:别名"`。也可由 `route_thread_message` 的 new_ticket 指定。CLI 的 create-super 与 spawn 分别提供 --router-agent 和 --worker-agent。托管会话只接受可新建的 ACP 目标。新主会话、工单 Worker 省略时默认 codebuddy，现有会话续用保存的入口。Relay 的 `send_agent_task` 和 `delegate` 省略 target_id 默认选择 `new:codebuddy`，仍需服务已配置该运行时。可用 `list_agents` 查询各目标。

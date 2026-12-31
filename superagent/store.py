@@ -1335,6 +1335,27 @@ class Store:
                     (tid, "outbound_queued", "WorkHub 本人确认卡 " + card["action_id"], now))
             return True
 
+    def attach_mobile_choice(self, ticket, key, binding, card, notice):
+        tid, now = ticket["ticket_id"], _now()
+        actions = list(ticket["outbound"]) + [card]
+        if not self._append_dispatch_notice(actions, notice):
+            return False
+        with self._lock, self._conn:
+            if not self._conn.execute(
+                "UPDATE tickets SET workhub_card_id=?,outbound=?,outbound_pending=1,updated_at=? "
+                "WHERE ticket_id=? AND updated_at=? AND status='waiting_human' AND waiting_on='human' "
+                "AND dispatch_policy='confirm' AND workhub_card_id='' AND source IN ('feishu','meegle') "
+                "AND NOT EXISTS(SELECT 1 FROM workers WHERE ticket_id=? AND status IN "
+                "('queued','starting','running','needs_attention')) AND EXISTS (SELECT 1 FROM adapter_state "
+                "WHERE adapter='dispatch_cards' AND state_key=? AND value=?)",
+                (card["action_id"], json.dumps(actions, ensure_ascii=False), now, tid, ticket["updated_at"],
+                 tid, key, json.dumps(binding, ensure_ascii=False))).rowcount:
+                return False
+            self._conn.execute(
+                "INSERT INTO ticket_history(ticket_id,kind,content,created_at) VALUES(?,?,?,?)",
+                (tid, "outbound_queued", "WorkHub 移动选择卡 " + card["action_id"], now))
+            return True
+
     def confirmation_seq(self, tid: str) -> int:
         """仅未被处理过的最近一轮派发确认可用，排除 Worker 本身等待输入。"""
         with self._lock:
@@ -1351,7 +1372,9 @@ class Store:
         tid, now = ticket["ticket_id"], _now()
         waiting = status == "waiting_human"
         queued = self._append_dispatch_notice(ticket["outbound"], notice)
-        extra = " AND source='feishu'"
+        mobile = any(a.get("kind") == "dispatch_confirm" and a.get("action_id") == action_id
+                     and a.get("mobile_owner") for a in ticket["outbound"])
+        extra = " AND source IN ('feishu','meegle')" if mobile else " AND source='feishu'"
         params = ()
         if group_key:
             if not binding or not binding.get("message_id") or not binding.get("decision_id"):

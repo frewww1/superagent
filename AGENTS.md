@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-032）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-033）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -62,6 +62,7 @@ superagent/
   codex_runner.py 本地 Codex CLI 任务执行、查询和回投
   codex_app_server.py Codex App Server 恢复、排队、回合归属及自动回传
   store.py       SQLite schema、迁移与 DAO（唯一 SQL 驻地）
+  dispatch_bot.py  群机器人校验、Webhook 投递与回读，禁止打印密钥
   dispatch_cards.py  本人通知群的工单卡片渲染、定位和更新
   dispatch_confirm.py / confirm.html  独立本机确认页与一次性选择，GET 不执行决定
   workhub.py     WorkHub Agent Dispatch 的本人确认卡和结构化回传
@@ -275,6 +276,8 @@ python -m pytest tests -q          # 全量通过
 | 路由/openspec | `SUPERAGENT_ROUTER_SKILL` / `SUPERAGENT_AGENT` / `SUPERAGENT_REVIEW_WORKFLOW` / `SUPERAGENT_OPENSPEC_CHANGES_DIR` | `superagent-router` / `superagent` / `sgr-review` / 空 | 技能名、agent md 名、评审工作流、变更目录 |
 | Topic | `SUPERAGENT_TOPIC_AGENT` / `_MAX_BATCH` / `SUPERAGENT_ADAPTER_AGGREGATE_WINDOW_SEC` / `SUPERAGENT_TOPIC_CANDIDATE_*` / `SUPERAGENT_TOPIC_MAX_PENDING` / `SUPERAGENT_TOPIC_CLEANUP_INTERVAL_SEC` / `SUPERAGENT_TOPIC_RESOLVED_RETENTION_SEC` / `SUPERAGENT_TOPIC_BACKFILL_*` | 开启 / 30 / 120s / … / 500 / 3600 / 86400 / 开启 | 话题归属、静默交接、清理与回溯 |
 | 外发 | `SUPERAGENT_OUTBOUND` / `_POLL_INTERVAL_SEC` / `SUPERAGENT_FEISHU_SEND_CLI` / `SUPERAGENT_OWNER_FEISHU_OPEN_ID` / `_OWNER_FEISHU_CHAT_ID` / `_MAX_ATTEMPTS` / `_ECHO_TTL_SEC` | `1` / 2.0 / `larkcli-plus` / 空 / 空 / 5 / 600 | 工单 outbound 发送与目标解析 |
+| 跨设备确认 | SUPERAGENT_FEISHU_MOBILE | 数据目录 dispatch_mobile 文件指定当前群 | 跳转到飞书内 WorkHub 原卡，已绑定群机器人始终使用移动卡 |
+| 群通知机器人 | 数据目录 dispatch_bot.json | 未绑定 | 仅限校验过的专用群，绑定命令 python -m superagent.dispatch_bot |
 | 群卡本机确认 | SUPERAGENT_FEISHU_CONFIRM_PORT | 8766 | 只监听 127.0.0.1，0 关闭。链接预览不能执行工单 |
 | 派发通知群 | `SUPERAGENT_FEISHU_DISPATCH_CHAT_ID` | 数据目录 dispatch_chat_id 文件，缺省关闭 | 仅本人私有群，禁止回退来源群，确认仅限 R28 本人操作 |
 | 工单确认卡 | `SUPERAGENT_WORKHUB_CARDS` | `1` | 新飞书 confirm 工单由 WorkHub 私聊确认 |

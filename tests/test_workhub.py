@@ -710,3 +710,256 @@ def test_confirm_readback_requires_owner_message_and_live_card(dispatch_group, m
             dc.decide(svc,tid,"execute",token,submit=True)
         message[k]=before
     assert dc.decide(svc,tid,"defer",token,submit=True)["phase"]=="deferred"
+
+
+def _mobile(dispatch_group, monkeypatch):
+    svc, stub, info, sent = dispatch_group
+    from superagent import adapters
+    svc.cfg.feishu_mobile = True
+    previous = adapters._run_cli
+
+    def run(command, args, **kwargs):
+        if args[:2] == ["im", "+messages-mget"]:
+            tid = stub.cards[int(args[3].split("_")[-1])-1]["ask"]["questions"][0]["header"]
+            return {"data":{"messages":[{"message_id":args[3],"msg_type":"interactive","deleted":False,
+                    "sender":{"sender_type":"app","id":"cli_owner"},"chat_id":"oc_owner",
+                    "content":tid+" 执行 暂缓 取消",
+                    "message_app_link":"https://applink.feishu.cn/client/chat/open?openChatId=oc_owner&position=7"}]}}
+        if args[:2] == ["im", "+chat-members-list"]:
+            return {"data":{"chat_id":"oc_dispatch","bots":[{"app_id":"cli_superagent"}]}}
+        return previous(command,args,**kwargs)
+
+    monkeypatch.setattr(adapters, "_run_cli", run)
+    return svc, stub, info, sent
+
+
+@pytest.mark.parametrize("source", ["feishu","meegle"])
+@pytest.mark.parametrize("index,status", [(0, "open"), (1, "waiting_human"), (2, "cancelled")])
+def test_cross_device_choice(dispatch_group, monkeypatch, source, index, status):
+    svc, stub, _, sent = _mobile(dispatch_group, monkeypatch)
+    tid = new_ticket(svc, source=source)
+    svc._dispatcher_once()
+    assert svc.process_outbound_once()["sent"] == 2
+    assert len(sent) == len(stub.cards) == 1
+    assert "127.0.0.1" not in sent[0] and "/confirm#" not in sent[0]
+    action, = json.loads(sent[0])["elements"][-1]["actions"]
+    assert action["url"].endswith("openChatId=oc_owner&position=7")
+    assert svc.store.get_ticket(tid)["status"] == "waiting_human"
+    svc._upgrade_confirmation_cards()
+    assert not svc.process_outbound_once()["sent"]
+    stub.choose(index)
+    svc.process_outbound_once()
+    assert svc.store.get_ticket(tid)["status"] == status
+    assert len([e for e in svc.store.list_ticket_history(tid) if e["kind"] == "workhub_choice"]) == 1
+    stub.choose(index, seq=2)
+    svc.process_outbound_once()
+    assert len([e for e in svc.store.list_ticket_history(tid) if e["kind"] == "workhub_choice"]) == 1
+
+
+def test_mobile_explicit_upgrade_is_bound_once(dispatch_group, monkeypatch):
+    svc, stub, _, sent = dispatch_group
+    svc.cfg.workhub_cards_enabled = False
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    assert len(sent)==1 and "/confirm#" in sent[0]
+    svc.cfg.workhub_cards_enabled = True
+    _mobile(dispatch_group, monkeypatch)
+    svc._upgrade_confirmation_cards()
+    assert svc.process_outbound_once()["sent"] == 1 and not stub.cards
+    assert "领卡" in sent[-1] and "127.0.0.1" not in sent[-1]
+    assert not svc.attach_mobile_choice(tid, "om_wrong")
+    assert svc.attach_mobile_choice(tid, "om_group1")
+    assert not svc.attach_mobile_choice(tid, "om_group1")
+    assert svc.process_outbound_once()["sent"] == 2
+    assert len(stub.cards)==1 and "127.0.0.1" not in sent[-1]
+    assert "applink.feishu.cn" in sent[-1]
+    assert svc.store.get_ticket(tid)["status"] == "waiting_human"
+    svc._upgrade_confirmation_cards()
+    assert not svc.process_outbound_once()["sent"]
+
+
+def test_webhook_binding_and_idempotent_readback(dispatch_group, monkeypatch):
+    from superagent import adapters, dispatch_bot
+    svc, stub, info, sent = _mobile(dispatch_group, monkeypatch)
+    info["bot_count"] = "1"
+    cli = adapters._run_cli
+    posts = []
+    visible = [True]
+    hook = "https://open.feishu.cn/open-apis/bot/v2/hook/" + "b"*36
+
+    def post(bot, payload):
+        posts.append(payload)
+        if payload["msg_type"] == "interactive":
+            raise workhub.DeliveryUnknown("lost response")
+
+    def run(command, args, **kwargs):
+        if args[:2] == ["im", "+chat-messages-list"]:
+            msgs = [{"chat_id":"oc_dispatch", "message_id":f"om_bot{i}", "deleted":False,
+                     "msg_type":msg["msg_type"], "content":json.dumps(msg),
+                     "sender":{"id":"cli_bot","sender_type":"app"}} for i,msg in enumerate(posts)]
+            return {"data":{"messages":msgs if visible[0] else []}}
+        return cli(command, args, **kwargs)
+
+    monkeypatch.setattr(adapters, "_run_cli", run)
+    monkeypatch.setattr(dispatch_bot, "_post", post)
+    monkeypatch.setattr(dispatch_bot.time, "sleep", lambda _:None)
+    dispatch_bot.bind(svc.cfg, hook)
+    assert len(posts)==1 and "活动" not in str(posts)
+    assert dispatch_bot.configured(svc.cfg)["sender"]=="cli_bot"
+    visible[0] = False
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    result = svc.process_outbound_once(now=1)
+    assert result["sent"]==1 and result["failed"]==1 and not sent
+    assert len(posts)==2 and "card" in posts[1] and hook not in str(posts)
+    assert "127.0.0.1" not in str(posts) and "applink.feishu.cn" in str(posts)
+    visible[0] = True
+    assert svc.process_outbound_once(now=100)["sent"]==1
+    assert len(posts)==2 and not sent
+    assert svc.store.get_adapter_state("dispatch_cards", "oc_dispatch:"+tid)["message_id"]=="om_bot1"
+    stub.choose(2)
+    svc.process_outbound_once()
+    assert len(posts)==3 and "已取消" in str(posts[-1]) and not sent
+    assert hook not in str(svc.store.get_ticket(tid))
+    info["bot_count"]="2"
+    with pytest.raises(adapters.AdapterError):
+        adapters._verify_dispatch_chat(svc.cfg)
+    svc.cfg.feishu_dispatch_chat_id="oc_another"
+    with pytest.raises(ValueError):
+        dispatch_bot.configured(svc.cfg)
+
+
+def test_webhook_rejects_redirect_and_invalid_addresses(monkeypatch):
+    from superagent import dispatch_bot
+    from unittest.mock import MagicMock
+    for bad in ("http://open.feishu.cn/open-apis/bot/v2/hook/secret", "https://other.example/",
+                "https://open.feishu.cn@other.invalid/open-apis/bot/v2/hook/"+"c"*30):
+        with pytest.raises(ValueError):
+            dispatch_bot._path(bad)
+    http = MagicMock()
+    conn = http.return_value
+    conn.getresponse.return_value.status=302
+    conn.getresponse.return_value.read.return_value=b'{"code":0}'
+    monkeypatch.setattr(dispatch_bot.http.client, "HTTPSConnection", http)
+    bot = {"webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/"+"z"*32, "secret":"private"}
+    with pytest.raises(workhub.DeliveryUnknown):
+        dispatch_bot._post(bot, {"msg_type":"text"})
+    assert http.call_count==1 and http.call_args.args==("open.feishu.cn",)
+    payload=json.loads(conn.request.call_args.args[2])
+    assert payload["sign"] and "private" not in str(payload)
+
+
+@pytest.mark.parametrize("by_reaction", [False, True])
+def test_mobile_claim_only_requests_own_choice_once(dispatch_group, monkeypatch, by_reaction):
+    from superagent import adapters
+    svc, stub, info, sent = dispatch_group
+    svc.cfg.workhub_cards_enabled = False
+    tid = new_ticket(svc, source="meegle")
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    _mobile(dispatch_group, monkeypatch)
+    svc.cfg.workhub_cards_enabled = True
+    svc._upgrade_confirmation_cards()
+    svc.process_outbound_once()
+    card = svc.store.get_adapter_state("dispatch_cards", "oc_dispatch:"+tid)
+    command = "领卡 " + card["claim"]
+    assert command in sent[-1]
+    run = adapters._run_cli
+    owner = {"sender_type": "user", "id": "ou_self"}
+    other = {"sender_type": "user", "id": "ou_other"}
+    message = {"message_id": "om_group1", "chat_id": "oc_dispatch", "msg_type": "interactive",
+               "message_position": "50", "content": sent[-1], "sender": owner, "deleted": False}
+    incoming = dict(message, message_id="om_text", msg_type="text", message_position="51", content="执行")
+    reaction = {"operator": {"operator_type": "user", "operator_id": "ou_other"},
+                "reaction_type": {"emoji_type": "THUMBSUP"}, "action_time": str(card["claim_since"]+1000)}
+
+    def mock(cli, args, **kwargs):
+        if args[:2] == ["im", "+chat-messages-list"]:
+            return {"data": {"messages": [incoming]}}
+        if args[:4] == ["im", "+messages-mget", "--message-ids", "om_group1"]:
+            return {"data": {"messages": [message]}}
+        if args[:3] == ["im", "reactions", "list"]:
+            return {"data": {"items": [reaction]}}
+        return run(cli, args, **kwargs)
+
+    monkeypatch.setattr(adapters, "_run_cli", mock)
+    poll = lambda: adapters._mobile_requests(svc, svc.cfg)
+    poll()
+    if by_reaction:
+        message["reactions"] = [{"count": 1}]
+        poll()
+        reaction["operator"]["operator_id"] = "ou_self"
+        reaction["action_time"] = str(card["claim_since"]-1)
+        poll()
+        reaction["action_time"] = str(card["claim_since"]+2000)
+    else:
+        incoming.update(content=command, sender=other)
+        poll()
+        incoming.update(sender=owner, message_position="49")
+        poll()
+        incoming.update(message_position="51", content=json.dumps({"text": command}))
+    message["deleted"] = True
+    poll()
+    message.update(deleted=False, sender=other)
+    poll()
+    message.update(sender=owner)
+    assert not svc.store.get_ticket(tid)["workhub_card_id"]
+    assert not svc.process_outbound_once()["sent"]
+    poll()
+    poll()
+    assert svc.process_outbound_once()["sent"] == 2
+    assert len(stub.cards) == 1 and "applink.feishu.cn" in sent[-1]
+    assert svc.store.get_ticket(tid)["status"] == "waiting_human"
+    poll()
+    assert not svc.process_outbound_once()["sent"]
+    stub.choose(0)
+    svc.process_outbound_once()
+    assert svc.store.get_ticket(tid)["status"] == "open"
+
+
+def test_mobile_link_checks_original_and_retries_only_group(dispatch_group, monkeypatch):
+    from superagent import adapters
+    svc, stub, _, sent = _mobile(dispatch_group, monkeypatch)
+    run = adapters._run_cli
+    faults = [{"deleted": True}, {"chat_id": "oc_other"}, {"content": "unrelated"},
+              {"message_app_link": "https://example.com/fake"}, {"sender": {"sender_type": "user"}}]
+
+    def mock(cli, args, **kwargs):
+        response = run(cli, args, **kwargs)
+        if args[:2] == ["im", "+messages-mget"] and faults:
+            response["data"]["messages"][0].update(faults.pop())
+        return response
+
+    monkeypatch.setattr(adapters, "_run_cli", mock)
+    svc.cfg.outbound_max_attempts = 7
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    for i in range(5):
+        assert svc.process_outbound_once(now=i*1000+1)["failed"] == 1
+        assert len(stub.cards) == 1 and not sent
+    assert svc.process_outbound_once(now=6000)["sent"] == 1
+    assert len(stub.cards) == len(sent) == 1
+    assert svc.store.get_ticket(tid)["status"] == "waiting_human"
+
+
+def test_webhook_verification_failure_never_enables_bot(dispatch_group, monkeypatch):
+    from superagent import adapters, dispatch_bot
+    svc, _, info, sent = _mobile(dispatch_group, monkeypatch)
+    old = adapters._run_cli
+    info["bot_count"] = "1"
+
+    def mock(cli, args, **kwargs):
+        if args[:2] == ["im", "+chat-messages-list"]:
+            return {"data": {"messages": []}}
+        return old(cli, args, **kwargs)
+
+    monkeypatch.setattr(adapters, "_run_cli", mock)
+    monkeypatch.setattr(dispatch_bot, "_post", lambda *_: None)
+    monkeypatch.setattr(dispatch_bot.time, "sleep", lambda _: None)
+    with pytest.raises(workhub.DeliveryUnknown):
+        dispatch_bot.bind(svc.cfg, "https://open.feishu.cn/open-apis/bot/v2/hook/" + "b"*36)
+    assert dispatch_bot.configured(svc.cfg) is None
+    with pytest.raises(adapters.AdapterError):
+        adapters._verify_dispatch_chat(svc.cfg)
+    assert not sent

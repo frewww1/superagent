@@ -3,10 +3,12 @@ import hashlib
 import json
 import re
 import secrets
+import time
 import uuid
 from urllib.parse import quote
 
 from .workhub import DeliveryUnknown
+from . import dispatch_bot
 
 CARD_PREFIX = "【AI回复】Superagent · 工单派发"
 PHASES = {
@@ -47,7 +49,7 @@ def decision_scope(store, ticket):
     return hashlib.sha256(json.dumps(snapshot, ensure_ascii=False).encode()).hexdigest()
 
 
-def dispatch_card(ticket, phase, port, confirmation_url="", *, decision_id="", confirm_port=0):
+def dispatch_card(ticket, phase, port, confirmation_url="", *, decision_id="", confirm_port=0, mobile=False, claim=""):
     label, color = PHASES[phase]
     tid = ticket["ticket_id"]
     title = " ".join(ticket["title"].split()).removeprefix("[待确认]").strip()[:120]
@@ -56,7 +58,11 @@ def dispatch_card(ticket, phase, port, confirmation_url="", *, decision_id="", c
     elements = [{"tag": "div", "text": {"tag": "plain_text", "content": title or tid}}]
     if phase == "confirm":
         hint = "请在 WorkHub 本人确认卡或主会话处理。" if ticket.get("workhub_card_id") else "请在主会话按工单号确认。"
-        if decision_id and confirm_port:
+        if mobile and claim:
+            hint = f"请给这张卡点「赞」，或在本群发送「领卡 {claim}」。WorkHub 会私发选择卡，领卡不会派发。"
+        elif mobile and confirmation_url:
+            hint = "打开本人选择卡，选择执行、暂缓或取消，然后提交。"
+        elif decision_id and confirm_port:
             hint = "在本机选择并确认。打开链接不会自动执行。"
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": hint}})
     elements.extend([
@@ -67,7 +73,13 @@ def dispatch_card(ticket, phase, port, confirmation_url="", *, decision_id="", c
              "text": {"tag": "plain_text", "content": "查看工单（本机）"},
              "url": f"http://127.0.0.1:{int(port)}/ui/tickets?ticket={quote(tid, safe='')}"}]},
     ])
-    if phase == "confirm" and decision_id and confirm_port:
+    if mobile:
+        elements.pop()  # Never send a loopback URL or a local action token to a phone.
+        if phase == "confirm" and confirmation_url:
+            elements.append({"tag": "action", "actions": [{
+                "tag": "button", "type": "primary",
+                "text": {"tag": "plain_text", "content": "确认派发 · 打开选择卡"}, "url": confirmation_url}]})
+    if not mobile and phase == "confirm" and decision_id and confirm_port:
         buttons = []
         for action, name in CHOICES.items():
             url = (f"http://127.0.0.1:{int(confirm_port)}/confirm#"
@@ -75,7 +87,7 @@ def dispatch_card(ticket, phase, port, confirmation_url="", *, decision_id="", c
             buttons.append({"tag": "button", "type": {"execute": "primary", "cancel": "danger"}.get(action, "default"),
                             "text": {"tag": "plain_text", "content": name}, "url": url})
         elements.insert(-1, {"tag": "action", "actions": buttons})
-    if phase == "confirm" and confirmation_url:
+    if not mobile and phase == "confirm" and confirmation_url:
         elements[-1]["actions"].insert(0, {
             "tag": "button", "type": "primary",
             "text": {"tag": "plain_text", "content": "去 WorkHub 确认"},
@@ -91,7 +103,7 @@ def _message(run, mid):
     return next((m for m in messages if m.get("message_id") == mid), {})
 
 
-def _confirmation_url(ticket, run):
+def _confirmation_url(ticket, run, *, strict=False):
     """从已投递的本人原卡读取飞书定位链接，不接受工单文字里的链接。"""
     aid = ticket.get("workhub_card_id")
     if not aid:
@@ -105,6 +117,11 @@ def _confirmation_url(ticket, run):
         except Exception:
             return ""
         url = msg.get("message_app_link") or ""
+        if strict and (msg.get("deleted") is not False or (msg.get("sender") or {}).get("sender_type") != "app"
+                       or ticket["ticket_id"] not in (msg.get("content") or "")
+                       or not msg.get("chat_id") or f"openChatId={msg['chat_id']}&" not in url
+                       or not all(label in msg["content"] for label in CHOICES.values())):
+            return ""
         if (not msg.get("deleted") and msg.get("msg_type") == "interactive"
                 and re.fullmatch(r"https://applink\.feishu\.cn/client/chat/open\?openChatId=oc_[\w-]+&position=\d+", url)):
             return url
@@ -119,7 +136,7 @@ def _expired(run, mid, chat, error):
     return msg.get("chat_id") == chat and msg.get("deleted") is True
 
 
-def deliver_dispatch_card(store, cfg, ticket, phase, run, extract_id, *, refresh_mid=""):
+def deliver_dispatch_card(store, cfg, ticket, phase, run, extract_id, *, refresh_mid="", action_id=""):
     """调用方已核实群归属。回填与常规出站共用群和工单的消息绑定。"""
     chat, tid = cfg.feishu_dispatch_chat_id, ticket["ticket_id"]
     key = f"{chat}:{tid}"
@@ -127,18 +144,41 @@ def deliver_dispatch_card(store, cfg, ticket, phase, run, extract_id, *, refresh
     mid = previous.get("message_id", "")
     if refresh_mid and (mid != refresh_mid or previous.get("phase") != "confirm"):
         raise DeliveryUnknown("派发卡已更换，跳过旧卡升级")
-    url = _confirmation_url(ticket, run) if phase == "confirm" else ""
-    scope = decision_scope(store, ticket) if phase == "confirm" and cfg.feishu_confirm_port else ""
+    bot = dispatch_bot.configured(cfg)
+    mobile = cfg.mobile_dispatch()
+    url = _confirmation_url(ticket, run, strict=mobile) if phase == "confirm" else ""
+    if mobile and phase == "confirm" and ticket.get("workhub_card_id") and not url:
+        raise RuntimeError("尚未核实 WorkHub 本人选择卡，等待原卡可用")
+    scope = decision_scope(store, ticket) if phase == "confirm" and cfg.feishu_confirm_port and not mobile else ""
     decision_id = ""
     if scope:
         if previous.get("scope") == scope and previous.get("phase") == phase:
             decision_id = previous.get("decision_id", "")
         decision_id = decision_id or secrets.token_urlsafe(24)
-    card = dispatch_card(ticket, phase, cfg.port, url, decision_id=decision_id, confirm_port=cfg.feishu_confirm_port)
+    claim = ""
+    if (mobile and phase == "confirm" and not url and cfg.workhub_cards_enabled
+            and ticket["source"] in ("feishu", "meegle")
+            and not any(a.get("kind") == "dispatch_confirm" for a in ticket["outbound"])):
+        scope = decision_scope(store, ticket)
+        if scope:
+            claim = previous.get("claim") if previous.get("scope") == scope else ""
+            claim = claim or secrets.token_hex(4)
+    card = dispatch_card(ticket, phase, cfg.port, url, decision_id=decision_id,
+                         confirm_port=cfg.feishu_confirm_port, mobile=mobile, claim=claim)
     content = json.dumps(card, ensure_ascii=False, separators=(",", ":"))
     digest = hashlib.sha256(content.encode()).hexdigest()
     if mid and previous.get("digest") == digest:
         return {"message_id": mid}
+    extra = {"mobile": True} if mobile else {}
+    if claim:
+        extra.update(claim=claim, scope=scope, claim_since=int(time.time() * 1000))
+    if bot and (not refresh_mid or previous.get("bot")):
+        mid = dispatch_bot.deliver(store, bot, run, card, action_id)
+        store.set_adapter_state("dispatch_cards", key, {
+            "message_id": mid, "digest": digest, "phase": phase, "bot": True, **extra})
+        return {"message_id": mid}
+    if previous.get("bot"):
+        raise DeliveryUnknown("原卡属于机器人，请恢复派发群机器人绑定")
     if mid:
         try:
             run(["im", "messages", "patch", "--message-id", mid, "--data",
@@ -155,6 +195,7 @@ def deliver_dispatch_card(store, cfg, ticket, phase, run, extract_id, *, refresh
         if not mid:
             raise DeliveryUnknown("飞书未返回卡片消息编号，请核实通知群")
     state = {"message_id": mid, "digest": digest, "phase": phase}
+    state.update(extra)
     if decision_id:
         state.update(decision_id=decision_id, scope=scope, confirm_port=cfg.feishu_confirm_port)
     store.set_adapter_state("dispatch_cards", key, state)

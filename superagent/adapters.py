@@ -11,12 +11,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import time
 from datetime import datetime, timedelta
 
 from .config import Config
+from . import dispatch_bot
 from .dispatch_cards import CARD_PREFIX, deliver_dispatch_card
 from .workhub import DeliveryUnknown, is_confirmation_card
 
@@ -363,7 +365,7 @@ def _current_dispatch_notice(ticket: dict, action: dict, cfg) -> bool:
     return phase in expected and expected[phase] == status
 
 
-def _verify_dispatch_chat(cfg) -> str:
+def _verify_dispatch_chat(cfg, *, binding=False) -> str:
     """群成员可能变化，发出工单标题前核实只有当前账号。"""
     chat = cfg.feishu_dispatch_chat_id
     if not chat.startswith("oc_"):
@@ -372,10 +374,15 @@ def _verify_dispatch_chat(cfg) -> str:
     identity = _run_cli(cli, ["whoami"], timeout=8)
     owner = (identity.get("onBehalfOf") or {}).get("openId")
     info = _run_cli(cli, ["im", "chats", "get", "--chat-id", chat], timeout=10).get("data") or {}
+    bot = None if binding else dispatch_bot.configured(cfg)
     if (not owner or info.get("owner_id") != owner or info.get("chat_type") != "private"
             or info.get("external") is not False or str(info.get("user_count")) != "1"
-            or str(info.get("bot_count")) != "0"):
-        raise AdapterError("派发通知只允许发送至当前账号独自拥有的私有群")
+            or str(info.get("bot_count")) != ("1" if bot or binding else "0")
+            or (bot and bot["owner"] != owner)):
+        raise AdapterError("派发通知只允许当前账号的私有群和已核验的通知机器人")
+    if bot:
+        dispatch_bot.verify_member(lambda args, timeout: _run_cli(cli, args, timeout=timeout),
+                                   chat, bot["member"])
     return owner
 
 
@@ -388,7 +395,8 @@ def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
         return deliver_dispatch_card(
             service.store, cfg, ticket, action["phase"],
             lambda args, timeout: _run_cli(cfg.feishu_send_cli, args, timeout=timeout),
-            _extract_provider_message_id, refresh_mid=action.get("refresh_message_id", ""))
+            _extract_provider_message_id, refresh_mid=action.get("refresh_message_id", ""),
+            action_id=action.get("action_id", ""))
     if kind == "dispatch_confirm":
         if action.get("delivery_uncertain"):
             raise DeliveryUnknown("上次发送中断，请核实 WorkHub 原卡")
@@ -463,7 +471,8 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
         aid = str(action.get("action_id") or "")
         is_card = action.get("kind") == "dispatch_confirm"
         stale_card = is_card and (
-            ticket["workhub_card_id"] != aid or ticket["source"] != "feishu"
+            ticket["workhub_card_id"] != aid or (ticket["source"] != "feishu"
+            and not (ticket["source"] == "meegle" and action.get("mobile_owner")))
             or ticket["status"] != "waiting_human" or ticket["waiting_on"] != "human"
             or ticket["dispatch_policy"] != "confirm")
         if action.get("kind") == "dispatch_notice":
@@ -635,7 +644,7 @@ class FeishuWorkHubAdapter:
         from_id = str(item.get("fromId") or "")
         from_name = str(item.get("fromName") or "")
         chat_name = str(item.get("chatName") or chat_id)
-        if CARD_PREFIX in text:
+        if CARD_PREFIX in text or re.fullmatch(r'领卡 [0-9a-f]{8}', text):
             return None
         if self._is_ignored_sender(from_id, from_name) or is_confirmation_card(text):
             return None
@@ -1035,6 +1044,84 @@ class MeegleAdapter:
         return stats
 
 
+def _mobile_requests(service, cfg):
+    """Only request a WorkHub choice. A group message or reaction can never decide a ticket."""
+    prefix = cfg.feishu_dispatch_chat_id + ":"
+    eligible = {}
+    for entry in service.store.list_adapter_state("dispatch_cards"):
+        key, card = entry["state_key"], entry["value"]
+        if (not key.startswith(prefix) or not isinstance(card, dict) or not card.get("claim")
+                or not card.get("message_id")
+                or card.get("phase") != "confirm" or not card.get("claim_since")):
+            continue
+        tid = key[len(prefix):]
+        ticket = service.store.get_ticket(tid)
+        if (ticket and not ticket.get("workhub_card_id") and ticket["status"] == "waiting_human"
+                and ticket["dispatch_policy"] == "confirm"):
+            eligible[card["message_id"]] = tid, card
+    if not eligible:
+        return
+
+    def read(args):
+        return _run_cli(cfg.feishu_send_cli, args, timeout=25)["data"]
+
+    chat = cfg.feishu_dispatch_chat_id
+    incoming = read(["im", "+chat-messages-list", "--chat-id", chat, "--order", "desc",
+                     "--page-size", "50", "--no-reactions"]).get("messages", [])
+    candidates = []
+    for m in incoming:
+        if m.get("chat_id") != chat or m.get("deleted") is not False or m.get("msg_type") != "text":
+            continue
+        raw = str(m.get("content") or "").strip()
+        if raw.startswith("{"):
+            try:
+                raw = str(json.loads(raw).get("text") or "").strip()
+            except (ValueError, AttributeError):
+                continue
+        sender = m.get("sender") or {}
+        pos = str(m.get("message_position") or "")
+        if sender.get("sender_type") == "user" and pos.isdecimal() and re.fullmatch(r"领卡 [0-9a-f]{8}", raw):
+            candidates.append((sender.get("id"), raw, int(pos)))
+    mids = list(eligible)
+    for i in range(0, len(mids), 50):
+        msgs = read(["im", "+messages-mget", "--message-ids", ",".join(mids[i:i+50])])["messages"]
+        for msg in msgs:
+            mid = msg.get("message_id")
+            if (mid not in eligible or msg.get("deleted") is not False or msg.get("chat_id") != chat
+                    or msg.get("msg_type") != "interactive"):
+                continue
+            tid, card = eligible[mid]
+            content = msg.get("content") or ""
+            command = "领卡 " + card["claim"]
+            if tid not in content or command not in content:
+                continue
+            position = str(msg.get("message_position") or "")
+            matched = [s for s, raw, pos in candidates
+                       if raw == command and position.isdecimal() and pos > int(position)]
+            if not (matched or msg.get("reactions") or msg.get("reaction_list")):
+                continue
+            owner = _verify_dispatch_chat(cfg)
+            bot = dispatch_bot.configured(cfg) if card.get("bot") else None
+            author = msg.get("sender") or {}
+            if card.get("bot"):
+                if not bot or author.get("id") != bot["sender"] or author.get("sender_type") not in ("app", "bot"):
+                    continue
+            elif author.get("sender_type") != "user" or author.get("id") != owner:
+                continue
+            requested = owner in matched
+            if not requested:
+                reactions = read(["im", "reactions", "list", "--message-id", mid,
+                                  "--user-id-type", "open_id", "--reaction-type", "THUMBSUP"])
+                requested = any(
+                    (r.get("operator") or {}).get("operator_type") == "user"
+                    and r["operator"].get("operator_id") == owner
+                    and (r.get("reaction_type") or {}).get("emoji_type") == "THUMBSUP"
+                    and str(r.get("action_time")).isdecimal() and int(r["action_time"]) >= card["claim_since"]
+                    for r in reactions.get("items", []))
+            if requested:
+                service.attach_mobile_choice(tid, mid)
+
+
 def start_adapter_threads(service) -> list:
     """按配置启动适配器后台轮询线程（由 SuperagentService.start() 调用）。
 
@@ -1108,6 +1195,18 @@ def start_adapter_threads(service) -> list:
         if t is not None:
             threads.append(t)
     if getattr(cfg, "feishu_adapter_enabled", False) and getattr(cfg, "outbound_enabled", True):
+        if cfg.feishu_dispatch_chat_id and cfg.mobile_dispatch() and cfg.workhub_cards_enabled:
+            def _claims_loop():
+                while not service._stop_event.is_set():
+                    try:
+                        _mobile_requests(service, cfg)
+                    except Exception as exc:
+                        logger.warning("移动领卡读取失败，将重试 (%s)", type(exc).__name__)
+                    service._stop_event.wait(max(5, cfg.feishu_adapter_poll_interval_sec))
+            claims = threading.Thread(target=_claims_loop, daemon=True, name="dispatch-mobile-claims")
+            claims.start()
+            threads.append(claims)
+
         def _outbound_loop():
             interval = max(0.05, float(
                 getattr(cfg, "outbound_poll_interval_sec", 2.0) or 2.0))
