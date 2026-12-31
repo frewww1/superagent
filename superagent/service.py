@@ -12,6 +12,7 @@ from difflib import SequenceMatcher
 
 from .acp_client import AcpError
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
+from . import relay_runner
 from .agent_scheduler import AgentScheduler
 from .config import Config
 from .dispatch_cards import PHASES, decision_scope
@@ -233,6 +234,7 @@ class SuperagentService:
             else:
                 self._upgrade_confirmation_cards()
         self.store.recover_messages()
+        relay_runner.reconcile(self.mail)
         self.mail.resume_codex_watchers()
         try:
             summary = self.recover_orphaned_workers()
@@ -4261,7 +4263,7 @@ class SuperagentService:
         """Read-only business and transport projections share the same sample."""
         with self._lock:
             view = self.store.dashboard_projection()
-            active = set(self.mail.active)
+            active = set(self.mail.active) | {r["target_id"] for r in self.store.relay_runs()}
             waking = set(self._waking)
             recovering = len(self.mail.recovering)
             interactions = {wid for wid, _ in self._interactions}

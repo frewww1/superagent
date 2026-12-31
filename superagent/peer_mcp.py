@@ -31,6 +31,21 @@ def with_notification(response: dict) -> dict:
     }}
 
 
+def _during_restart(local, req, timeout=20):
+    # A refused connection sent no request. Never replay a POST after an ambiguous read error.
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            with local.open(req, timeout=10) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            return {"ok": False, "error": exc.read().decode("utf-8", errors="replace")}
+        except urllib.error.URLError as exc:
+            if not isinstance(exc.reason, ConnectionRefusedError) or time.monotonic() >= until:
+                raise
+            time.sleep(.25)
+
+
 def main(port: int, recipient: str, current: str):
     mcp = FastMCP("agent_mail", instructions=(
         "子任务需审批时调用 request_agent_interaction。收到 interaction_request 必须核实后"
@@ -45,11 +60,7 @@ def main(port: int, recipient: str, current: str):
         url = f"http://127.0.0.1:{port}/api/agents/{route}"
         req = urllib.request.Request(url, json.dumps(data).encode(),
                                      {"Content-Type": "application/json"})
-        try:
-            with local.open(req, timeout=10) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as exc:
-            return {"ok": False, "error": exc.read().decode("utf-8", errors="replace")}
+        return _during_restart(local, req)
 
     def bound(route, **kwargs):
         return call(route, agent_id=recipient, message_id=current, **kwargs)

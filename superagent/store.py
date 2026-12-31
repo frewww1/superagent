@@ -222,6 +222,11 @@ CREATE TABLE IF NOT EXISTS agent_wakes (
     UNIQUE(agent_id, request_id)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_wake_due ON agent_wakes(status, next_at);
+CREATE TABLE IF NOT EXISTS relay_runs (
+    message_id TEXT PRIMARY KEY REFERENCES agent_messages(message_id),
+    run_id TEXT NOT NULL UNIQUE,
+    submitted INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS codex_deliveries (
     message_id TEXT PRIMARY KEY REFERENCES agent_messages(message_id),
     route TEXT NOT NULL CHECK(route IN ('direct','owner')),
@@ -1984,7 +1989,9 @@ class Store:
             return [self._mail(row) for row in self._conn.execute(
                 "SELECT * FROM agent_messages WHERE seq IN (SELECT min(seq) FROM agent_messages "
                 "WHERE status IN ('queued','running','uncertain') GROUP BY target_id) "
-                "AND status='queued' AND retry_at<=? ORDER BY seq", (now,))]
+                "AND status='queued' AND retry_at<=? AND target_id NOT IN ("
+                "SELECT m.target_id FROM relay_runs r JOIN agent_messages m USING(message_id)) "
+                "ORDER BY seq", (now,))]
 
     def record_codex_submission(self, mid, route):
         # Commit intent before touching the remote queue. A crash never authorizes a replay.
@@ -2069,16 +2076,67 @@ class Store:
     def recover_messages(self):
         # The external side effect may have happened, even if the process died before commit.
         with self._lock, self._conn:
-            self._expire_reviews("1")
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._expire_reviews("task_id NOT IN (SELECT message_id FROM relay_runs)")
             self._conn.execute("UPDATE agent_messages SET status='uncertain', updated_at=?, "
                                "error='interrupted during delivery; verify before confirming' "
-                               "WHERE status='running'", (_now(),))
+                               "WHERE status='running' AND message_id NOT IN "
+                               "(SELECT message_id FROM relay_runs)", (_now(),))
 
-    def claim_message(self, mid):
+    def claim_message(self, mid, run_id=None):
         with self._lock, self._conn:
-            return bool(self._conn.execute(
+            claimed = self._conn.execute(
                 "UPDATE agent_messages SET status='running',attempts=attempts+1,updated_at=? "
-                "WHERE message_id=? AND status='queued'", (_now(), mid)).rowcount)
+                "WHERE message_id=? AND status='queued'", (_now(), mid)).rowcount
+            if claimed and run_id:
+                self._conn.execute("INSERT INTO relay_runs(message_id,run_id) VALUES(?,?)", (mid, run_id))
+            return bool(claimed)
+
+    def relay_runs(self):
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT r.*,m.target_id FROM relay_runs r JOIN agent_messages m USING(message_id)")]
+
+    def relay_job(self, run_id):
+        # Called only while holding this attempt's OS lock. Never restart a submitted command.
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT m.* FROM relay_runs r JOIN agent_messages m USING(message_id) "
+                "WHERE r.run_id=? AND r.submitted=0 AND m.status='running'", (run_id,)).fetchone()
+            return self._mail(row) if row else None
+
+    def submit_relay(self, mid, run_id):
+        with self._lock, self._conn:
+            if not self._conn.execute(
+                    "UPDATE relay_runs SET submitted=1 WHERE message_id=? AND run_id=? AND submitted=0 "
+                    "AND EXISTS(SELECT 1 FROM agent_messages WHERE message_id=? AND status='running')",
+                    (mid, run_id, mid)).rowcount:
+                raise ValueError("inactive or already submitted Relay attempt")
+
+    def retire_relay(self, run_id, max_attempts):
+        """Caller owns the execution lock. Remove only this exact attempt, never a newer run."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute("SELECT * FROM relay_runs WHERE run_id=?", (run_id,)).fetchone()
+            if not row:
+                return
+            mid = row["message_id"]
+            self._conn.execute("DELETE FROM relay_runs WHERE run_id=?", (run_id,))
+            msg = self.agent_message(mid)
+            if msg["status"] != "running":
+                return  # The execution process committed the outcome (or scheduled a retry).
+            self._expire_reviews("task_id=?", (mid,))
+            if row["submitted"]:
+                self._conn.execute(
+                    "UPDATE agent_messages SET status='uncertain',updated_at=?,error=? WHERE message_id=?",
+                    (_now(), "Relay runner lost after submission; verify before confirming", mid))
+            elif msg["attempts"] < max_attempts:
+                self._conn.execute(
+                    "UPDATE agent_messages SET status='queued',updated_at=?,retry_at=?,error=? WHERE message_id=?",
+                    (_now(), time.time() + min(30, 2 ** min(5, msg["attempts"] - 1)),
+                     "Relay runner interrupted before submission", mid))
+            else:
+                self._settle(msg, "Relay runner unavailable before submission", True)
 
     def mark_delivery(self, mid, status, error="", retry_at=0):
         with self._lock, self._conn:
@@ -2086,14 +2144,18 @@ class Store:
                 "UPDATE agent_messages SET status=?,error=?,retry_at=?,updated_at=? "
                 "WHERE message_id=? AND status='running'", (status, error, retry_at, _now(), mid))
 
-    def finish_message(self, target, mid, text, failed=False):
-        # Persist terminal state and the one reverse notification atomically.
+    def finish_message(self, target, mid, text, failed=False, *, manual=False):
+        # Serialize result/child settlement with writers in detached execution processes.
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             msg = self.agent_message(mid)
             if not msg or msg["target_id"] != target:
                 raise ValueError("unknown message for recipient")
             if msg["status"] in ("done", "failed"):
                 return msg
+            if manual and msg["status"] == "running" and self._conn.execute(
+                    "SELECT 1 FROM relay_runs WHERE message_id=?", (mid,)).fetchone():
+                raise ValueError("Relay runner is tracking this turn")
             if msg["status"] not in ("running", "delivered", "uncertain", "waiting"):
                 raise ValueError("message has not been dispatched")
             self._settle(msg, text, failed)

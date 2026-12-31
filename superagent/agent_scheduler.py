@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 
+from . import relay_runner
 from .acp_runner import AcpTurn, run_turn
 from .relay_catalog import load_catalog, safe_id as _safe_id, session, text as _text, workspace
 from .codex_app_server import run_codex
@@ -31,6 +32,7 @@ class AgentScheduler:
         self.active = {}
         self.threads = {}
         self.recovering = {}
+        self.runners = {}
         if self.cfg.codex_transport not in ("app-server", "queue"):
             raise ValueError("SUPERAGENT_CODEX_TRANSPORT must be app-server or queue")
         self.runtimes, self.profiles = load_catalog(self.cfg, self.service.default_cwd)
@@ -277,7 +279,7 @@ class AgentScheduler:
                 message = self.store.agent_message(mid)
                 if message and message["target_id"] == aid and message["status"] == "running":
                     raise ValueError("App Server is tracking this turn; no manual confirmation needed")
-            row = self.store.finish_message(aid, mid, _text(result, "result", 64000), failed)
+            row = self.store.finish_message(aid, mid, _text(result, "result", 64000), failed, manual=True)
             # A verified manual resolution must release a read-only watcher for this exact message.
             watcher = self.recovering.get(mid)
             if watcher is not None:
@@ -285,6 +287,7 @@ class AgentScheduler:
             return row
 
     def tick(self):
+        relay_runner.reconcile(self)
         now = time.time()
         self.store.expire_reviews(now)
         self.store.fire_due_wakes(now)
@@ -306,6 +309,15 @@ class AgentScheduler:
                         self.store.finish_message(aid, mid, str(exc), True)
                         if m["wake_id"]:
                             self.store.cancel_wake(aid, m["wake_id"])
+                    continue
+                if role == "peer" and endpoint["runtime"] != "codex" and self.cfg.relay_detached:
+                    rid = uuid.uuid4().hex
+                    if self.store.claim_message(mid, run_id=rid):
+                        try:
+                            self.runners[rid] = relay_runner.launch(self, endpoint, rid)
+                        except Exception as exc:
+                            # Reconcile under the execution lock, even if the pipe broke mid-launch.
+                            log.warning("Relay launch for %s failed (%s)", mid, type(exc).__name__)
                     continue
                 if not self.store.claim_message(mid):
                     continue
@@ -414,7 +426,7 @@ class AgentScheduler:
                  "args": ["-I", str(Path(__file__).with_name("peer_mcp.py").resolve()),
                           str(self.cfg.port), agent_id, message_id]}]
 
-    def _deliver(self, ep, m, turn, recovering=False):
+    def _deliver(self, ep, m, turn, recovering=False, *, run_id=None):
         aid, mid = ep["agent_id"], m["message_id"]
         submitted = recovering
         full_access = not recovering and self.reviews.full_access(m)
@@ -428,6 +440,8 @@ class AgentScheduler:
             nonlocal submitted
             if turn.cancelled:
                 raise RuntimeError("turn cancelled")
+            if run_id:
+                self.store.submit_relay(mid, run_id)
             submitted = True
 
         def bind_session(sid):
@@ -480,7 +494,7 @@ class AgentScheduler:
         except Exception as exc:
             # Transport errors may include arbitrary child stderr. Never forward it to another agent.
             reason = f"{ep['role']} delivery failed ({type(exc).__name__})"
-            attempt = m["attempts"] + 1
+            attempt = m["attempts"] if run_id else m["attempts"] + 1
             if recovering:
                 if turn.cancelled:
                     return

@@ -107,6 +107,7 @@ AGENTS.md / overview.md / README.md
 | `ticket_inputs` | 工单补充输入队列（pending/delivered；`continue_worker`/Dispatcher 自动消费并拼进 prompt） |
 | `threads` / `thread_subscriptions` / `thread_messages` | 外部话题（飞书/Meegle）及与工单的 active/context 订阅关系、消息级路由结果（needs_routing/routed） |
 | `topics` / `topic_messages` / `topic_seen` / `topic_recent_messages` | Topic Agent 话题实体、消息归属、去重 seen、回溯上下文 recent（unassigned/assigned） |
+| `relay_runs` | 普通会话单回合执行号和提交标记，跨协调服务重启保留 |
 | `codex_deliveries` | Codex 提交路径与回合 ID，重启后只读恢复依据 |
 | `agent_interactions` | 子任务交互、审核会话、通知、卡片及决议状态 |
 | `agent_wakes` | 自唤醒计划、所有者、请求键、下一触发时间及上一次消息 |
@@ -298,7 +299,7 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
 
-## Agent Relay 跨运行时调度（R16、R17、R22、R23、R24、R25）
+## Agent Relay 跨运行时调度（R16、R17、R22、R23、R24、R25、R29）
 
 D-029 专用群中的一张派发卡只对应一个工单，使用群和工单共同定位原消息。D-030 增加待确认卡的本人操作，保留 WorkHub 本人决策通道。同一确认只允许一个决定生效。派发按钮的链接片段包含本次选择凭据，仅交给本机确认页。默认 127.0.0.1:8766 的 GET /confirm 只返回静态页面，POST /preview 只预览。同源 POST /decide 校验当前私有群与原卡后提交。启动时仅在确认服务已就绪后为仍在等待的已绑定消息更新入口。
 
@@ -317,6 +318,8 @@ schedule_agent_wake、list_agent_wakes、cancel_agent_wake 由宿主绑定会话
 定向消息与工单事件共用协调进程。agent_endpoints 记录普通会话的运行时、目录与会话 ID，已有 Superagent 和 Worker 从原表投影。agent_messages 持久化 task/result/wake、发件人、收件人、父任务、请求键和处理状态。原 events 与 ack_events 的序号互不影响。控制面为 POST /api/agents/{register,list,discover,send,inbox,finish,schedule,wakes,cancel,request,interactions,resolve,progress}，对应 register_agent、list_agents、send_agent_task、agent_inbox、finish_agent_task 及上文三个唤醒工具。CLI 入口为 python -m superagent agent。调用示例见 README。
 
 发送任务 → 目标空闲时取件 → ACP 回合或 Codex App Server → 明确完成或失败 → 同一事务将结果加入发件人收件箱。回执不自动产生新任务。进程重启后继续处理 queued，delivered 和 waiting 不重投。无法确认是否已提交的 running 转为 uncertain，核实后逐条确认。`/api/state` 中 agent_messages 给出各阶段数量。Worker 续跑仍受工单与人工等待条件约束。注册普通会话不会更换其角色。
+
+普通 peer（ACP、CLI、stdio、HTTP）默认由独立执行进程持有原回合。协调服务重启保留活跃执行号及交互，同一会话后续任务继续排队。服务离线时也可结算并生成唯一回执。仅当执行进程本身退出且无结果时，根据提交标记重试或转 uncertain。旧版已经发出的在途回合要先排空，详见 D-031。
 
 Codex 适配器按线程写入权选择直接恢复或由原窗口消费队列，提交后的回合使用 clientUserMessageId 对应 message_id。只把本次委托的终态写回 agent_messages。详见 D-020。
 

@@ -299,6 +299,7 @@ def test_unknown_delivery_cannot_silently_replay_or_leak(svc, monkeypatch):
         kwargs["before_prompt"]("fresh-session")
         raise RuntimeError("private diagnostic details")
 
+    svc.cfg.relay_detached = False  # in-process transport fault injection
     monkeypatch.setattr("superagent.agent_scheduler.run_turn", disconnected)
     svc.start()
     wait_for(lambda: status(svc, m) == "uncertain")
@@ -320,6 +321,7 @@ def test_two_recipients_run_in_parallel_and_same_recipient_is_serial(svc, monkey
         gate.wait(5)
         return {"result": "ok"}
 
+    svc.cfg.relay_detached = False  # shared threading.Event in this transport stub
     monkeypatch.setattr("superagent.agent_scheduler.run_turn", delayed)
     monkeypatch.setattr(svc.mail, "_queue_codex", lambda *args: None)
     svc.start()
