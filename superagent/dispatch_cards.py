@@ -1,4 +1,4 @@
-"""本人群工单卡。派发选择跳转到本机，普通群消息不授予权限。"""
+"""本人群工单卡与选择表情。普通群消息和表情不授予权限。"""
 import hashlib
 import json
 import re
@@ -33,6 +33,10 @@ PHASES = {
 CHOICES = {"execute": "执行", "defer": "暂缓", "cancel": "取消"}
 
 
+REACTIONS = {"执行": ("CheckMark", "✅ 通过"), "取消": ("CrossMark", "❌ 拒绝"),
+             "暂缓": ("Alarm", "⏰ 暂缓")}
+
+
 def decision_scope(store, ticket):
     """状态展示、外发进度等变化不影响授权。仅绑定当前等待的任务及本次确认。"""
     if (not ticket or ticket["status"] != "waiting_human" or ticket["waiting_on"] != "human"
@@ -65,6 +69,12 @@ def dispatch_card(ticket, phase, port, confirmation_url="", *, decision_id="", c
         elif decision_id and confirm_port:
             hint = "在本机选择并确认。打开链接不会自动执行。"
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": hint}})
+    else:
+        choice = next((a.get("decision") for a in reversed(ticket.get("outbound", []))
+                       if a.get("kind") == "dispatch_reaction"), None)
+        if choice in REACTIONS:
+            elements.append({"tag": "div", "text": {"tag": "plain_text",
+                             "content": "我的选择  " + REACTIONS[choice][1]}})
     elements.extend([
         {"tag": "note", "elements": [{"tag": "plain_text", "content":
             "  ·  ".join(x for x in (source, tid, created) if x)}]},
@@ -101,6 +111,58 @@ def _message(run, mid):
     data = run(["im", "+messages-mget", "--message-ids", mid, "--no-reactions"], timeout=6)
     messages = (data.get("data") or {}).get("messages") or []
     return next((m for m in messages if m.get("message_id") == mid), {})
+
+
+def deliver_reaction(ticket, action, cfg, owner, run):
+    """只给本人的原卡加表情。重试先回读，绝不将表情解释为工单输入。"""
+    target = action["target"]
+    mid = target["open_message_id"]
+    label = action["decision"]
+    emoji = REACTIONS[label][0]
+    if not owner or not mid:
+        raise ValueError("缺少本人身份或原卡消息 ID")
+    msg = _message(run, mid)
+    sender = msg.get("sender") or {}
+    if (msg.get("deleted") is not False or msg.get("msg_type") != "interactive"
+            or not msg.get("chat_id") or not sender.get("id")):
+        raise ValueError("无法核实选择原卡")
+    if target["channel"] == "feishu":
+        bot = dispatch_bot.configured(cfg) if target.get("bot") else None
+        if (msg["chat_id"] != target["open_chat_id"] or msg["chat_id"] != cfg.feishu_dispatch_chat_id
+                or ticket["ticket_id"] not in (msg.get("content") or "")
+                or (target.get("bot") and (not bot or sender.get("sender_type") not in ("bot", "app")
+                                           or sender["id"] != bot["sender"]))
+                or (not target.get("bot") and (sender.get("sender_type") != "user" or sender["id"] != owner))):
+            raise ValueError("无法核实群卡归属")
+    elif target["channel"] == "workhub" and target.get("is_owner"):
+        # WorkHub 回写提交结果后卡片正文可能被替换，以原始本人发送回执核验。
+        if sender.get("sender_type") != "app" or not any(
+                a.get("kind") == "dispatch_confirm" and a.get("action_id") == action["confirmation_id"]
+                and a.get("status") == "sent" and a.get("provider_message_id") == mid
+                and a.get("choice") == label and a.get("target", {}).get("is_owner")
+                for a in ticket["outbound"]):
+            raise ValueError("无法核实 WorkHub 本人卡归属")
+    else:
+        raise ValueError("未知的选择卡来源")
+
+    def matches(item):
+        actor = item.get("operator") or {}
+        return (actor.get("operator_type") == "user" and actor.get("operator_id") == owner
+                and (item.get("reaction_type") or {}).get("emoji_type") == emoji
+                and item.get("reaction_id"))
+
+    data = run(["im", "reactions", "list", "--message-id", mid, "--user-id-type",
+                "open_id", "--reaction-type", emoji], timeout=8)["data"]
+    for item in data.get("items") or []:
+        if matches(item):
+            return {"message_id": mid, "reaction_id": item["reaction_id"]}
+    if data.get("has_more") or "items" not in data:
+        raise RuntimeError("选择表情列表不完整")
+    payload = json.dumps({"reaction_type": {"emoji_type": emoji}})
+    result = run(["im", "reactions", "create", "--message-id", mid, "--data", payload], timeout=10)["data"]
+    if not matches(result):
+        raise RuntimeError("选择表情等待核实")
+    return {"message_id": mid, "reaction_id": result["reaction_id"]}
 
 
 def _confirmation_url(ticket, run, *, strict=False):

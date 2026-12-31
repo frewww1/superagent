@@ -1367,11 +1367,12 @@ class Store:
 
     def commit_ticket_choice(self, ticket: dict, action_id: str, status: str,
                              policy: str, label: str, notice: dict | None = None, *,
-                             group_key: str = "", binding: dict | None = None) -> bool:
+                             group_key: str = "", binding: dict | None = None, reactions=()) -> bool:
         """群卡和私聊卡共用一次状态变更。群卡额外核对消息绑定，支持没有私聊卡的旧单。"""
         tid, now = ticket["ticket_id"], _now()
         waiting = status == "waiting_human"
-        queued = self._append_dispatch_notice(ticket["outbound"], notice)
+        actions = [*ticket["outbound"], *reactions]
+        queued = self._append_dispatch_notice(actions, notice)
         mobile = any(a.get("kind") == "dispatch_confirm" and a.get("action_id") == action_id
                      and a.get("mobile_owner") for a in ticket["outbound"])
         extra = " AND source IN ('feishu','meegle')" if mobile else " AND source='feishu'"
@@ -1391,8 +1392,8 @@ class Store:
                 "AND NOT EXISTS (SELECT 1 FROM workers WHERE ticket_id=? "
                 "AND status IN ('queued','starting','running','needs_attention'))" + extra,
                 (status, policy, "human" if waiting else "", ticket["open_question"] if waiting else "",
-                 now if status == "cancelled" else None, json.dumps(ticket["outbound"], ensure_ascii=False),
-                 1 if queued else ticket["outbound_pending"], now, action_id if waiting and not group_key else "",
+                 now if status == "cancelled" else None, json.dumps(actions, ensure_ascii=False),
+                 1 if queued or reactions else ticket["outbound_pending"], now, action_id if waiting and not group_key else "",
                  tid, action_id, ticket["updated_at"], tid, *params))
             if not changed.rowcount:
                 return False

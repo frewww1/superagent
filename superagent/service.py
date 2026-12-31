@@ -939,6 +939,29 @@ class SuperagentService:
             ticket, "dispatch_notice", {"channel": "feishu", "open_chat_id": chat}, text)
         return dict(action, phase=phase)
 
+    def _choice_reactions(self, ticket, label, aid, binding=None):
+        """在选择事务中固定原卡，避免状态通知更换消息 ID 后标到另一张卡。"""
+        if not (self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled):
+            return []
+        targets = []
+        chat = self.cfg.feishu_dispatch_chat_id
+        if chat:
+            if binding is None:
+                key = chat + ":" + ticket["ticket_id"]
+                binding = self.store.get_adapter_state("dispatch_cards", key, {})
+            if binding.get("phase") == "confirm" and binding.get("message_id"):
+                targets.append({"channel": "feishu", "open_chat_id": chat,
+                                "open_message_id": binding["message_id"], "bot": bool(binding.get("bot"))})
+        for item in ticket["outbound"]:
+            if (aid and item.get("action_id") == aid and item.get("kind") == "dispatch_confirm"
+                    and item.get("status") == "sent" and item.get("provider_message_id")
+                    and item.get("choice") == label):
+                targets.append({"channel": "workhub", "is_owner": True,
+                                "open_message_id": item["provider_message_id"]})
+                break
+        return [dict(self._new_outbound_action(ticket, "dispatch_reaction", target, ""),
+                     decision=label, confirmation_id=aid) for target in targets]
+
     def _upgrade_confirmation_cards(self):
         """只更新已经送达本群、仍在等待派发确认且缺按钮的原卡。"""
         prefix = self.cfg.feishu_dispatch_chat_id + ":"
@@ -1037,7 +1060,8 @@ class SuperagentService:
         # “执行”只打开门禁，等实际启动 Worker 后才通知已派发。
         phase = {"暂缓": "deferred", "取消": "cancelled"}.get(choice, "")
         notice = self._dispatch_notice(ticket, phase)
-        if not self.store.commit_ticket_choice(ticket, aid, status, policy, choice, notice):
+        reactions = self._choice_reactions(ticket, choice, aid)
+        if not self.store.commit_ticket_choice(ticket, aid, status, policy, choice, notice, reactions=reactions):
             return message_id, "not_found"
         if status == "open":
             self._wake_dispatcher()

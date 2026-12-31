@@ -21,6 +21,29 @@ class WorkHubStub:
         self.thread = ""
         self.failure = None
         self.ack_fail = False
+        self.reactions = {}
+
+    def reaction_api(self, args):
+        if args == ["whoami"]:
+            return {"onBehalfOf": {"openId": "ou_self"}}
+        if args[:2] == ["im", "+messages-mget"] and args[3].startswith("om_") and args[3][3:].isdigit():
+            return {"data": {"messages": [{"message_id": args[3], "msg_type": "interactive",
+                    "sender": {"sender_type": "app", "id": "cli_owner"}, "chat_id": "oc_owner",
+                    "deleted": False, "content": "已提交",
+                    "message_app_link": "https://applink.feishu.cn/client/chat/open?openChatId=oc_owner&position=7"}]}}
+        if args[:2] != ["im", "reactions"]:
+            pytest.fail(f"未知飞书动作 {args[:3]}")
+        mid = args[4]
+        if args[2] == "list":
+            return {"data": {"items": [item for (message, emoji), item in self.reactions.items()
+                                       if message == mid and emoji == args[-1]], "has_more": False}}
+        assert args[2] == "create" and args[5] == "--data"
+        emoji = json.loads(args[6])["reaction_type"]["emoji_type"]
+        assert (mid, emoji) not in self.reactions
+        item = {"operator": {"operator_id": "ou_self", "operator_type": "user"},
+                "reaction_type": {"emoji_type": emoji}, "reaction_id": "r-" + mid}
+        self.reactions[mid, emoji] = item
+        return {"data": item}
 
     def request(self, path, body=None, timeout=4):
         self.calls.append((path, body))
@@ -58,7 +81,7 @@ class WorkHubStub:
 def setup_service(tmp_path, monkeypatch):
     stub = WorkHubStub()
     monkeypatch.setattr(workhub, "_request", stub.request)
-    monkeypatch.setattr("superagent.adapters._run_cli", lambda *a, **kw: pytest.fail("误发飞书文字"))
+    monkeypatch.setattr("superagent.adapters._run_cli", lambda cli, args, **kw: stub.reaction_api(args))
     svc = SuperagentService(Config(data_dir=str(tmp_path), cwd=str(tmp_path), auto_wake=False,
                                   topic_agent_enabled=False, meegle_adapter_enabled=False))
     svc.store.create_super("s-1", "main", "conv", str(tmp_path), "fake")
@@ -272,9 +295,16 @@ def dispatch_group(setup_service, monkeypatch):
         if args[:3] == ["im", "chats", "get"]:
             assert args[3:] == ["--chat-id", "oc_dispatch"]
             return {"data": info}
+        if args[:2] == ["im", "reactions"]:
+            return stub.reaction_api(args)
         if args[:2] == ["im", "+messages-mget"]:
+            if not args[3].startswith("om_group"):
+                return stub.reaction_api(args)
+            card = json.loads(sent[int(args[3].removeprefix("om_group"))-1])
             return {"data": {"messages": [{"message_id": args[3], "msg_type": "interactive",
-                    "message_app_link": "https://applink.feishu.cn/client/chat/open?openChatId=oc_owner&position=7"}]}}
+                    "deleted": False, "chat_id": "oc_dispatch", "content": json.dumps(
+                        [e for e in card["elements"] if e["tag"] == "note"]),
+                    "sender": {"sender_type": "user", "id": "ou_self"}}]}}
         if args[:3] == ["im", "messages", "patch"]:
             assert args[3] == "--message-id" and args[4].startswith("om_group")
             assert args[5] == "--data"
@@ -329,6 +359,9 @@ def test_dispatch_group_and_workhub_are_independent(dispatch_group, choice, phra
         svc.process_outbound_once()
         svc._ticket_on_worker_started("w-a")
     assert len(stub.cards) == 1 and len(sent) == 2 and phrase in sent[-1]
+    emoji = ("CheckMark", "Alarm", "CrossMark")[choice]
+    assert set(stub.reactions) == {("om_group1", emoji), ("om_1", emoji)}
+    assert ("✅ 通过", "⏰ 暂缓", "❌ 拒绝")[choice] in sent[-1]
     assert "去 WorkHub 确认" not in sent[-1]
     notices = [a for a in svc.get_ticket(tid)["outbound"] if a["kind"] == "dispatch_notice"]
     assert [a["provider_message_id"] for a in notices] == ["om_group1", "om_group1"]
@@ -558,6 +591,8 @@ def test_group_decision_once(dispatch_group, monkeypatch, action, status, policy
     assert len([h for h in result["history"] if h["kind"] == "group_choice"]) == 1
     assert result["outbound"][-1]["provider_message_id"] == mid
     assert result["outbound"][-1]["phase"] == phase
+    emoji = {"execute": "CheckMark", "defer": "Alarm", "cancel": "CrossMark"}[action]
+    assert set(stub.reactions) == ({(mid, emoji), ("om_1", emoji)} if source == "feishu" else {(mid, emoji)})
     assert "/confirm#" not in sent[-1]
     if action == "execute":
         started = []
@@ -719,7 +754,7 @@ def _mobile(dispatch_group, monkeypatch):
     previous = adapters._run_cli
 
     def run(command, args, **kwargs):
-        if args[:2] == ["im", "+messages-mget"]:
+        if args[:2] == ["im", "+messages-mget"] and args[3][3:].isdigit():
             tid = stub.cards[int(args[3].split("_")[-1])-1]["ask"]["questions"][0]["header"]
             return {"data":{"messages":[{"message_id":args[3],"msg_type":"interactive","deleted":False,
                     "sender":{"sender_type":"app","id":"cli_owner"},"chat_id":"oc_owner",
@@ -751,6 +786,8 @@ def test_cross_device_choice(dispatch_group, monkeypatch, source, index, status)
     svc.process_outbound_once()
     assert svc.store.get_ticket(tid)["status"] == status
     assert len([e for e in svc.store.list_ticket_history(tid) if e["kind"] == "workhub_choice"]) == 1
+    emoji = ("CheckMark", "Alarm", "CrossMark")[index]
+    assert set(stub.reactions) == {("om_group1", emoji), ("om_1", emoji)}
     stub.choose(index, seq=2)
     svc.process_outbound_once()
     assert len([e for e in svc.store.list_ticket_history(tid) if e["kind"] == "workhub_choice"]) == 1
@@ -794,7 +831,8 @@ def test_webhook_binding_and_idempotent_readback(dispatch_group, monkeypatch):
             raise workhub.DeliveryUnknown("lost response")
 
     def run(command, args, **kwargs):
-        if args[:2] == ["im", "+chat-messages-list"]:
+        if args[:2] == ["im", "+chat-messages-list"] or (
+                args[:2] == ["im", "+messages-mget"] and args[3].startswith("om_bot")):
             msgs = [{"chat_id":"oc_dispatch", "message_id":f"om_bot{i}", "deleted":False,
                      "msg_type":msg["msg_type"], "content":json.dumps(msg),
                      "sender":{"id":"cli_bot","sender_type":"app"}} for i,msg in enumerate(posts)]
@@ -821,6 +859,8 @@ def test_webhook_binding_and_idempotent_readback(dispatch_group, monkeypatch):
     stub.choose(2)
     svc.process_outbound_once()
     assert len(posts)==3 and "已取消" in str(posts[-1]) and not sent
+    assert set(stub.reactions) == {("om_bot1", "CrossMark"), ("om_1", "CrossMark")}
+    assert "❌ 拒绝" in str(posts[-1])
     assert hook not in str(svc.store.get_ticket(tid))
     info["bot_count"]="2"
     with pytest.raises(adapters.AdapterError):
@@ -963,3 +1003,109 @@ def test_webhook_verification_failure_never_enables_bot(dispatch_group, monkeypa
     with pytest.raises(adapters.AdapterError):
         adapters._verify_dispatch_chat(svc.cfg)
     assert not sent
+
+
+def test_reaction_timeout_restart_and_duplicate_answers(dispatch_group, monkeypatch):
+    from superagent import adapters
+    svc, stub, _, sent = _mobile(dispatch_group, monkeypatch)
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    run = adapters._run_cli
+    creates = []
+
+    def lose_reply(cli, args, **kwargs):
+        if args[:3] == ["im", "reactions", "create"]:
+            creates.append(args[4])
+            result = run(cli, args, **kwargs)
+            if args[4] == "om_group1":
+                raise TimeoutError()
+            return result
+        return run(cli, args, **kwargs)
+
+    monkeypatch.setattr(adapters, "_run_cli", lose_reply)
+    stub.choose(2)
+    stub.ack_fail = True
+    result = svc.process_outbound_once(now=10)
+    assert result["failed"] == 1 and result["sent"] == 2
+    assert svc.store.get_ticket(tid)["status"] == "cancelled"
+    assert len(sent) == 2 and "❌ 拒绝" in sent[-1]
+    svc.close()
+    stub.ack_fail = False
+    restarted = SuperagentService(svc.cfg)
+    try:
+        stub.choose(0, seq=2)
+        assert restarted.process_outbound_once(now=40)["sent"] == 1
+        assert restarted.process_outbound_once(now=80)["sent"] == 0
+        assert creates == ["om_group1", "om_1"]
+        ticket = restarted.store.get_ticket(tid)
+        markers = [a for a in ticket["outbound"] if a["kind"] == "dispatch_reaction"]
+        assert len(markers) == 2 and all(m["reaction_id"] and m["status"] == "sent" for m in markers)
+        assert not ticket["outbound_pending"] and ticket["status"] == "cancelled"
+        assert not restarted._dispatcher_once()["dispatched"]
+        assert len([h for h in restarted.store.list_ticket_history(tid) if h["kind"] == "workhub_choice"]) == 1
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize("change", ["wrong_sender", "deleted", "changed_group", "wrong_ticket"])
+def test_reaction_checks_original_even_after_commit(dispatch_group, monkeypatch, change):
+    from superagent import adapters
+    svc, stub, info, sent = _mobile(dispatch_group, monkeypatch)
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    aid = svc.store.get_ticket(tid)["workhub_card_id"]
+    assert svc.apply_workhub_answer(f"{tid}:{aid}", "执行", 1) == ("om_1", "")
+    old = adapters._run_cli
+
+    def change_card(cli, args, **kwargs):
+        r = old(cli, args, **kwargs)
+        if args[:4] == ["im", "+messages-mget", "--message-ids", "om_group1"]:
+            m = r["data"]["messages"][0]
+            if change == "wrong_sender":
+                m["sender"]["id"] = "ou_other"
+            if change == "deleted":
+                m["deleted"] = True
+            if change == "wrong_ticket":
+                m["content"] = "t-another"
+        return r
+
+    if change == "changed_group":
+        info["user_count"] = "2"
+    monkeypatch.setattr(adapters, "_run_cli", change_card)
+    assert svc.process_outbound_once(now=1)["failed"] == 1
+    assert set(stub.reactions) == {("om_1", "CheckMark")}
+    assert svc.store.get_ticket(tid)["status"] == "open"
+    assert len(sent) == len(stub.cards) == 1
+
+
+def test_reaction_never_for_invalid_or_non_card_decision(dispatch_group):
+    svc, stub, _, sent = dispatch_group
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    stub.choose(0, cancel=True)
+    stub.choose(0, seq=2, answers=[{"questionIndex": 0, "text": "执行"}])
+    svc.process_outbound_once()
+    assert not stub.reactions and svc.store.get_ticket(tid)["status"] == "waiting_human"
+    svc.close_ticket(tid)
+    stub.choose(0, seq=3)
+    svc.process_outbound_once()
+    assert not stub.reactions and "我的选择" not in sent[-1]
+    assert not any(a["kind"] == "dispatch_reaction" for a in svc.store.get_ticket(tid)["outbound"])
+
+
+def test_choice_reactions_survive_worker_failure(dispatch_group):
+    svc, stub, _, sent = dispatch_group
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    stub.choose(0)
+    svc.process_outbound_once()
+    svc.store.create_worker("w-fail", "s-1", "title", "task", "fake", svc.cfg.cwd, ticket_id=tid)
+    svc._ticket_on_worker_started("w-fail")
+    svc._ticket_on_worker_finalized("w-fail", "failed", "", "failure")
+    svc.process_outbound_once()
+    assert set(stub.reactions) == {("om_group1", "CheckMark"), ("om_1", "CheckMark")}
+    assert "✅ 通过" in sent[-1] and "失败" in sent[-1]

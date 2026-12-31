@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 
 from .config import Config
 from . import dispatch_bot
-from .dispatch_cards import CARD_PREFIX, deliver_dispatch_card
+from .dispatch_cards import CARD_PREFIX, deliver_dispatch_card, deliver_reaction
 from .workhub import DeliveryUnknown, is_confirmation_card
 
 logger = logging.getLogger("superagent")
@@ -389,6 +389,16 @@ def _verify_dispatch_chat(cfg, *, binding=False) -> str:
 def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
     target = action.get("target") if isinstance(action.get("target"), dict) else {}
     kind = str(action.get("kind") or "")
+    if kind == "dispatch_reaction":
+        cli = cfg.feishu_send_cli
+        if target.get("channel") == "feishu":
+            if target.get("open_chat_id") != cfg.feishu_dispatch_chat_id:
+                raise AdapterError("选择原卡所属群已变更")
+            owner = _verify_dispatch_chat(cfg)
+        else:
+            owner = (_run_cli(cli, ["whoami"], timeout=8).get("onBehalfOf") or {}).get("openId")
+        return deliver_reaction(ticket, action, cfg, owner,
+                                lambda args, timeout: _run_cli(cli, args, timeout=timeout))
     if kind == "dispatch_notice":
         if not cfg.feishu_dispatch_chat_id or target.get("open_chat_id") != cfg.feishu_dispatch_chat_id:
             raise AdapterError("工单通知群已变更")
@@ -470,6 +480,7 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
         action = claim.get("action") or {}
         aid = str(action.get("action_id") or "")
         is_card = action.get("kind") == "dispatch_confirm"
+        is_reaction = action.get("kind") == "dispatch_reaction"
         stale_card = is_card and (
             ticket["workhub_card_id"] != aid or (ticket["source"] != "feishu"
             and not (ticket["source"] == "meegle" and action.get("mobile_owner")))
@@ -479,7 +490,7 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
             skip = "" if _current_dispatch_notice(ticket, action, cfg) else "stale dispatch notice"
         else:
             skip = "stale confirmation" if stale_card else ""
-            if ticket["status"] == "cancelled":
+            if ticket["status"] == "cancelled" and not is_reaction:
                 skip = "ticket cancelled"
         if skip:
             store.finish_ticket_outbound(tid, aid, status="cancelled", last_error=skip, lease_until=0)
@@ -526,7 +537,12 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
         store.finish_ticket_outbound(
             tid, aid, status="sent", provider_message_id=msg_id,
             lease_until=0, last_error="",
-            sent_at=_iso_local(datetime.now().astimezone()))
+            sent_at=_iso_local(datetime.now().astimezone()),
+            **({"reaction_id": data["reaction_id"]} if is_reaction else {}))
+        if is_reaction:
+            stats["sent"] += 1
+            store.add_ticket_history(tid, "outbound_sent", f"dispatch_reaction {action['decision']} msg={msg_id}")
+            continue
         raw_echo = str(action.get("markdown") or action.get("text") or "")
         marked_echo, _ = _outbound_content(action)
         if raw_echo and not is_card:

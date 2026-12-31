@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-033）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-034）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -63,7 +63,7 @@ superagent/
   codex_app_server.py Codex App Server 恢复、排队、回合归属及自动回传
   store.py       SQLite schema、迁移与 DAO（唯一 SQL 驻地）
   dispatch_bot.py  群机器人校验、Webhook 投递与回读，禁止打印密钥
-  dispatch_cards.py  本人通知群的工单卡片渲染、定位和更新
+  dispatch_cards.py  本人通知群的工单卡片渲染、定位、更新和本人选择表情
   dispatch_confirm.py / confirm.html  独立本机确认页与一次性选择，GET 不执行决定
   workhub.py     WorkHub Agent Dispatch 的本人确认卡和结构化回传
   adapters.py    Feishu(larkbridge) / Meegle 适配器、话题批次缓冲、

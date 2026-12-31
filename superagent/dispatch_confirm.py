@@ -69,7 +69,8 @@ def decide(service, tid, action, token, *, submit=False):
                 raise StaleDecision()
             item.update(choice=label, answer_channel="dispatch_group")
     notice = service._dispatch_notice(ticket, phase)
-    if not service.store.commit_ticket_choice(ticket, aid, status, policy, label, notice,
+    reactions = service._choice_reactions(ticket, label, aid, current)
+    if not service.store.commit_ticket_choice(ticket, aid, status, policy, label, notice, reactions=reactions,
                                               group_key=key, binding=current):
         raise StaleDecision()
     if status == "open":
