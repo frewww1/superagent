@@ -337,9 +337,47 @@ def _extract_provider_message_id(data) -> str:
     return ""
 
 
+def _current_dispatch_notice(ticket: dict, action: dict, cfg) -> bool:
+    """重试前再检查派发状态和目标。改群后不重放旧群的消息。"""
+    chat = cfg.feishu_dispatch_chat_id
+    if not chat or action["target"].get("open_chat_id") != chat:
+        return False
+    latest = next((a for a in reversed(ticket["outbound"]) if a.get("kind") == "dispatch_notice"), {})
+    if latest.get("action_id") != action["action_id"]:
+        return False
+    phase, status = action["phase"], ticket["status"]
+    if phase in ("confirm", "deferred"):
+        return status == "waiting_human" and ticket["dispatch_policy"] == "confirm"
+    if phase == "manual":
+        return status == "open" and ticket["dispatch_policy"] == "manual"
+    if phase in ("queued", "failed"):
+        return status in ("open", "ready", "failed") and ticket["dispatch_policy"] == "auto"
+    if phase == "sent":
+        return status != "cancelled"
+    return (phase, status) in (("cancelled", "cancelled"), ("closed", "done"))
+
+
+def _verify_dispatch_chat(cfg) -> None:
+    """群成员可能变化，发出工单标题前核实只有当前账号。"""
+    chat = cfg.feishu_dispatch_chat_id
+    if not chat.startswith("oc_"):
+        raise AdapterError("无效的工单派发通知群")
+    cli = cfg.feishu_send_cli
+    identity = _run_cli(cli, ["whoami"], timeout=8)
+    owner = (identity.get("onBehalfOf") or {}).get("openId")
+    info = _run_cli(cli, ["im", "chats", "get", "--chat-id", chat], timeout=10).get("data") or {}
+    if (not owner or info.get("owner_id") != owner or info.get("chat_type") != "private"
+            or info.get("external") is not False or str(info.get("user_count")) != "1"
+            or str(info.get("bot_count")) != "0"):
+        raise AdapterError("派发通知只允许发送至当前账号独自拥有的私有群")
+
+
 def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
     target = action.get("target") if isinstance(action.get("target"), dict) else {}
     kind = str(action.get("kind") or "")
+    if kind == "dispatch_notice":
+        # 不解析来源、话题、用户或消息级覆盖，防止私有通知误回原群。
+        target = {"open_chat_id": cfg.feishu_dispatch_chat_id}
     if kind == "dispatch_confirm":
         if action.get("delivery_uncertain"):
             raise DeliveryUnknown("上次发送中断，请核实 WorkHub 原卡")
@@ -417,13 +455,26 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
             ticket["workhub_card_id"] != aid or ticket["source"] != "feishu"
             or ticket["status"] != "waiting_human" or ticket["waiting_on"] != "human"
             or ticket["dispatch_policy"] != "confirm")
-        if ticket["status"] == "cancelled" or stale_card:
-            store.finish_ticket_outbound(tid, aid, status="cancelled",
-                                         last_error="stale confirmation" if stale_card else "ticket cancelled",
-                                         lease_until=0)
+        if action.get("kind") == "dispatch_notice":
+            skip = "" if _current_dispatch_notice(ticket, action, cfg) else "stale dispatch notice"
+        else:
+            skip = "stale confirmation" if stale_card else ""
+            if ticket["status"] == "cancelled":
+                skip = "ticket cancelled"
+        if skip:
+            store.finish_ticket_outbound(tid, aid, status="cancelled", last_error=skip, lease_until=0)
             stats["cancelled"] += 1
             continue
         try:
+            if action.get("kind") == "dispatch_notice":
+                _verify_dispatch_chat(cfg)
+                # 查询成员期间 Worker 可能已经开始工作，避免发送过时的待派发状态。
+                current = store.get_ticket(tid)
+                if not current or not _current_dispatch_notice(current, action, cfg):
+                    store.finish_ticket_outbound(tid, aid, status="cancelled",
+                                                 last_error="superseded", lease_until=0)
+                    stats["cancelled"] += 1
+                    continue
             data = _send_outbound_action(service, ticket, action, cfg)
         except Exception as e:
             err = str(e)
@@ -572,6 +623,8 @@ class FeishuWorkHubAdapter:
         from_id = str(item.get("fromId") or "")
         from_name = str(item.get("fromName") or "")
         chat_name = str(item.get("chatName") or chat_id)
+        if text.startswith(AI_REPLY_PREFIX + "Superagent · 工单派发"):
+            return None
         if self._is_ignored_sender(from_id, from_name) or is_confirmation_card(text):
             return None
         if chat_name.strip().lower() in self.ignore_names:

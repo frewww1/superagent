@@ -256,3 +256,159 @@ def test_topic_deadline_and_reload_only_missing_session(setup_service, monkeypat
     with pytest.raises(AcpError, match="timed out"):
         svc._run_topic_agent("s-1", [msg], [])
     assert len(calls) == 3
+
+
+@pytest.fixture
+def dispatch_group(setup_service, monkeypatch):
+    svc, stub = setup_service
+    svc.cfg.feishu_dispatch_chat_id = "oc_dispatch"
+    svc.cfg.feishu_owner_chat_id = "oc_unrelated"
+    info = dict(owner_id="ou_self", user_count="1", bot_count="0", chat_type="private", external=False)
+    sent = []
+
+    def run(command, args, **kwargs):
+        if args == ["whoami"]:
+            return {"onBehalfOf": {"openId": "ou_self"}}
+        if args[:3] == ["im", "chats", "get"]:
+            assert args[3:] == ["--chat-id", "oc_dispatch"]
+            return {"data": info}
+        assert args[:5] == ["im", "+messages-send", "--chat-id", "oc_dispatch", "--text"]
+        assert args[6] == "--idempotency-key"
+        sent.append(args[5])
+        return {"ok": True, "data": {"message_id": f"om_group{len(sent)}"}}
+
+    monkeypatch.setattr("superagent.adapters._run_cli", run)
+    return svc, stub, info, sent
+
+
+def test_dispatch_chat_configuration(monkeypatch, tmp_path):
+    monkeypatch.delenv("SUPERAGENT_FEISHU_DISPATCH_CHAT_ID", raising=False)
+    assert not Config.from_env(data_dir=str(tmp_path)).feishu_dispatch_chat_id
+    (tmp_path / "dispatch_chat_id").write_text("oc_local\n", encoding="utf-8-sig")
+    assert Config.from_env(data_dir=str(tmp_path)).feishu_dispatch_chat_id == "oc_local"
+    monkeypatch.setenv("SUPERAGENT_FEISHU_DISPATCH_CHAT_ID", "oc_override")
+    assert Config.from_env(data_dir=str(tmp_path)).feishu_dispatch_chat_id == "oc_override"
+    monkeypatch.setenv("SUPERAGENT_FEISHU_DISPATCH_CHAT_ID", "")
+    assert not Config.from_env(data_dir=str(tmp_path)).feishu_dispatch_chat_id
+
+
+@pytest.mark.parametrize("choice,phrase", [(0, "已派发"), (1, "已暂缓"), (2, "已取消")])
+def test_dispatch_group_and_workhub_are_independent(dispatch_group, choice, phrase):
+    svc, stub, _, sent = dispatch_group
+    tid = new_ticket(svc)
+    svc.store.update_ticket(tid, reply_target={"open_chat_id": "oc_source", "open_message_id": "om_origin"})
+    svc._dispatcher_once()
+    assert svc.process_outbound_once()["sent"] == 2
+    assert len(stub.cards) == len(sent) == 1
+    assert "待确认" in sent[0] and tid in sent[0] and "WorkHub" in sent[0]
+    assert all(s not in sent[0] for s in ("小林", "不发送内部指令", "检查预览页面"))
+    assert not FeishuWorkHubAdapter(svc, "s-1", svc.cfg)._normalize_item(
+        {"messageId": "1", "chatId": "local", "text": sent[0], "isAtMe": True})
+    svc._dispatcher_once()
+    stub.choose(choice)
+    svc.process_outbound_once()
+    if choice == 0:
+        assert len(sent) == 1 and svc.get_ticket(tid)["status"] == "open"
+        svc.store.create_worker("w-a", "s-1", "title", "task", "fake", svc.cfg.cwd, ticket_id=tid)
+        svc._ticket_on_worker_started("w-a")
+        svc.process_outbound_once()
+        svc._ticket_on_worker_started("w-a")
+    assert len(stub.cards) == 1 and len(sent) == 2 and phrase in sent[-1]
+    assert svc.process_outbound_once()["sent"] == 0
+    assert not svc.store.get_ticket(tid)["outbound_pending"]
+
+
+@pytest.mark.parametrize("changed", [dict(user_count="2"), dict(bot_count=1), dict(owner_id="ou_other"),
+                                     dict(chat_type="public"), dict(external=True)])
+def test_dispatch_group_private_target_and_stale_retry(dispatch_group, changed):
+    svc, stub, info, sent = dispatch_group
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    safe = dict(info)
+    info.update(changed)
+    stats = svc.process_outbound_once(now=1)
+    assert stats["failed"] == stats["sent"] == 1 and not sent and len(stub.cards) == 1
+    info.update(safe)
+    svc.close_ticket(tid)
+    assert svc.process_outbound_once(now=50)["sent"] == 1
+    assert len(sent) == 1 and "已关闭，未派发" in sent[0]
+    assert [a["status"] for a in svc.get_ticket(tid)["outbound"]] == ["sent", "cancelled", "sent"]
+
+
+def test_dispatch_group_manual_auto_failure_restart_and_retarget(dispatch_group, monkeypatch):
+    svc, stub, info, sent = dispatch_group
+    manual = new_ticket(svc, policy="manual")
+    svc.process_outbound_once()
+    assert "待手动派发" in sent[-1] and manual in sent[-1]
+    tid = new_ticket(svc, policy="auto")
+
+    def fail(*args, **kwargs):
+        raise ValueError("sensitive details")
+
+    monkeypatch.setattr(svc, "spawn_worker", fail)
+    svc._dispatcher_once()
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    assert len(sent) == 2 and "派发失败" in sent[-1] and "sensitive" not in sent[-1]
+    svc.store.create_worker("w-new", "s-1", "title", "task", "fake", svc.cfg.cwd, ticket_id=tid)
+    svc._ticket_on_worker_started("w-new")
+    svc._ticket_on_worker_finalized("w-new", "completed", "result", "")
+    svc.close_ticket(tid)
+    assert not stub.cards
+    svc.close()
+    restarted = SuperagentService(svc.cfg)
+    try:
+        assert restarted.process_outbound_once()["sent"] == 1
+        assert len(sent) == 3 and "已派发" in sent[-1] and tid in sent[-1]
+        assert restarted.process_outbound_once()["sent"] == 0
+        new_ticket(restarted, source="meegle")
+        restarted._dispatcher_once()
+        restarted.cfg.feishu_dispatch_chat_id = "oc_changed"
+        assert restarted.process_outbound_once()["cancelled"] == 1
+        assert len(sent) == 3 and not stub.cards
+    finally:
+        restarted.close()
+
+
+def test_waiting_capacity_and_race_during_membership_check(dispatch_group, monkeypatch):
+    svc, stub, _, sent = dispatch_group
+    svc.cfg.dispatcher_max_concurrency = 1
+    svc.store.create_worker("w-busy", "s-1", "running", "task", "fake", svc.cfg.cwd, status="running")
+    tid = new_ticket(svc, policy="auto")
+    svc._dispatcher_once()
+    svc._dispatcher_once()
+    assert svc.process_outbound_once()["sent"] == 1
+    assert "并发已满" in sent[0] and tid in sent[0]
+    other = new_ticket(svc, policy="manual")
+
+    def check(cfg):
+        if svc.store.get_ticket(other)["status"] == "open":
+            svc.store.create_worker("w-b", "s-1", "title", "task", "fake", svc.cfg.cwd, ticket_id=other)
+            svc._ticket_on_worker_started("w-b")
+
+    monkeypatch.setattr("superagent.adapters._verify_dispatch_chat", check)
+    stats = svc.process_outbound_once()
+    assert stats["cancelled"] == stats["sent"] == 1
+    assert len(sent) == 2 and "已派发" in sent[-1] and other in sent[-1]
+    assert not stub.cards
+
+
+def test_dispatch_group_retry_keeps_key_and_only_new_transitions(dispatch_group, monkeypatch):
+    svc, stub, info, sent = dispatch_group
+    svc.cfg.feishu_dispatch_chat_id = ""
+    old = new_ticket(svc, source="meegle")
+    svc._dispatcher_once()
+    svc.cfg.feishu_dispatch_chat_id = "oc_dispatch"
+    svc._dispatcher_once()
+    assert not svc.get_ticket(old)["outbound"]
+    tid = new_ticket(svc, source="meegle")
+    svc._dispatcher_once()
+    info["user_count"] = 2
+    assert svc.process_outbound_once(now=10)["failed"] == 1
+    key = svc.get_ticket(tid)["outbound"][0]["idempotency_key"]
+    info["user_count"] = 1
+    assert not svc.process_outbound_once(now=11)["sent"]
+    assert svc.process_outbound_once(now=30)["sent"] == 1
+    action, = svc.get_ticket(tid)["outbound"]
+    assert action["idempotency_key"] == key and action["attempts"] == 2
+    assert not stub.cards and len(sent) == 1 and "主会话" in sent[0]

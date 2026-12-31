@@ -784,7 +784,21 @@ class Store:
             rows = self._conn.execute(sql, vals).fetchall()
         return [self._decode_ticket(dict(r)) for r in rows]
 
-    def update_ticket(self, ticket_id: str, **fields) -> None:
+    @staticmethod
+    def _append_dispatch_notice(actions: list, notice: dict | None) -> bool:
+        """同一派发状态只通知一次。待发送的旧状态让位于新状态，确认卡不受影响。"""
+        if not notice:
+            return False
+        last = next((a for a in reversed(actions) if isinstance(a, dict) and a.get("kind") == "dispatch_notice"), None)
+        if (last and last["status"] != "cancelled" and last["target"] == notice["target"]
+                and last["phase"] == notice["phase"]):
+            return False
+        if last and last["status"] == "pending":
+            last.update(status="cancelled", last_error="superseded")
+        actions.append(notice)
+        return True
+
+    def update_ticket(self, ticket_id: str, *, dispatch_notice: dict | None = None, **fields) -> None:
         allowed = {"title", "kind", "status", "priority", "summary", "source", "requester",
                    "cwd", "external_refs", "deliverables", "open_question", "waiting_on",
                    "active_worker_id", "closed_at", "origin_thread_id", "workflow",
@@ -801,19 +815,24 @@ class Store:
                 v = json.dumps(v or {}, ensure_ascii=False)
             sets.append(f"{k}=?")
             vals.append(v)
-        if not sets:
+        if not sets and not dispatch_notice:
             return
-        sets.append("updated_at=?")
-        vals.append(_now())
         # 人工改派、关单、改任务后，旧卡即使在重新打开工单后也不能授权新任务。
         if (fields.get("status", "waiting_human") != "waiting_human"
                 or fields.get("dispatch_policy", "confirm") != "confirm"
                 or fields.get("waiting_on", "human") != "human"
                 or {"title", "summary", "instructions", "workflow", "source"} & fields.keys()):
             sets.append("workhub_card_id=CASE WHEN status='waiting_human' THEN '' ELSE workhub_card_id END")
-        vals.append(ticket_id)
         with self._lock, self._conn:
-            self._conn.execute(f"UPDATE tickets SET {', '.join(sets)} WHERE ticket_id=?", vals)
+            if dispatch_notice:
+                ticket = self.get_ticket(ticket_id)
+                if ticket and self._append_dispatch_notice(ticket["outbound"], dispatch_notice):
+                    sets.extend(["outbound=?", "outbound_pending=1"])
+                    vals.append(json.dumps(ticket["outbound"], ensure_ascii=False))
+            if sets:
+                sets.append("updated_at=?")
+                vals.extend([_now(), ticket_id])
+                self._conn.execute(f"UPDATE tickets SET {', '.join(sets)} WHERE ticket_id=?", vals)
 
     def add_ticket_history(self, ticket_id: str, kind: str, content: str) -> None:
         with self._lock, self._conn:
@@ -1277,19 +1296,20 @@ class Store:
 
     # ---------------- ticket outbound actions（工单内嵌外发动作） ----------------
     def request_ticket_confirmation(self, ticket: dict, question: str,
-                                    card: dict | None) -> bool:
+                                    card: dict | None, notice: dict | None = None) -> bool:
         """同一次状态变更只入队一张确认卡。快照有变化时交给下一轮调度重读。"""
         tid, now = ticket["ticket_id"], _now()
         actions = list(ticket["outbound"])
         if card:
             actions.append(card)
+        queued = self._append_dispatch_notice(actions, notice)
         with self._lock, self._conn:
             changed = self._conn.execute(
                 "UPDATE tickets SET status='waiting_human',waiting_on='human',open_question=?,"
                 "outbound=?,outbound_pending=?,updated_at=? WHERE ticket_id=? AND updated_at=? "
                 "AND dispatch_policy='confirm' AND status IN ('open','ready','failed')",
                 (question, json.dumps(actions, ensure_ascii=False),
-                 1 if card else ticket["outbound_pending"], now, tid, ticket["updated_at"]))
+                 1 if card or queued else ticket["outbound_pending"], now, tid, ticket["updated_at"]))
             if not changed.rowcount:
                 return False
             self._conn.execute(
@@ -1302,21 +1322,23 @@ class Store:
             return True
 
     def commit_workhub_choice(self, ticket: dict, action_id: str, status: str,
-                              policy: str, label: str) -> bool:
+                              policy: str, label: str, notice: dict | None = None) -> bool:
         """保存已校验的卡片答复和工单变更，拒绝并发修改后的过期快照。"""
         tid, now = ticket["ticket_id"], _now()
         waiting = status == "waiting_human"
+        queued = self._append_dispatch_notice(ticket["outbound"], notice)
         with self._lock, self._conn:
             changed = self._conn.execute(
                 "UPDATE tickets SET status=?,dispatch_policy=?,waiting_on=?,open_question=?,"
-                "closed_at=?,outbound=?,updated_at=?,workhub_card_id=? WHERE ticket_id=? "
+                "closed_at=?,outbound=?,outbound_pending=?,updated_at=?,workhub_card_id=? WHERE ticket_id=? "
                 "AND workhub_card_id=? AND updated_at=? AND source='feishu' "
                 "AND status='waiting_human' AND waiting_on='human' AND dispatch_policy='confirm' "
                 "AND NOT EXISTS (SELECT 1 FROM workers WHERE ticket_id=? "
                 "AND status IN ('queued','starting','running','needs_attention'))",
                 (status, policy, "human" if waiting else "", ticket["open_question"] if waiting else "",
                  now if status == "cancelled" else None, json.dumps(ticket["outbound"], ensure_ascii=False),
-                 now, action_id if waiting else "", tid, action_id, ticket["updated_at"], tid))
+                 1 if queued else ticket["outbound_pending"], now, action_id if waiting else "",
+                 tid, action_id, ticket["updated_at"], tid))
             if not changed.rowcount:
                 return False
             self._conn.execute(

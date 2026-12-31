@@ -104,6 +104,7 @@ class Config:
     feishu_send_cli: str = "larkcli-plus"
     feishu_owner_open_id: str = ""
     feishu_owner_chat_id: str = ""
+    feishu_dispatch_chat_id: str = ""
     outbound_max_attempts: int = 5
     outbound_echo_ttl_sec: float = 600.0
     feishu_adapter_enabled: bool = True
@@ -270,4 +271,11 @@ class Config:
         for key, value in overrides.items():
             if value is not None and hasattr(cfg, key):
                 setattr(cfg, key, value)
+        if "feishu_dispatch_chat_id" not in overrides:
+            # 由服务数据目录持久化，避免各 MCP 宿主自动启动时丢失目标群。
+            chat = os.environ.get("SUPERAGENT_FEISHU_DISPATCH_CHAT_ID")
+            if chat is None:
+                path = Path(cfg.data_dir) / "dispatch_chat_id"
+                chat = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
+            cfg.feishu_dispatch_chat_id = chat.strip()
         return cfg

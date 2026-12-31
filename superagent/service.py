@@ -451,6 +451,9 @@ class SuperagentService:
             workhub_card_id="wh-" + uuid.uuid4().hex if use_card else "")
         if thread_reply_target:
             self.store.update_ticket(ticket_id, reply_target=thread_reply_target)
+        if policy == "manual" and source != "adopted" and self.cfg.feishu_dispatch_chat_id:
+            notice = self._dispatch_notice({"ticket_id": ticket_id, "title": title}, "manual")
+            self.store.update_ticket(ticket_id, dispatch_notice=notice)
         self.store.add_ticket_history(
             ticket_id, "created",
             f"created kind={kind_value} source={source or 'superagent'} policy={policy}"
@@ -573,7 +576,18 @@ class SuperagentService:
                         existing.add(key)
                 update["deliverables"] = merged
         if update:
-            self.store.update_ticket(ticket["ticket_id"], **update)
+            phase = ""
+            if self.cfg.feishu_dispatch_chat_id and old_status not in _TICKET_CLOSED_STATUSES:
+                if update.get("status") == "cancelled":
+                    phase = "cancelled"
+                elif update.get("status") == "done" and not self.store.list_ticket_workers(ticket_id):
+                    phase = "closed"
+                elif (update.get("dispatch_policy", ticket["dispatch_policy"]) == "manual"
+                      and update.get("status", old_status) == "open"
+                      and (old_status != "open" or ticket["dispatch_policy"] != "manual")):
+                    phase = "manual"
+            self.store.update_ticket(ticket["ticket_id"], **update,
+                                     dispatch_notice=self._dispatch_notice({**ticket, **update}, phase))
         if note:
             self.store.add_ticket_history(ticket["ticket_id"], "note", str(note))
         if any(k in update for k in ("status", "workflow", "instructions", "dispatch_policy")) \
@@ -606,7 +620,7 @@ class SuperagentService:
             return
         self.store.update_ticket(
             tid, status="working", active_worker_id=worker_id, waiting_on="worker",
-            open_question="", closed_at=None)
+            open_question="", closed_at=None, dispatch_notice=self._dispatch_notice(ticket, "sent"))
         self.store.add_ticket_history(
             tid, "worker_started", f"worker {worker_id} started (prev={old_status})")
 
@@ -867,6 +881,23 @@ class SuperagentService:
             "last_error": "", "provider_message_id": "", "created_at": _now(), "sent_at": "",
         }
 
+    def _dispatch_notice(self, ticket: dict, phase: str) -> dict | None:
+        """独立的状态通知，不接受调用方传入的收件目标或审批内容。"""
+        chat = self.cfg.feishu_dispatch_chat_id
+        if not (phase and chat and self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled):
+            return None
+        label = {"confirm": "待确认，尚未派发", "manual": "待手动派发",
+                 "queued": "等待派发，当前并发已满", "sent": "已派发",
+                 "failed": "派发失败", "deferred": "已暂缓，尚未派发",
+                 "cancelled": "已取消", "closed": "已关闭，未派发"}[phase]
+        title = " ".join(ticket["title"].split()).removeprefix("[待确认]").strip()[:100]
+        text = f"Superagent · 工单派发｜{label}\n{title}\n{ticket['ticket_id']}"
+        if phase == "confirm":
+            text += "\n请在 WorkHub 本人卡片或主会话处理。" if ticket.get("workhub_card_id") else "\n请在主会话处理。"
+        action = self._new_outbound_action(
+            ticket, "dispatch_notice", {"channel": "feishu", "open_chat_id": chat}, text)
+        return dict(action, phase=phase)
+
     def _request_ticket_confirmation(self, ticket: dict) -> str:
         question = f"确认执行工单「{ticket.get('title') or ticket['ticket_id']}」？"
         card = None
@@ -874,7 +905,8 @@ class SuperagentService:
             card = self._new_outbound_action(
                 ticket, "dispatch_confirm", {"channel": "workhub", "is_owner": True},
                 question, action_id=ticket["workhub_card_id"])
-        if not self.store.request_ticket_confirmation(ticket, question, card):
+        notice = self._dispatch_notice(ticket, "confirm")
+        if not self.store.request_ticket_confirmation(ticket, question, card, notice):
             return ""
         return question
 
@@ -907,7 +939,10 @@ class SuperagentService:
             return message_id, "invalid_answer"
         status, policy = transitions[choice]
         action.update(choice=choice, answer_seq=seq, answered_at=_now())
-        if not self.store.commit_workhub_choice(ticket, aid, status, policy, choice):
+        # “执行”只打开门禁，等实际启动 Worker 后才通知已派发。
+        phase = {"暂缓": "deferred", "取消": "cancelled"}.get(choice, "")
+        notice = self._dispatch_notice(ticket, phase)
+        if not self.store.commit_workhub_choice(ticket, aid, status, policy, choice, notice):
             return message_id, "not_found"
         if status == "open":
             self._wake_dispatcher()
@@ -1819,6 +1854,8 @@ class SuperagentService:
                 stats["waiting_confirmation"].append(tid)
                 continue
             if limit > 0 and active_count >= limit:
+                if self.cfg.feishu_dispatch_chat_id:
+                    self.store.update_ticket(tid, dispatch_notice=self._dispatch_notice(ticket, "queued"))
                 stats["skipped"] += 1
                 continue
             prompt = self._build_dispatch_prompt(ticket)
@@ -1855,6 +1892,7 @@ class SuperagentService:
                 if self._dispatch_errors.get(tid) != err:
                     self._dispatch_errors[tid] = err
                     self.store.add_ticket_history(tid, "dispatch_failed", err[:500])
+                    self.store.update_ticket(tid, dispatch_notice=self._dispatch_notice(ticket, "failed"))
         return stats
 
     def poll_feishu_once(self, super_id: str | None = None) -> dict:
