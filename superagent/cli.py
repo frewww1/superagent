@@ -96,6 +96,7 @@ def _cmd_serve(args) -> int:
 def _cmd_create_super(args) -> int:
     payload = {
         "name": args.name, "cwd": args.cwd, "acp_cli": args.acp_cli,
+        "router_agent": args.router_agent,
         "auto_wake": False if args.no_auto_wake else None,
     }
     res = _call(args, "POST", "/api/superagents", payload, timeout=None)
@@ -120,7 +121,7 @@ def _cmd_state(args) -> int:
 def _cmd_spawn(args) -> int:
     payload = {"super_id": args.super_id, "task": args.task, "title": args.title,
                "cwd": args.cwd, "model": args.model, "acp_cli": args.acp_cli,
-               "ticket_id": args.ticket_id or None, "kind": args.kind,
+               "worker_agent": args.worker_agent, "ticket_id": args.ticket_id or None, "kind": args.kind,
                "summary": args.summary}
     res = _call(args, "POST", "/api/workers", payload, timeout=120)
     _print(res)
@@ -280,7 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("schedule", ("task", "request_id"), ("at", "delay_seconds", "interval_seconds")),
         ("wakes", (), ("include_inactive",)),
         ("cancel", ("wake_id",), ()),
-        ("send", ("source_id", "target_id", "task", "request_id"), ("parent_id", "cwd")),
+        ("send", ("source_id", "task", "request_id"), ("target_id", "parent_id", "cwd")),
         ("inbox", ("agent_id",), ("message_id", "after")),
         ("finish", ("agent_id", "message_id", "result"), ("failed",)),
     ):
@@ -341,6 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--name", default="main")
     c.add_argument("--cwd", default="")
     c.add_argument("--acp-cli", default="")
+    c.add_argument("--router-agent", default="", help="已配置 ACP 路由目标，默认 CodeBuddy")
     c.add_argument("--no-auto-wake", action="store_true")
     c.set_defaults(func=_cmd_create_super)
 
@@ -365,6 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
             c.add_argument("--cwd", default="")
             c.add_argument("--model", default="")
             c.add_argument("--acp-cli", default="")
+            c.add_argument("--worker-agent", default="", help="已配置 ACP 执行目标，默认 CodeBuddy")
             c.add_argument("--ticket-id", default="")
             c.add_argument("--kind", default="task")
             c.add_argument("--summary", default="")

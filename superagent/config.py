@@ -53,7 +53,10 @@ class Config:
     data_dir: str = ""
     host: str = "127.0.0.1"
     port: int = 8765
-    acp_cli: str = "buddycn"
+    acp_cli: str = "codebuddy"
+    router_agent: str = ""
+    worker_agent: str = ""
+    relay_default_target: str = "new:codebuddy"
     runtime_file: str = ""
     codex_bin: str = "codex"
     codex_transport: str = "app-server"
@@ -147,7 +150,10 @@ class Config:
             data_dir=os.path.abspath(data_dir),
             host=os.environ.get("SUPERAGENT_HOST", "127.0.0.1"),
             port=_env_int("SUPERAGENT_PORT", 8765),
-            acp_cli=os.environ.get("SUPERAGENT_ACP_CLI", "buddycn"),
+            acp_cli=os.environ.get("SUPERAGENT_ACP_CLI", "").strip() or "codebuddy",
+            router_agent=os.environ.get("SUPERAGENT_ROUTER_AGENT", "").strip(),
+            worker_agent=os.environ.get("SUPERAGENT_WORKER_AGENT", "").strip(),
+            relay_default_target=os.environ.get("SUPERAGENT_RELAY_DEFAULT_TARGET", "").strip() or "new:codebuddy",
             runtime_file=os.environ.get("SUPERAGENT_RUNTIME_FILE", ""),
             codex_bin=os.environ.get("SUPERAGENT_CODEX_BIN", "codex"),
             codex_transport=os.environ.get("SUPERAGENT_CODEX_TRANSPORT", "app-server"),

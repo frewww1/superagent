@@ -353,6 +353,7 @@ def run_turn(
     mcp_servers: list | None = None,
     preserve_mode: bool = False,
     dispatch_full_access: bool = False,
+    require_agent: bool = False,
     before_prompt: Callable[[str], None] | None = None,
 ) -> dict:
     """执行一轮 ACP prompt。返回结果 dict：
@@ -568,7 +569,7 @@ def run_turn(
 
         if dispatch_full_access:
             restore_mode = config_result.get("previous_mode")
-        if (preserve_mode or dispatch_full_access) and agent and not config_result.get("agent_applied"):
+        if (require_agent or preserve_mode or dispatch_full_access) and agent and not config_result.get("agent_applied"):
             raise AcpError("configured ACP agent unavailable")
         if before_prompt is not None:
             before_prompt(conv_id)

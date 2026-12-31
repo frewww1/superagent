@@ -199,11 +199,32 @@ class AgentScheduler:
             add(aid, ep["role"], ep)
         return targets
 
-    def send(self, source_id, target_id, task, request_id, parent_id="", cwd=None):
+    def managed_launch(self, backend, cwd):
+        """Only catalog keys can override a managed ACP launch. Never adopt a peer session."""
+        if not backend.startswith(("new:", "agent:")):
+            return {}
+        profile = self.profiles.get(backend)
+        if profile:
+            if profile["session_id"] or workspace(cwd) != profile["cwd"]:
+                raise ValueError("managed ACP agent requires a fresh session in its configured workspace")
+            runtime = profile["runtime"]
+        elif backend.startswith("new:"):
+            runtime = backend[4:]
+        else:
+            raise ValueError("unknown ACP agent")
+        spec = self._runtime(runtime)
+        if spec["transport"] != "acp":
+            raise ValueError("managed router and worker require ACP; use Relay for this target")
+        options = {"launch": (spec["argv"], spec.get("env", {}))}
+        if profile and profile["agent"]:
+            options.update(agent=profile["agent"], require_agent=True)
+        return options
+
+    def send(self, source_id, target_id="", task="", request_id="", parent_id="", cwd=None):
         source = self.endpoint(source_id)
         request = _safe_id(request_id, "request_id")
         with self.lock:
-            key = _safe_id(target_id, "target_id")
+            key = _safe_id(self.cfg.relay_default_target if target_id == "" else target_id, "target_id")
             target, provision = self._resolve(key, source, request, cwd)
             if cwd is not None and not key.startswith("new:") and workspace(cwd) != workspace(target["cwd"]):
                 raise ValueError("cwd does not match the target workspace; use new:<runtime> to change projects")
@@ -476,11 +497,13 @@ class AgentScheduler:
                                           self.cfg.port, full_access=full_access)
                 self.store.finish_message(aid, mid, text, failed)
                 return
+            options = (self.managed_launch(ep["runtime"], ep["cwd"]) if managed else {
+                "launch": (spec["argv"], spec.get("env", {})),
+                "agent": self.profiles.get(ep.get("profile"), {}).get("agent")})
             response = run_turn(
                 prompt=self._prompt(m, digest=managed and m["kind"] not in ("wake", "interaction_request", "progress")), conversation_id=ep["session_id"],
                 cwd=ep["cwd"], acp_cli=ep["runtime"], turn=turn, before_prompt=before_prompt,
-                launch=None if managed else (spec["argv"], spec.get("env", {})),
-                agent=self.profiles.get(ep.get("profile"), {}).get("agent"),
+                **options,
                 mcp_servers=self.peer_tools(aid, mid),
                 on_interaction=lambda kind, p: self.reviews.acp(m, turn, kind, p),
                 preserve_mode=not full_access, dispatch_full_access=full_access,

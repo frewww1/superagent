@@ -158,6 +158,7 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     name=str(body.get("name") or "main"),
                     cwd=body.get("cwd"),
                     acp_cli=body.get("acp_cli"),
+                    router_agent=body.get("router_agent") or "",
                     auto_wake=body.get("auto_wake"),
                 )
                 return 200, {"ok": True, "superagent": sup}
@@ -253,6 +254,7 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     thread_id=str(body.get("thread_id") or ""),
                     workflow=str(body.get("workflow") or ""),
                     instructions=str(body.get("instructions") or ""),
+                    worker_agent=body.get("worker_agent") or "",
                     dispatch_policy=str(body.get("dispatch_policy") or "manual"))
                 return 200, {"ok": True, "ticket": ticket}
             if method == "GET" and len(parts) == 3:
@@ -325,6 +327,7 @@ class SuperagentHandler(BaseHTTPRequestHandler):
                     thread_id=str(body.get("thread_id") or ""),
                     workflow=str(body.get("workflow") or ""),
                     instructions=str(body.get("instructions") or ""),
+                    worker_agent=body.get("worker_agent") or "",
                     dispatch_policy=str(body.get("dispatch_policy") or "manual"),
                 )
                 return 200, {"ok": True, "worker": worker}

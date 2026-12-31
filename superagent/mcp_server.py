@@ -22,6 +22,7 @@ import urllib.request
 from urllib.parse import quote, urlencode
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from .autostart import ensure_service
 from .peer_mcp import with_notification
@@ -140,8 +141,8 @@ def spawn_worker(task: str, title: str = "", cwd: str = "", model: str = "",
                  super_id: str = "", ticket_id: str = "", kind: str = "task",
                  summary: str = "", external_refs: list[dict] | None = None,
                  thread_id: str = "", workflow: str = "",
-                 instructions: str = "", dispatch_policy: str = "manual") -> str:
-    """派发一个新的后台 worker 会话执行任务。
+                 instructions: str = "", dispatch_policy: str = "manual", worker_agent: str = "") -> str:
+    """派发一个新的后台 worker 会话执行任务。worker_agent 可指定已配置的 ACP 目标，默认 CodeBuddy。
 
     ticket_id 留空时会自动新建一张工单（kind 区分 requirement/bug/acceptance/research/ops/task 等），
     传入已有 ticket_id 则把本次执行挂到该工单下（同一件事的后续尝试/续跑）。
@@ -152,7 +153,7 @@ def spawn_worker(task: str, title: str = "", cwd: str = "", model: str = "",
                "ticket_id": ticket_id or None, "kind": kind, "summary": summary,
                "external_refs": external_refs, "thread_id": thread_id or None,
                "workflow": workflow, "instructions": instructions,
-               "dispatch_policy": dispatch_policy}
+               "dispatch_policy": dispatch_policy, "worker_agent": worker_agent}
     return json.dumps(_request("POST", "/api/workers", payload, timeout=120), ensure_ascii=False)
 
 
@@ -162,16 +163,16 @@ def create_ticket(title: str, kind: str = "task", summary: str = "", priority: i
                   external_refs: list[dict] | None = None,
                   deliverables: list[dict] | None = None, thread_id: str = "",
                   workflow: str = "", instructions: str = "",
-                  dispatch_policy: str = "manual", super_id: str = "") -> str:
+                  dispatch_policy: str = "manual", super_id: str = "", worker_agent: str = "") -> str:
     """新建一张工单（一件事的持久容器）。external_refs 可挂 0~N 个外部单据（Meego/飞书等）；
-    自发任务（无单据无话题）external_refs 留空即可；thread_id 可把外部话题作为来源关联；
+    worker_agent 可指定首次派发的 ACP 目标。自发任务 external_refs 留空即可，thread_id 可关联外部话题。
     workflow/instructions 写清该单要怎么执行，dispatch_policy=auto|confirm|manual 决定自动派发/先确认/手动。"""
     payload = {"super_id": _sid(super_id) or None, "title": title, "kind": kind,
                "summary": summary, "priority": int(priority), "source": source,
                "requester": requester, "cwd": cwd,
                "external_refs": external_refs, "deliverables": deliverables,
                "thread_id": thread_id or None, "workflow": workflow,
-               "instructions": instructions, "dispatch_policy": dispatch_policy}
+               "instructions": instructions, "dispatch_policy": dispatch_policy, "worker_agent": worker_agent}
     return json.dumps(_request("POST", "/api/tickets", payload), ensure_ascii=False)
 
 
@@ -470,13 +471,13 @@ def ack_events(up_to_seq: int, super_id: str = "") -> str:
 
 @mcp.tool()
 def create_superagent(name: str = "main", cwd: str = "", acp_cli: str = "",
-                      auto_wake: bool | None = None) -> str:
+                      auto_wake: bool | None = None, router_agent: str = "") -> str:
     """创建全新的 Superagent 会话（新 ACP 会话 + superagent agent 配置 + bootstrap 系统规则）。
 
-    注意：Superagent 只能通过创建得到，不支持把已有会话升级/绑定为 Superagent。
+    router_agent 可指定已配置的 new:运行时 或 agent:运行时:别名。默认 CodeBuddy，主路由会话必须新建。
     返回创建好的 superagent（含 conversation_id / bootstrap_reply）。
     """
-    payload: dict = {"name": name or "main", "cwd": cwd, "acp_cli": acp_cli}
+    payload: dict = {"name": name or "main", "cwd": cwd, "acp_cli": acp_cli, "router_agent": router_agent}
     if auto_wake is not None:
         payload["auto_wake"] = bool(auto_wake)
     return json.dumps(_request("POST", "/api/superagents", payload, timeout=300),
@@ -579,9 +580,9 @@ def cancel_agent_wake(wake_id: str) -> str:
 
 
 @mcp.tool()
-def send_agent_task(source_id: str, target_id: str, task: str, request_id: str,
+def send_agent_task(source_id: str, target_id: str = "", task: str = Field(...), request_id: str = Field(...),
                     parent_id: str = "", cwd: str | None = None) -> str:
-    """异步派发已授权任务。source_id 用自己的地址或 self（宿主绑定），target_id 从 list_agents 的 targets 选择。
+    """异步派发已授权任务。source_id 用自己的地址或 self（宿主绑定），target_id 从 list_agents 的 targets 选择，省略默认 new:codebuddy。
     new:运行时 可传 cwd 指定目标项目的已有绝对目录，省略时使用发件工作区。
     具名 Agent 和已有会话只校验 cwd，不改绑。重试时保持目录一致。
     每个新任务用唯一 request_id，重试原任务复用它。转派时 parent_id 填当前任务的 message_id。

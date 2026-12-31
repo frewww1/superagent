@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-031）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-032）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -263,7 +263,9 @@ python -m pytest tests -q          # 全量通过
 | Relay 独立执行 | SUPERAGENT_RELAY_DETACHED | 1 | 普通 peer 独立进程跨协调服务重启，0 使用进程内执行。已在执行的独立回合仍受保护 |
 | 定向唤醒 | `SUPERAGENT_RUNTIME_FILE` / `SUPERAGENT_CODEX_BIN` | 数据目录 agent_runtimes.json / codex | 可信启动配置与 Codex 程序 |
 | 定向委托 | `SUPERAGENT_QUEUE_TIMEOUT_SEC` / `SUPERAGENT_DELEGATION_DEPTH` | 20 / 8 | 入队超时（秒）和最大层数 |
-| ACP | `SUPERAGENT_ACP_CLI` | `buddycn` | `buddycn`(IDE) / `codebuddy`(独立 CLI) / JSON 命令数组 |
+| 托管选择 | SUPERAGENT_ROUTER_AGENT / SUPERAGENT_WORKER_AGENT | 空 | 分别为新主路由和新 Worker 指定已配置 ACP 目标，缺省用 ACP 入口。保留历史绑定 |
+| 定向目标 | SUPERAGENT_RELAY_DEFAULT_TARGET | new:codebuddy | 省略 target_id 时使用，仍需配置并通过目录校验 |
+| ACP | `SUPERAGENT_ACP_CLI` | `codebuddy` | `buddycn`(IDE) / `codebuddy`(独立 CLI) / JSON 命令数组 |
 | Codex | `SUPERAGENT_CODEX_CLI` / `CODEX_THREAD_ID` | Windows 桌面版或 PATH / 调用线程 | 本地 codex-run、codex-status、codex-retry。显式 --codex 优先，父线程只做通知地址，见 D-018 |
 | 唤醒 | `SUPERAGENT_AUTO_WAKE` / `SUPERAGENT_WAKE_DEBOUNCE_SEC` / `SUPERAGENT_MAX_DELIVERY_ATTEMPTS` | `1` / `1.0` / `5` | 事件合并与重试 |
 | 停滞看门狗 | `SUPERAGENT_STALL_WATCHDOG_SEC` / `SUPERAGENT_STALL_ALERT_INTERVAL_SEC` | `600` / `1800` | 活跃工单/worker 超时无新事件写 `stall_alert` 并唤醒主 Superagent；0=关闭 |

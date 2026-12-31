@@ -365,6 +365,7 @@ class Store:
         if super_cols and "prompt_injected_at" not in super_cols:
             self._conn.execute("ALTER TABLE superagents ADD COLUMN prompt_injected_at TEXT")
         for col, ddl in (
+            ("worker_agent", "ALTER TABLE tickets ADD COLUMN worker_agent TEXT NOT NULL DEFAULT ''"),
             ("workflow", "ALTER TABLE tickets ADD COLUMN workflow TEXT NOT NULL DEFAULT ''"),
             ("instructions", "ALTER TABLE tickets ADD COLUMN instructions TEXT NOT NULL DEFAULT ''"),
             ("dispatch_policy", "ALTER TABLE tickets ADD COLUMN dispatch_policy TEXT NOT NULL DEFAULT 'manual'"),
@@ -747,19 +748,19 @@ class Store:
                       deliverables: list | None = None, status: str = "open",
                       origin_thread_id: str = "", workflow: str = "",
                       instructions: str = "", dispatch_policy: str = "manual",
-                      workhub_card_id: str = "") -> dict:
+                      workhub_card_id: str = "", worker_agent: str = "") -> dict:
         now = _now()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO tickets (ticket_id,super_id,title,kind,status,priority,summary,"
                 "source,requester,cwd,external_refs,deliverables,open_question,waiting_on,"
                 "active_worker_id,origin_thread_id,workflow,instructions,dispatch_policy,"
-                "dispatch_attempts,created_at,updated_at,workhub_card_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'','','',?,?,?,?,0,?,?,?)",
+                "dispatch_attempts,created_at,updated_at,workhub_card_id,worker_agent) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'','','',?,?,?,?,0,?,?,?,?)",
                 (ticket_id, super_id, title, kind, status, int(priority), summary, source,
                  requester, cwd, json.dumps(external_refs or [], ensure_ascii=False),
                  json.dumps(deliverables or [], ensure_ascii=False), origin_thread_id or "",
-                 workflow or "", instructions or "", dispatch_policy or "manual", now, now, workhub_card_id))
+                 workflow or "", instructions or "", dispatch_policy or "manual", now, now, workhub_card_id, worker_agent))
         return self.get_ticket(ticket_id)
 
     def get_ticket(self, ticket_id: str) -> Optional[dict]:

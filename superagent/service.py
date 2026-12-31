@@ -105,7 +105,7 @@ def _is_transient_spawn_error(error_text: str) -> bool:
 
 SUPERAGENT_SESSION_RULES = """[Superagent 会话规则 / ACP session rules]
 
-你是 Superagent（常驻协调者），通过 MCP 工具管理后台 worker、工单和外部话题。
+你是 Superagent，负责路由、跟踪和验收。按任务选择已配置的 Agent，省略目标默认使用 CodeBuddy。工单执行走 Worker 和原确认流程，其他授权委托可通过 Relay 定向派发。
 1. 用户提出需求时用 MCP 工具派发/管理后台 worker，不自己做耗时/编码任务（除非用户明确要求）。
 2. 事件以 [Superagent event digest] 发到本会话，只含事件类型与 id；需要详情自己用 MCP 工具拉取（get_ticket / get_worker / get_thread / list_events / list_pending_actions 等）。
 3. 按 `{router_skill}` 技能处理事件：routing_request 先 get_thread 读待路由消息，再用 route_thread_message 建单/追加（咨询→auto 咨询工单；sgr-review→confirm 等批准；无匹配→confirm 待确认）；工单事件用 add_ticket_outbound / close_ticket / continue_ticket 等操作工单；confirm 工单必须等用户批准后才 update_ticket(dispatch_policy="auto", status="open") 派发；worker 询问（interaction_request）优先自己查证并用 resolve_interaction 回答，只有确实需要用户提供信息/决策才用 ask_user 问用户。
@@ -294,16 +294,32 @@ class SuperagentService:
     # ------------------------------------------------------------------
     # superagent
     # ------------------------------------------------------------------
+    def _managed_backend(self, choice, legacy, cwd):
+        if choice and legacy:
+            raise ServiceError("use one of an Agent selector or acp_cli")
+        if not choice:
+            return legacy or self.cfg.acp_cli
+        if not isinstance(choice, str):
+            raise ServiceError("expected a configured ACP target")
+        key = choice if choice.startswith(("new:", "agent:")) else "new:" + choice
+        try:
+            self.mail.managed_launch(key, cwd)
+        except ValueError as exc:
+            raise ServiceError(str(exc)) from exc
+        return key
+
     def create_superagent(self, name: str = "main", cwd: str | None = None,
                           acp_cli: str | None = None,
-                          auto_wake: bool | None = None) -> dict:
+                          auto_wake: bool | None = None, router_agent: str = "") -> dict:
         """创建全新的 Superagent ACP 会话（强制 bootstrap 系统规则 + agent 配置）。
 
         Superagent 必须通过创建得到（新 ACP 会话 + agent 配置 + 引导规则），
         不支持把已有会话升级/绑定为 Superagent。
         """
         work_cwd = os.path.abspath(cwd or self.default_cwd)
-        backend = acp_cli or self.cfg.acp_cli
+        choice = router_agent or ("" if acp_cli else self.cfg.router_agent)
+        backend = self._managed_backend(choice, acp_cli, work_cwd)
+        launch = self.mail.managed_launch(backend, work_cwd)
         super_id = "s-" + uuid.uuid4().hex[:9]
         agent_name = str(getattr(self.cfg, "superagent_agent", "") or "superagent")
         router_skill = str(getattr(self.cfg, "router_skill", "") or "superagent-router")
@@ -316,7 +332,7 @@ class SuperagentService:
             cwd=work_cwd,
             acp_cli=backend,
             timeout=self._turn_timeout(),
-            agent=agent_name,
+            **{"agent": agent_name, **launch},
         )
         if res.get("cancelled") or res.get("is_error"):
             raise ServiceError(f"failed to create superagent conversation: "
@@ -417,7 +433,8 @@ class SuperagentService:
                       requester: str = "", cwd: str | None = None,
                       external_refs=None, deliverables=None,
                       thread_id: str = "", workflow: str = "",
-                      instructions: str = "", dispatch_policy: str = "manual") -> dict:
+                      instructions: str = "", dispatch_policy: str = "manual",
+                      worker_agent: str = "") -> dict:
         sup = self._require_super(super_id)
         title = str(title or "").strip()
         if not title:
@@ -433,6 +450,8 @@ class SuperagentService:
         if kind_value == "question" and workflow == review_workflow:
             workflow = ""
         work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
+        if worker_agent:
+            worker_agent = self._managed_backend(worker_agent, None, work_cwd)
         refs = self._normalize_external_refs(external_refs)
         dels = self._normalize_deliverables(deliverables)
         origin_thread_id = str(thread_id or "").strip()
@@ -466,7 +485,7 @@ class SuperagentService:
             cwd=work_cwd, priority=int(priority or 0), external_refs=refs, deliverables=dels,
             origin_thread_id=origin_thread_id, workflow=workflow,
             instructions=str(instructions or ""), dispatch_policy=policy,
-            workhub_card_id="wh-" + uuid.uuid4().hex if use_card else "")
+            worker_agent=worker_agent, workhub_card_id="wh-" + uuid.uuid4().hex if use_card else "")
         if thread_reply_target:
             self.store.update_ticket(ticket_id, reply_target=thread_reply_target)
         if policy == "manual" and source != "adopted" and self.cfg.feishu_dispatch_chat_id:
@@ -1236,6 +1255,7 @@ class SuperagentService:
                 deliverables=new_ticket.get("deliverables"),
                 thread_id=tid,
                 workflow=str(new_ticket.get("workflow") or ""),
+                worker_agent=new_ticket.get("worker_agent") or "",
                 instructions=str(new_ticket.get("instructions") or ""),
                 dispatch_policy=str(new_ticket.get("dispatch_policy") or "manual"))
         elif ticket_id:
@@ -1275,13 +1295,13 @@ class SuperagentService:
                      kind: str = "task", summary: str = "", external_refs=None,
                      deliverables=None, source: str = "superagent",
                      thread_id: str = "", workflow: str = "",
-                     instructions: str = "", dispatch_policy: str = "manual") -> dict:
+                     instructions: str = "", dispatch_policy: str = "manual",
+                     worker_agent: str = "") -> dict:
         if not task or not task.strip():
             raise ServiceError("task is required")
         sup = self._require_super(super_id)
         worker_id = "w-" + uuid.uuid4().hex[:9]
         work_cwd = os.path.abspath(cwd or sup.get("cwd") or self.default_cwd)
-        backend = acp_cli or sup.get("acp_cli") or self.cfg.acp_cli
         task_text = task.strip()
         worker_title = (title or task_text.splitlines()[0])[:100]
         ticket = None
@@ -1291,6 +1311,16 @@ class SuperagentService:
                 raise NotFound(f"ticket not found: {ticket_id}")
             if ticket.get("super_id") != sup["super_id"]:
                 raise ServiceError("ticket belongs to another superagent")
+            if not cwd and ticket.get("cwd"):
+                work_cwd = os.path.abspath(ticket["cwd"])
+            if ticket.get("worker_agent"):
+                if acp_cli or (worker_agent and self._managed_backend(worker_agent, None, work_cwd)
+                               != ticket["worker_agent"]):
+                    raise ServiceError("worker_agent does not match the ticket")
+                worker_agent = ticket["worker_agent"]
+        choice = worker_agent or ("" if acp_cli else self.cfg.worker_agent)
+        backend = self._managed_backend(choice, acp_cli, work_cwd)
+        if ticket:
             if thread_id:
                 self.subscribe_thread(thread_id, ticket["ticket_id"], mode="active")
         else:
@@ -1299,7 +1329,7 @@ class SuperagentService:
                 summary=summary or task_text[:500], source=source or "superagent",
                 cwd=work_cwd, external_refs=external_refs, deliverables=deliverables,
                 thread_id=thread_id, workflow=workflow, instructions=instructions,
-                dispatch_policy=dispatch_policy)
+                dispatch_policy=dispatch_policy, worker_agent=choice)
         self.store.create_worker(
             worker_id=worker_id, super_id=sup["super_id"], title=worker_title,
             prompt=task_text, backend=backend, cwd=work_cwd, model=model or "",
@@ -1590,6 +1620,8 @@ class SuperagentService:
                     conversation_id=conv_id,
                     cwd=worker.get("cwd") or self.default_cwd,
                     acp_cli=worker.get("backend") or self.cfg.acp_cli,
+                    **self.mail.managed_launch(worker.get("backend") or self.cfg.acp_cli,
+                                               worker.get("cwd") or self.default_cwd),
                     model=worker.get("model") or None,
                     turn=turn,
                     on_event=on_event,
@@ -2758,13 +2790,15 @@ class SuperagentService:
                          candidates: dict) -> dict:
         sup = self._require_super(super_id)
         cwd = os.path.abspath(sup.get("cwd") or self.default_cwd)
-        acp_cli = (str(getattr(self.cfg, "topic_agent_acp_cli", "") or "").strip()
-                   or str(getattr(self.cfg, "acp_cli", "buddycn") or "buddycn"))
         session = self.store.get_adapter_state(
             self._TOPIC_AGENT_ADAPTER, self._TOPIC_AGENT_SESSION_KEY)
         if not isinstance(session, dict):
             session = {}
         conversation_id = str(session.get("conversation_id") or "").strip()
+        # Pre-R30 topic sessions followed the IDE default. Preserve their original workspace runtime.
+        prior = session.get("acp_cli") if conversation_id else ""
+        legacy = sup.get("acp_cli") if conversation_id and not prior else ""
+        acp_cli = prior or self.cfg.topic_agent_acp_cli or legacy or self.cfg.acp_cli
         rules_version = int(session.get("rules_version") or 0)
         inject_rules = (
             not (conversation_id and session.get("prompt_injected_at"))
@@ -2819,7 +2853,7 @@ class SuperagentService:
             [str(m.get("message_id") or "") for m in messages])
         new_sid = str(res.get("session_id") or conversation_id or "").strip()
         self.store.set_adapter_state(self._TOPIC_AGENT_ADAPTER, self._TOPIC_AGENT_SESSION_KEY, {
-            "conversation_id": new_sid,
+            "conversation_id": new_sid, "acp_cli": acp_cli,
             "prompt_injected_at": session.get("prompt_injected_at") or _now(),
             "rules_version": self._TOPIC_AGENT_RULES_VERSION,
             "last_used_at": _now(),
@@ -4572,6 +4606,8 @@ class SuperagentService:
                 conversation_id=conversation_id,
                 cwd=sup.get("cwd") or self.default_cwd,
                 acp_cli=sup.get("acp_cli") or self.cfg.acp_cli,
+                **self.mail.managed_launch(sup.get("acp_cli") or self.cfg.acp_cli,
+                                           sup.get("cwd") or self.default_cwd),
                 mcp_servers=self.mail.peer_tools(super_id),
                 turn=turn,
                 timeout=self._turn_timeout(),

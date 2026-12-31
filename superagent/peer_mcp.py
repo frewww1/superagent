@@ -6,6 +6,7 @@ import urllib.request
 import urllib.error
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 
 def with_notification(response: dict) -> dict:
@@ -124,8 +125,9 @@ def main(port: int, recipient: str, current: str):
         return bound("inbox")
 
     @mcp.tool()
-    def delegate(target_id: str, task: str, request_id: str, cwd: str | None = None) -> dict:
-        """仅在明确授权时异步转派子任务。重试同一任务复用 request_id。
+    def delegate(target_id: str = "", task: str = Field(...), request_id: str = Field(...),
+                 cwd: str | None = None) -> dict:
+        """仅在明确授权时异步转派子任务。省略 target_id 默认 new:codebuddy。重试同一任务复用 request_id。
         new:运行时 可用 cwd 指定目标项目的已有绝对目录，省略时继承当前工作区。
         已有会话和具名 Agent 的目录不可改绑。重试保持目录一致。
         已排队即可结束本轮，无需轮询。完成或确定失败后自动回传并尝试唤醒本会话。

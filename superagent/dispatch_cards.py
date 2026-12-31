@@ -42,6 +42,8 @@ def decision_scope(store, ticket):
     fields = ("ticket_id", "super_id", "source", "cwd", "kind", "title", "summary", "workflow",
               "instructions", "workhub_card_id", "open_question", "requester", "origin_thread_id")
     snapshot = [seq] + [ticket.get(k) for k in fields]
+    if ticket.get("worker_agent"):
+        snapshot.append(ticket["worker_agent"])
     return hashlib.sha256(json.dumps(snapshot, ensure_ascii=False).encode()).hexdigest()
 
 
