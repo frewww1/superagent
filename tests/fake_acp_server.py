@@ -86,6 +86,13 @@ def prompt_worker(sid, prompt_text, prompt_id):
     cancel_ev = threading.Event()
     state["cancel_event"] = cancel_ev
 
+    if prompt_text.startswith("[Agent wake]") and "[Agent Team]" in prompt_text:
+        result = {"op": "propose", "key": "tools", "note": "提取共用测试工具"}
+        emit_update({"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": json.dumps(result)}})
+        finish_prompt("end_turn")
+        return
+
     if "Superagent bootstrap" in prompt_text:
         emit_update({"sessionUpdate": "agent_thought_chunk",
                      "content": {"type": "text", "text": "boot"}})

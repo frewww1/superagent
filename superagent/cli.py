@@ -268,12 +268,17 @@ def build_parser() -> argparse.ArgumentParser:
     dash.add_argument("--url", default="")
     dash.set_defaults(func=_cmd_dashboard)
 
+    board = sub.add_parser("team", help="查看团队目标、观察指标和协作提案")
+    board.add_argument("--url", default="")
+    board.set_defaults(func=_cmd_agent, action="team_status")
+
     group = sub.add_parser("agent", help="按会话派发、接收及确认任务")
     actions = group.add_subparsers(dest="action", required=True)
     for action, required, optional in (
         ("register", ("runtime", "cwd"), ("session_id", "name")),
         ("list", (), ()),
         ("discover", (), ()),
+        ("team", ("op",), ("key", "note")),
         ("interactions", (), ()),
         ("progress", ("request_id", "summary"), ("message_id",)),
         ("resolve", ("interaction_id", "decision"), ("content",)),
@@ -281,7 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("schedule", ("task", "request_id"), ("at", "delay_seconds", "interval_seconds")),
         ("wakes", (), ("include_inactive",)),
         ("cancel", ("wake_id",), ()),
-        ("send", ("source_id", "task", "request_id"), ("target_id", "parent_id", "cwd")),
+        ("send", ("source_id", "task", "request_id"), ("target_id", "parent_id", "cwd", "activity")),
         ("inbox", ("agent_id",), ("message_id", "after")),
         ("finish", ("agent_id", "message_id", "result"), ("failed",)),
     ):

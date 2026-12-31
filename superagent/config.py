@@ -57,6 +57,8 @@ class Config:
     router_agent: str = ""
     worker_agent: str = ""
     relay_default_target: str = "new:codebuddy"
+    mcp_mode: str = "relay"
+    team_file: str = ""
     runtime_file: str = ""
     codex_bin: str = "codex"
     codex_transport: str = "app-server"
@@ -155,6 +157,8 @@ class Config:
             router_agent=os.environ.get("SUPERAGENT_ROUTER_AGENT", "").strip(),
             worker_agent=os.environ.get("SUPERAGENT_WORKER_AGENT", "").strip(),
             relay_default_target=os.environ.get("SUPERAGENT_RELAY_DEFAULT_TARGET", "").strip() or "new:codebuddy",
+            mcp_mode=os.environ.get("SUPERAGENT_MCP_MODE", "relay").strip(),
+            team_file=os.environ.get("SUPERAGENT_TEAM_FILE", "").strip(),
             runtime_file=os.environ.get("SUPERAGENT_RUNTIME_FILE", ""),
             codex_bin=os.environ.get("SUPERAGENT_CODEX_BIN", "codex"),
             codex_transport=os.environ.get("SUPERAGENT_CODEX_TRANSPORT", "app-server"),

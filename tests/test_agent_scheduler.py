@@ -228,7 +228,7 @@ def test_http_cli_and_mcp(svc, monkeypatch, capsys):
         assert cli.main(["agent", "register", "--url", url, "--runtime", "dsh", "--cwd", svc.cfg.cwd]) == 0
         a = json.loads(capsys.readouterr().out)["agent"]["agent_id"]
         b = json.loads(mcp_server.register_agent("codebuddy", svc.cfg.cwd))["agent"]["agent_id"]
-        assert len(json.loads(mcp_server.list_agents())["agents"]) == 2
+        assert {a, b} <= {t["target_id"] for t in json.loads(mcp_server.list_agents())["targets"]}
         def dispatch():
             return json.loads(mcp_server.send_agent_task(a, b, "hello", "r"))
 

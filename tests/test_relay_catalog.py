@@ -349,27 +349,28 @@ def test_peer_stdio_tools_are_scoped(local):
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 tools = {t.name: t for t in (await client.list_tools()).tools}
-                assert set(tools) == {"list_agents", "delegate", "my_message", "schedule_agent_wake",
-                                      "list_agent_wakes", "cancel_agent_wake", "request_agent_interaction",
-                                      "list_agent_interactions", "resolve_agent_interaction",
-                                      "report_agent_progress"}
-                assert "agent_id" not in tools["schedule_agent_wake"].inputSchema["properties"]
+                assert set(tools) == {"list_agents", "send_agent_task", "agent_wake", "agent_interaction",
+                                      "report_progress"}
+                assert "agent_id" not in tools["agent_wake"].inputSchema["properties"]
+                assert "source_id" not in tools["send_agent_task"].inputSchema["properties"]
+                wrong = await client.call_tool("report_progress", dict(summary="x", request_id="x", message_id="other"))
+                assert not json.loads(wrong.content[0].text)["ok"]
                 result = await client.call_tool("list_agents", {})
                 assert not result.isError
                 choices = {t["target_id"] for t in json.loads(result.content[0].text)["targets"]}
                 assert "new:one" in choices and a not in choices and b not in choices
-                response = await client.call_tool("schedule_agent_wake", dict(
+                response = await client.call_tool("agent_wake", dict(action="schedule",
                     task="follow up", request_id="wake", interval_seconds=300))
                 assert json.loads(response.content[0].text)["wake"]["agent_id"] == b
-                progress = await client.call_tool("report_agent_progress", dict(summary="half", request_id="p"))
+                progress = await client.call_tool("report_progress", dict(summary="half", request_id="p"))
                 assert json.loads(progress.content[0].text)["message"]["target_id"] == a
-                response = await client.call_tool("request_agent_interaction", {
+                response = await client.call_tool("agent_interaction", {"action": "request",
                     "kind": "permission", "title": "read report", "request_id": "auto1"
                 })
                 assert json.loads(response.content[0].text)["interaction"]["decision"] == "allow"
                 assert not svc.mail.reviews.pending(a)
                 svc.cfg.approval_policy = "ask"
-                waiting = asyncio.create_task(client.call_tool("request_agent_interaction", {
+                waiting = asyncio.create_task(client.call_tool("agent_interaction", {"action": "request",
                     "kind": "permission", "title": "read report", "request_id": "review1"
                 }))
                 await asyncio.to_thread(wait, lambda: waiting.done() or svc.mail.reviews.pending(a))
@@ -378,10 +379,10 @@ def test_peer_stdio_tools_are_scoped(local):
                 svc.mail.reviews.resolve(a, review["interaction_id"], "deny")
                 response = await asyncio.wait_for(waiting, timeout=5)
                 assert json.loads(response.content[0].text)["interaction"]["decision"] == "deny"
-                assert "cwd" in tools["delegate"].inputSchema["properties"]
+                assert "cwd" in tools["send_agent_task"].inputSchema["properties"]
                 project = Path(svc.cfg.cwd) / "delegated"
                 project.mkdir()
-                response = await client.call_tool("delegate", dict(
+                response = await client.call_tool("send_agent_task", dict(
                     target_id="new:one", task="nested", request_id="cross", cwd=str(project)))
                 child = json.loads(response.content[0].text)["message"]
                 assert child["source_id"] == b and child["parent_id"] == msg
@@ -392,7 +393,7 @@ def test_peer_stdio_tools_are_scoped(local):
                 assert reply["reply_for"] == child["message_id"] and svc.store.claim_message(reply["message_id"])
                 svc.mail.finish(b, reply["message_id"], "summary")
                 svc.store.finish_message(b, msg, "done")
-                result = await client.call_tool("list_agent_wakes", {})
+                result = await client.call_tool("agent_wake", {"action": "list"})
                 assert not json.loads(result.content[0].text)["ok"]
 
     try:
@@ -495,7 +496,9 @@ def test_stdio_send_runs_acp_in_other_project_and_returns_to_sender(local, tmp_p
                 spec = next(t.inputSchema for t in (await client.list_tools()).tools
                             if t.name == "send_agent_task")
                 assert "cwd" in spec["properties"] and "cwd" not in spec["required"]
-                data = dict(source_id="self", target_id="new:one", cwd=str(project),
+                assert {t.name for t in (await client.list_tools()).tools} == {
+                    "list_agents", "send_agent_task", "agent_interaction", "agent_wake", "report_progress"}
+                data = dict(target_id="new:one", cwd=str(project),
                             task="check", request_id="cross")
                 response = await client.call_tool("send_agent_task", data)
                 result = json.loads(response.content[0].text)

@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-035）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-037）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -55,6 +55,7 @@ superagent/
   service.py     ★协调核心：superagent/worker/ticket/thread/topic/event 生命周期、
                  Topic Agent 调用、Dispatcher 派发、外发动作、恢复、事件摘要与唤醒
   relay_runner.py  普通 peer 独立回合、执行锁和协调服务重启接管
+  agent_team.py  团队成员观察范围、主动唤醒与提案协作
   agent_scheduler.py  Agent Relay 定向投递，peer_mcp.py 限定本轮转派
   relay_interactions.py 子任务审批、提问、逐级转交和 WorkHub 决策
   relay_catalog.py 可信配置与具名 Agent，relay_bridge.py CLI、stdio、HTTP 桥接
@@ -265,6 +266,8 @@ python -m pytest tests -q          # 全量通过
 | 定向唤醒 | `SUPERAGENT_RUNTIME_FILE` / `SUPERAGENT_CODEX_BIN` | 数据目录 agent_runtimes.json / codex | 可信启动配置与 Codex 程序 |
 | 定向委托 | `SUPERAGENT_QUEUE_TIMEOUT_SEC` / `SUPERAGENT_DELEGATION_DEPTH` | 20 / 8 | 入队超时（秒）和最大层数 |
 | 托管选择 | SUPERAGENT_ROUTER_AGENT / SUPERAGENT_WORKER_AGENT | 空 | 分别为新主路由和新 Worker 指定已配置 ACP 目标，缺省用 ACP 入口。保留历史绑定 |
+| MCP 工具 | SUPERAGENT_MCP_MODE | relay | router 开放工单管理，legacy 兼容旧工具 |
+| 团队 | SUPERAGENT_TEAM_FILE | 数据目录 agent_team.json | 缺省无文件时关闭，interval_seconds 控制观察合并间隔 |
 | 定向目标 | SUPERAGENT_RELAY_DEFAULT_TARGET | new:codebuddy | 省略 target_id 时使用，仍需配置并通过目录校验 |
 | ACP | `SUPERAGENT_ACP_CLI` | `codebuddy` | `buddycn`(IDE) / `codebuddy`(独立 CLI) / JSON 命令数组 |
 | Codex | `SUPERAGENT_CODEX_CLI` / `CODEX_THREAD_ID` | Windows 桌面版或 PATH / 调用线程 | 本地 codex-run、codex-status、codex-retry。显式 --codex 优先，父线程只做通知地址，见 D-018 |

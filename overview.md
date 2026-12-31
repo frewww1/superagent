@@ -31,6 +31,7 @@ superagent/
   codex_runner.py   本机 CLI 执行和原线程回投
   codex_app_server.py   App Server 的独立回合、原窗口队列与恢复核对
   console.html   业务、会话拓扑、调度记录与跨层查看
+  agent_team.py  独立的团队目标、观察和提案业务
   peer_mcp.py    限定本轮地址的委托工具
   service.py     SuperagentService：协调核心（约 3900 行）
   acp_runner.py  ACP server 子进程启动、run_turn、permission 交互、超时取消
@@ -110,6 +111,7 @@ AGENTS.md / overview.md / README.md
 | `relay_runs` | 普通会话单回合执行号和提交标记，跨协调服务重启保留 |
 | `codex_deliveries` | Codex 提交路径与回合 ID，重启后只读恢复依据 |
 | `agent_interactions` | 子任务交互、审核会话、通知、卡片及决议状态 |
+| `team_watches`、`team_proposals` | 成员观察游标、待消费决策、团队提案与复盘 |
 | `agent_wakes` | 自唤醒计划、所有者、请求键、下一触发时间及上一次消息 |
 | `agent_endpoints` / `agent_messages` | 普通会话地址、请求键、任务与回执状态、父任务关系、退避和恢复 |
 | `events` | 发往主 Superagent 的事件收件箱：`seq/type/worker_id/summary/payload/delivered_at/attempts/last_attempt_at` |
@@ -220,7 +222,7 @@ AGENTS.md / overview.md / README.md
 
 - 协作看板使用 `GET /api/dashboard`。MCP `get_agent_dashboard` 与 CLI `dashboard` 均获取 `summary=1` 汇总，附业务与调度层 URL。
 
-- 定向委托使用 `POST /api/agents/{register,list,discover,send,inbox,finish,schedule,wakes,cancel,request,interactions,resolve,progress}`，MCP 对应 `register_agent/list_agents/send_agent_task/agent_inbox/finish_agent_task/schedule_agent_wake/list_agent_wakes/cancel_agent_wake`，CLI 使用 `agent` 子命令。
+- 定向委托使用 `POST /api/agents/{register,list,discover,send,inbox,finish,schedule,wakes,cancel,request,interactions,resolve,progress}`，普通 MCP 对应 `list_agents/send_agent_task/agent_wake/report_progress/agent_interaction`，CLI 使用 `agent` 子命令。
 
 - HTTP（`http_api.py`）：`GET /health`、`/api/state`、`/api/pending_actions`、`/api/topics`；`/api/superagents`（仅创建新会话）+ auto-wake/unbind；`/api/threads` + messages/route/subscribe/unsubscribe；`/api/tickets` + update/close/inputs/continue/outbound；`/api/workers` + continue/stop/unbind/interactions；`/api/sessions/recent|detail|adopt`；`/api/openspec/changes` + search；`/api/hooks/event`；`/api/adapters` + feishu/meegle poll；`/api/events` + ack；Dashboard。
 - MCP（`mcp_server.py`）：`list_workers/get_worker/spawn_worker/continue_worker/stop_worker`；`create_ticket/list_tickets/get_ticket/update_ticket/add_ticket_input/continue_ticket/close_ticket/find_tickets_by_external_ref`；`register_thread/list_threads/get_thread/subscribe_thread/ingest_thread_message/route_thread_message`；`list_openspec_changes/search_openspec_changes`；`add_ticket_outbound`；`list_recent_sessions/get_session_detail/adopt_session/unbind_worker/unbind_superagent/resolve_interaction`；`create_superagent/list_events/ack_events/noop/list_pending_actions`。
@@ -299,6 +301,12 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
 
+## 精简委托与主动团队（R34、R35）
+
+普通 MCP 和 agent_mail 共享五个入口。list_agents 发现目标，send_agent_task 异步发送，agent_wake 合并 schedule/list/cancel，report_progress 报进度，agent_interaction 合并 request/list/resolve。默认 self 自动使用宿主身份。受限入口由服务绑定当前任务，拒绝覆盖收发上下文。router 模式保留工单、看板和摘要查询，legacy 兼容旧队列。下文历史工具名指兼容模式。
+
+Team 和 SuperAgent 是独立业务。Team 通过 agent_team.json 为每个成员绑定长期目标和观察范围，按 interval_seconds 合并新增的 Relay 终态和同伴提案。只按结果入队序号读取脱敏活动，派发者可选填 activity 工作标签。首次启用从当前游标起步。观察回合以 Relay wake 投递，消费结构化提案操作，提案键在团队内唯一。team_followups 记录每个认领者对同一提案的一次主动分析，释放后重新认领不会重复跟进。POST /api/agents/team 与 CLI agent team 用于成员操作，CLI team 读取本机团队概况。详情见 D-036、D-037 和 README。
+
 ## 派发中断回报（R33）
 
 Relay 的 task 一定有回报路径。完成、明确失败和取消通过 result 返回。CodeBuddy 在提交后抛出 ACP 异常时，只接受同目录、同会话、原始派发全文及同一请求 ID 对应的结构化停止证据，回传固定原因。不能确认最终状态时，任务保留 uncertain，同事务生成发往直接派发方的 progress。派发方可查 agent_inbox，核实后使用 finish_agent_task 补记。回执、进度、自唤醒和审批均不触发反向通知。详见 D-035。
@@ -321,17 +329,17 @@ D-029 专用群中的一张派发卡只对应一个工单，使用群和工单�
 
 D-028 的 dispatch_notice 只由进程按派发状态入队，复用工单出站租约、重试和幂等键。通知以实际 Worker 启动为准，同状态续跑不刷屏。目标固定为配置的本人飞书私有群，投递前校验成员。决策仍由 WorkHub 本人席位接收，不从通知群解析。
 
-D-027 的 MCP send_agent_task、agent_mail.delegate、CLI agent send 和 HTTP send 接受可选 cwd。new: 使用指定绝对目录，省略时继承发件工作区。已登记、具名和托管会话按原地址执行。目录不一致时在入队前报错，重试不得变更项目。回执按原 source_id 返回。
+D-027 的 MCP send_agent_task、agent_mail.send_agent_task、CLI agent send 和 HTTP send 接受可选 cwd。new: 使用指定绝对目录，省略时继承发件工作区。已登记、具名和托管会话按原地址执行。目录不一致时在入队前报错，重试不得变更项目。回执按原 source_id 返回。
 
 D-026 在派发 task 时读取服务的 SUPERAGENT_APPROVAL_POLICY。auto 默认直接使用全权限，权限申请无需通知，主动申请沿用请求键幂等。ask 仍按 D-025。仅直接可控的回合可以设置运行时权限，外部窗口不改变。飞书派单确认以及所有业务提问保持原流程。
 
-D-025 由 relay_interactions.py 处理审批与提问。子任务的交互与父会话定向通知同事务落库，等待方保留原协议请求。父会话可答复、向上转交一级或交给 WorkHub 本人，只有当前审核方的结构化决议生效。可通过 report_agent_progress 向直接父会话报告进度。通知完成不结算原委托。发卡复用 outbox 线程和本人席位，回传按独立前缀分流，异常中断作废待决交互。
+D-025 由 relay_interactions.py 处理审批与提问。子任务的交互与父会话定向通知同事务落库，等待方保留原协议请求。父会话可答复、向上转交一级或交给 WorkHub 本人，只有当前审核方的结构化决议生效。可通过 report_progress 向直接父会话报告进度。通知完成不结算原委托。发卡复用 outbox 线程和本人席位，回传按独立前缀分流，异常中断作废待决交互。
 
 D-024 扩展 list.targets。运行时来自 agent_runtimes.json 或显式 Codex 路径，具名 Agent 来自各运行时的 agents。调用方选择 new:<runtime>、agent:<runtime>:<name> 或已登记的地址。受限 MCP 通过 discover 只看本轮可选目标。投递时按服务端配置走 ACP、Codex、文本 CLI 或 JSON 进程/HTTP 桥接。
 
-schedule_agent_wake、list_agent_wakes、cancel_agent_wake 由宿主绑定会话。协调器扫描 agent_wakes，事务内更新下一触发时间并向原会话插入带 wake_id 的消息。对外类型为 wake，允许转派子任务，不生成反向回执。暂停、人工等待和不确定投递照常阻止运行。
+agent_wake 的 schedule、list、cancel 由宿主绑定会话。协调器扫描 agent_wakes，事务内更新下一触发时间并向原会话插入带 wake_id 的消息。对外类型为 wake，允许转派子任务，不生成反向回执。暂停、人工等待和不确定投递照常阻止运行。
 
-定向消息与工单事件共用协调进程。agent_endpoints 记录普通会话的运行时、目录与会话 ID，已有 Superagent 和 Worker 从原表投影。agent_messages 持久化 task/result/wake、发件人、收件人、父任务、请求键和处理状态。原 events 与 ack_events 的序号互不影响。控制面为 POST /api/agents/{register,list,discover,send,inbox,finish,schedule,wakes,cancel,request,interactions,resolve,progress}，对应 register_agent、list_agents、send_agent_task、agent_inbox、finish_agent_task 及上文三个唤醒工具。CLI 入口为 python -m superagent agent。调用示例见 README。
+定向消息与工单事件共用协调进程。agent_endpoints 记录普通会话的运行时、目录与会话 ID，已有 Superagent 和 Worker 从原表投影。agent_messages 持久化 task/result/wake、发件人、收件人、父任务、请求键和处理状态。原 events 与 ack_events 的序号互不影响。控制面为 POST /api/agents/{register,list,discover,send,inbox,finish,schedule,wakes,cancel,request,interactions,resolve,progress}，旧工具名由 legacy 模式提供。CLI 入口为 python -m superagent agent。调用示例见 README。
 
 发送任务 → 目标空闲时取件 → ACP 回合或 Codex App Server → 明确完成或失败 → 同一事务将结果加入发件人收件箱。回执不自动产生新任务。进程重启后继续处理 queued，delivered 和 waiting 不重投。无法确认是否已提交的 running 转为 uncertain，核实后逐条确认。`/api/state` 中 agent_messages 给出各阶段数量。Worker 续跑仍受工单与人工等待条件约束。注册普通会话不会更换其角色。
 
@@ -353,4 +361,4 @@ SuperAgent 业务视图 /ui/superagent 与 Agent Relay 调度视图 /ui/relay �
 
 ### MCP 派发回传提示（R20）
 
-send_agent_task 与受限的 agent_mail.delegate 在成功响应中保留 message，另给出 notification。recipient_id 指向任务的 source_id，reply_for 是原 message_id，poll_required 为 false，guidance 按当前任务状态提示下一步。通知计划与送达状态分开，回执消息的实际状态仍在 Agent Relay 查看。此扩展只影响 MCP 客户端，详见 D-022。
+send_agent_task 与受限的 agent_mail.send_agent_task 在成功响应中保留 message，另给出 notification。recipient_id 指向任务的 source_id，reply_for 是原 message_id，poll_required 为 false，guidance 按当前任务状态提示下一步。通知计划与送达状态分开，回执消息的实际状态仍在 Agent Relay 查看。此扩展只影响 MCP 客户端，详见 D-022。

@@ -71,7 +71,7 @@ python -m superagent codex-retry <run_id>
 
 ### 1. 配置 MCP 工具
 
-把 `mcp.example.json` 中的 `superagent` 条目合并到你的 `~/.codebuddy/mcp.json`（或项目 `.mcp.json`），调整 `PYTHONPATH` 为当前 `superagent` 目录；建议在 `env` 里加上项目根目录：
+工单管理端使用 `SUPERAGENT_MCP_MODE=router`。普通会话省略此项只加载五个 Relay 工具。由服务拉起的 ACP 主路由自动传入 router，其他 ACP 回合默认传入 relay。把 `mcp.example.json` 中的 `superagent` 条目合并到你的 `~/.codebuddy/mcp.json`（或项目 `.mcp.json`），调整 `PYTHONPATH` 为当前 `superagent` 目录；建议在 `env` 里加上项目根目录：
 
 ```json
 {
@@ -81,6 +81,7 @@ python -m superagent codex-retry <run_id>
       "args": ["-m", "superagent.mcp_server"],
       "env": {
         "SUPERAGENT_URL": "http://127.0.0.1:8765",
+        "SUPERAGENT_MCP_MODE": "router",
         "SUPERAGENT_CWD": "<你的项目根目录>",
         "SUPERAGENT_ACP_CLI": "buddycn",
         "PYTHONPATH": "<abs-path-to>/superagent"
@@ -133,7 +134,7 @@ python -m superagent events --super-id <id>
 - **SuperAgent** 显示工单分布、主调和执行者。选择主调会话或状态筛选，打开工单查看关联 Worker，点击会话进入调度层。[工单详情与话题](http://127.0.0.1:8765/ui/tickets) 保留原有输入、交付物、历史与外发详情。
 - **Agent Relay** 展示运行时配置、会话归属、工作状态和投递记录。选择 Worker 可以回到原工单。定向消息按父委托、原任务和回执互相定位，Codex 投递显示回合和处理路径。原主调事件单独计数，地址数不代表在线进程数。
 - 工单窗口最多 500 条，未关闭优先。最近 200 条定向消息和 100 条主调事件可供定位。顶部汇总为全量。页面可见时每 5 秒刷新，输入、查看详情或切到后台时暂停自动刷新。服务不可用时保留最近数据并提示断连。
-- **Codex** 允许 superagent MCP 的 `get_agent_dashboard`，将 [agent-dashboard](integrations/codex/agent-dashboard/SKILL.md) 所在目录安装到 Codex 的 skills 目录。说“打开协作看板”或“查看 Agent Relay 调度”，可在侧栏加载实时页面。对话内的统计是采样快照。
+- **Codex** 管理端可允许 superagent MCP 的 `get_agent_dashboard`，普通模式使用 CLI dashboard。将 [agent-dashboard](integrations/codex/agent-dashboard/SKILL.md) 所在目录安装到 Codex 的 skills 目录。说“打开协作看板”或“查看 Agent Relay 调度”，可在侧栏加载实时页面。对话内的统计是采样快照。
 - 本机只读接口 `GET /api/dashboard` 返回页面所需元数据。`GET /api/dashboard?summary=1`、MCP 和 CLI 仅返回汇总，不传消息正文、工单内容、启动命令或会话路径。看板不派发或确认任务。
 
 ## Agent Relay 跨会话委托与主动回传
@@ -152,11 +153,11 @@ python -m superagent agent send --source-id $source.agent.agent_id --target-id n
 
 `agent list` 查看已有地址。复用返回的 agent_id 即可续问。已有 ACP 会话传原工作区和 `--session-id`，新会话在首个任务到达时才启动。同一发件人重试同一任务要复用 request_id。任务已入队即可结束调用方本轮，无需循环查询。除了 MCP 还有 CLI 和本机 JSON HTTP 接口。仅信任同一台机器上的调用方，地址与消息 ID 仅用于路由，不能充当身份认证。
 
-使用 MCP 派发时，先把当前可接收结果的会话登记为 source_id。send_agent_task 与受限的 delegate 成功后读取 message.status 和 notification。若为 queued，可以结束本轮；服务在任务完成或确定失败后排队发送 result，尝试唤醒 notification.recipient_id。按 reply_for 关联原任务，无需轮询。重试返回原任务，遇到 uncertain 先核实执行结果，不要盲目重发。
+使用 MCP 派发时，source_id 默认 self。宿主已绑定地址或提供 Codex 线程标识时自动解析来源。send_agent_task 成功后读取 message.status 和 notification。若为 queued，可以结束本轮；服务在任务完成或确定失败后排队发送 result，尝试唤醒 notification.recipient_id。按 reply_for 关联原任务，无需轮询。重试返回原任务，遇到 uncertain 先核实执行结果，不要盲目重发。
 
 | 接收方式 | 何时完成 |
 |---|---|
-| CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。受限的 agent_mail 提供本轮消息、目标选择、转派、进度、交互与自唤醒工具。 |
+| CodeBuddy、DSH、其他托管 ACP | 由调度器读取本轮结果，自动向发件人回传。不用逐个装 MCP 或 Stop Hook。受限的 agent_mail 提供目标选择、转派、进度、交互与自唤醒工具。 |
 | Codex，默认 `app-server` | 收到 `[Agent Relay task]` 或 `[Agent Relay result]` 时直接在本轮作答。调度器自动关联回合与消息，回传最终答复。无需 Stop Hook、主动查收或调用 finish。 |
 | Codex，兼容模式 `queue` | `codex queue` 仅入队。使用 `agent_inbox` 读取摘要对应的正文，处理后用 `finish_agent_task` 或下面的 CLI 确认。 |
 | 外部自管的 Agent | 可通过 `POST /api/agents/finish` 对已派发消息报告完成。若使用结束 Hook，必须能关联到原回合的 agent_id、message_id。普通会话结束事件不自动匹配定向任务。原 Worker Hook 仍走 `/api/hooks/event`。 |
@@ -178,11 +179,11 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 | `agent:codebuddy:review` | 复用配置指定的会话，未指定 session_id 时在首次使用后绑定。可配置说明和独立工作区。 |
 | `a-…`、`s-…`、`w-…` | 复用已登记的普通、主调或 Worker 会话。可以直接使用上次派发返回的 `message.target_id`。 |
 
-MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别当前会话。受限的 `agent_mail.delegate` 自动填写来源和父任务，不能将普通委托转入工单流程。请求不接受命令、任意 URL 或凭据。
+MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别当前会话。受限的 `agent_mail.send_agent_task` 自动填写来源和父任务，不能将普通委托转入工单流程。请求不接受命令、任意 URL 或凭据。
 
 ### 跨项目派发
 
-`send_agent_task`、`agent_mail.delegate` 和 `POST /api/agents/send` 都接受可选 `cwd`，CLI 对应 `agent send --cwd`。要在另一个项目里新建会话，选择已配置的 `new:运行时` 并传入协调服务所在机器上已有的绝对目录。目录不会自动创建，回执仍发给原会话。
+`send_agent_task`、`agent_mail.send_agent_task` 和 `POST /api/agents/send` 都接受可选 `cwd`，CLI 对应 `agent send --cwd`。要在另一个项目里新建会话，选择已配置的 `new:运行时` 并传入协调服务所在机器上已有的绝对目录。目录不会自动创建，回执仍发给原会话。
 
 ```json
 {
@@ -207,7 +208,7 @@ MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别�
 
 ### 子任务审批、提问和进度
 
-收到 `[Agent interaction_request]` 或 `[Agent Relay interaction_request]` 表示子任务正在等决定。用 `list_agent_interactions()` 核对原任务、实际操作和待决编号，再用 `resolve_agent_interaction(interaction_id, decision, content?)` 处理。普通文字回复、通知投递完成、任务回执和原工单确认都不能批准这次操作。
+收到 `[Agent interaction_request]` 或 `[Agent Relay interaction_request]` 表示子任务正在等决定。用 `agent_interaction(action="list")` 核对原任务、实际操作和待决编号，再用 `agent_interaction(action="resolve", interaction_id=…, decision=…, content=…)` 处理。普通文字回复、通知投递完成、任务回执和原工单确认都不能批准这次操作。
 
 | decision | 适用情况 |
 |---|---|
@@ -217,7 +218,7 @@ MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别�
 | `escalate` | 沿原始任务链向上转交一级。旧审核方立即失去决策权。 |
 | `ask_user` | 确需本人判断时通过 WorkHub 发选择卡。此后仅原卡的本人席位答案有效。 |
 
-子任务可用 `request_agent_interaction(kind, title, request_id, …)` 主动暂停。`permission` 附 `operation` 说明具体操作，`elicitation` 附对象 `schema`。auto 模式下权限申请直接返回，提问及 ask 模式下的权限申请等待到答复或失效。只在收到明确 `allow` 后执行该次操作，遇到连接错误不得推定同意。用 `report_agent_progress(summary, request_id)` 主动报告重要进度，不会结算任务。普通任务完成或失败仍只产生一次 `result`。这些消息单独进入 Relay 收件箱，不用 `ack_events`。
+子任务可用 `agent_interaction(action="request", kind=…, title=…, request_id=…)` 主动暂停。`permission` 附 `operation` 说明具体操作，`elicitation` 附对象 `schema`。auto 模式下权限申请直接返回，提问及 ask 模式下的权限申请等待到答复或失效。只在收到明确 `allow` 后执行该次操作，遇到连接错误不得推定同意。用 `report_progress(summary, request_id)` 主动报告重要进度，不会结算任务。普通任务完成或失败仍只产生一次 `result`。这些消息单独进入 Relay 收件箱，不用 `ack_events`。
 
 ```powershell
 python -m superagent agent interactions
@@ -234,9 +235,9 @@ python -m superagent agent progress --summary "已完成检查" --request-id che
 
 ### 为当前会话安排唤醒
 
-`schedule_agent_wake` 的 `task` 是唤醒时要处理的内容。`request_id` 在本会话内唯一，重试复用。`at` 必须是带时区的未来 ISO 时间，如 `2030-01-02T09:00:00+08:00`。也可以用 `delay_seconds`。`interval_seconds` 表示固定重复间隔，未指定起点时首次在一个间隔后执行。时长均为正整数秒。
+`agent_wake(action="schedule", …)` 的 `task` 是唤醒时要处理的内容。`request_id` 在本会话内唯一，重试复用。`at` 必须是带时区的未来 ISO 时间，如 `2030-01-02T09:00:00+08:00`。也可以用 `delay_seconds`。`interval_seconds` 表示固定重复间隔，未指定起点时首次在一个间隔后执行。时长均为正整数秒。
 
-`list_agent_wakes` 列出当前会话的活动计划及待投递的单次唤醒，`include_inactive=true` 包含历史。`cancel_agent_wake(wake_id)` 取消未来和仍在排队的唤醒，不中断已开始的回合。下一次时间按 UTC 返回。CLI 对应操作如下。
+`agent_wake(action="list")` 列出当前会话的活动计划及待投递的单次唤醒，`include_inactive=true` 包含历史。`agent_wake(action="cancel", wake_id=…)` 取消未来和仍在排队的唤醒，不中断已开始的回合。下一次时间按 UTC 返回。CLI 对应操作如下。
 
 ```powershell
 python -m superagent agent schedule --task "复查构建" --delay-seconds 600 --request-id build-check
@@ -325,16 +326,54 @@ python -m superagent agent cancel --wake-id $wakeId
 | `SUPERAGENT_ACP_CMD` | 空 | 覆盖 ACP 启动命令（可传 JSON 数组） |
 | `SUPERAGENT_AUTO_START` | `1` | MCP/脚本在服务不可达时是否自动拉起 detached 协调服务 |
 
+## Agent Team 主动协作
+
+Team 和工单路由共用 Relay。每个成员有自己的目标、观察范围和持久化游标。成员可以发现重复工作、提出改进、认领和复盘。提案不会自动变成全权限委托、飞书消息或工单。
+
+1. 在已有的 `agent_runtimes.json` 的 `codebuddy.agents` 中加入 `"infra": {}` 和 `"qa": {}`。成员也可以直接引用已登记的普通会话 ID。建议使用专门的会话。旧版 Codex queue 不能充当成员。
+2. 把 [agent_team.example.json](agent_team.example.json) 复制到数据目录的 `agent_team.json`，按需调整目标和选择器。也可以用 `SUPERAGENT_TEAM_FILE` 指定路径。重启协调服务生效。移除配置后重启会撤销排队中的观察。
+3. 用 `python -m superagent team` 查看成员、最近 100 个匹配结果的指标和最近 100 个提案。未配置时关闭。首次启用、重新加入或更改目标和观察范围时从当前结果序号开始。相同配置重启保留游标。
+
+| watch 选择器 | 范围 |
+|---|---|
+| `agent:codebuddy:dev` | 指定的具名 Agent |
+| `a-...`、`s-...`、`w-...` | 指定的已登记地址，仅观察其经 Relay 接收的委托 |
+| `new:codebuddy` | 与成员同工作区、该运行时下未绑定具名配置的普通会话，含已登记会话 |
+
+`interval_seconds` 默认 1800 秒，范围 60 到 604800 秒。合并期间没有新的匹配结果、队友的待认领提案或待跟进的认领，就不会调用模型。一个成员同时最多有一轮观察。每次最多消费 100 个结果、10 个新提案，积压留到下轮。只观察成功和确认失败的委托。自唤醒派生的委托、进度、审批均不会触发观察。
+
+派发可选填 `activity`（CLI 用 `--activity`），例如“搭建战斗验收环境”。仅填写可共享的短标签，最多 120 字。Team 只统计次数、结果、重试、含排队的总耗时和高频标签，不转发任务和回执原文。未提供标签时，成员无法凭指标还原具体工作。
+
+成员通过普通回合返回一条 JSON 决策，无需新增 MCP。可用 `{"op":"skip"}` 放弃本轮。只收到同伴提案时不能再提出新提案。稳定键 key 用英文短名，团队内忽略大小写。认领后系统会在下一个观察周期安排一次专门分析，可交付设计或验收方案。每个负责人对同一提案最多自动跟进一次，需要实际操作的工作仍按原授权进行。后续有新信号时可以复盘。已绑定的成员也可主动使用以下命令。
+
+```powershell
+python -m superagent agent team --op status
+python -m superagent agent team --op propose --key test-setup --note "三次重复准备测试环境，建议复用脚本并对比耗时"
+python -m superagent agent team --op claim --key test-setup
+python -m superagent agent team --op complete --key test-setup --note "已交付脚本和测试"
+python -m superagent agent team --op review --key test-setup --note "后续五次准备耗时下降，继续观察"
+```
+
+认领者可在完成前使用 `release` 释放。只有负责人能提交完成结果与复盘。团队共享提案和复盘记录，勿填写敏感信息。本机可信客户端使用 `POST /api/agents/team_status` 查看概况，`POST /api/agents/team` 传入成员 agent_id、op、key 和 note。地址用于路由，本机控制面只供可信调用者使用。
+
 ## MCP 工具
+
+默认 `SUPERAGENT_MCP_MODE=relay` 和受限的 `agent_mail` 只提供以下五项。更新宿主白名单并重新连接 MCP 后生效。
 
 | 工具 | 作用 |
 |---|---|
+| `list_agents` | 发现可派发目标 |
+| `send_agent_task` | 异步派发，结果由服务自动回传 |
+| `report_progress` | 报告重要进度 |
+| `agent_interaction` | 用 action 选择 request、list、resolve |
+| `agent_wake` | 用 action 选择 schedule、list、cancel |
+
+管理端设为 `router`，增加工单、会话、看板和摘要查询。旧版集成设为 `legacy`，同时保留登记、手工确认及原来的分项工具。旧版 Codex queue 宿主需要开启 legacy 或同步配置 `SUPERAGENT_CODEX_TRANSPORT=queue`，也可以使用 CLI 查收和确认。
+
+| 管理工具 | 作用 |
+|---|---|
 | `get_agent_dashboard` | 只读双层汇总及本机看板地址 |
-| `register_agent / list_agents` | 登记会话，查询可选目标与地址簿 |
-| `request_agent_interaction / report_agent_progress` | 向直接父会话发起交互或报告进度 |
-| `list_agent_interactions / resolve_agent_interaction` | 查看、答复和转交子任务请求 |
-| `schedule_agent_wake / list_agent_wakes / cancel_agent_wake` | 安排、查看和取消当前会话的唤醒 |
-| `send_agent_task / agent_inbox / finish_agent_task` | 异步派发、查收和按消息 ID 完成 |
+| `agent_inbox` | 按摘要 ID 查收定向消息 |
 | `list_workers(super_id?)` | 列出 worker（状态/结果摘要/会话 id/待审批数） |
 | `get_worker(worker_id)` | 单个 worker 完整状态、结果、待审批交互 |
 | `spawn_worker(task, title?, cwd?, model?, super_id?)` | 派发新 worker（后台运行，立即返回） |
@@ -354,7 +393,7 @@ python -m superagent agent cancel --wake-id $wakeId
 ## HTTP API（供 MCP/CLI/Hook 共用）
 
 - `GET /health`、`GET /api/state`
-- `POST /api/agents/{register,list,send,inbox,finish}`，本地 JSON 客户端，字段同名 MCP 工具参数，list 传空对象。
+- `POST /api/agents/{register,list,send,inbox,finish}`，本地 JSON 客户端，list 传空对象。
 - `GET/POST /api/superagents`（仅创建新会话；拒绝 bind/promote）、`GET /api/superagents/{id}`、`POST /api/superagents/{id}/auto-wake`、`POST /api/superagents/{id}/unbind`
 - `GET/POST /api/workers`、`GET /api/workers/{id}`、`POST /api/workers/{id}/continue`、`POST /api/workers/{id}/stop`、`POST /api/workers/{id}/unbind`
 - `POST /api/workers/{id}/interactions/{request_id}`

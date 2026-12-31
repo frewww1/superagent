@@ -28,16 +28,20 @@ def current_agent(call, *, discover=False):
 
 
 def agent_call(call, action, data):
-    if action in ("schedule", "wakes", "cancel", "discover", "request", "interactions", "resolve", "progress") or (
-            action == "send" and data.get("source_id") == "self"):
+    if action in ("team", "schedule", "wakes", "cancel", "discover", "request", "interactions", "resolve", "progress") or (
+            action == "send" and (data.get("source_id") == "self" or os.environ.get("SUPERAGENT_AGENT_ID"))):
         owner = current_agent(call, discover=action == "discover")
         if not owner.get("ok"):
             return owner
         if action == "send":
+            if data.get("source_id") not in ("self", owner["agent_id"]):
+                return {"ok": False, "error": "wrong source_id for this host"}
             data = dict(data, source_id=owner["agent_id"])
             if owner["message_id"]:
                 data["parent_id"] = owner["message_id"]
         else:
+            if owner["message_id"] and data.get("message_id") not in (None, "", owner["message_id"]):
+                return {"ok": False, "error": "wrong message_id for this turn"}
             mid = owner["message_id"] or data.get("message_id", "")
             data = dict(data, agent_id=owner["agent_id"], message_id=mid)
     if action == "request":

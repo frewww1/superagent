@@ -116,4 +116,5 @@ def test_cli_mcp_agent_parameters(monkeypatch):
     assert calls[0]["router_agent"] == calls[3]["router_agent"] == "new:alt"
     assert all(calls[i]["worker_agent"] == "alt" for i in (1, 2, 4))
     schema = mcp_server.mcp._tool_manager.get_tool("send_agent_task").parameters
-    assert set(schema["required"]) == {"source_id", "task", "request_id"}
+    assert set(schema["required"]) == {"task", "request_id"}
+    assert schema["properties"]["source_id"]["default"] == "self"

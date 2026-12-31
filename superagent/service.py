@@ -14,6 +14,7 @@ from .acp_client import AcpError
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
 from . import relay_runner
 from .agent_scheduler import AgentScheduler
+from .agent_team import AgentTeam
 from .config import Config
 from .dispatch_cards import PHASES, decision_scope
 from .codex_runner import CodexCoordinator
@@ -181,10 +182,13 @@ class SuperagentService:
         self._meegle_adapter = None
         self._topic_turn: AcpTurn | None = None
         self.mail = AgentScheduler(self)
+        self.team = AgentTeam(self.mail)
 
     def agent_action(self, action: str, payload: dict) -> dict:
         """Shared validation and response contract for the local HTTP/MCP/CLI clients."""
         actions = {
+            "team_status": (self.team.status, "team"),
+            "team": (self.team.action, "team"),
             "progress": (self.mail.reviews.progress, "message"),
             "request": (self.mail.reviews.request, "interaction"),
             "interactions": (self.mail.reviews.pending, "interactions"),
@@ -238,6 +242,7 @@ class SuperagentService:
                 if not self.cfg.mobile_dispatch():
                     self._upgrade_confirmation_cards()
         self.store.recover_messages()
+        self.team.start()
         relay_runner.reconcile(self.mail)
         self.mail.resume_codex_watchers()
         try:
@@ -331,7 +336,7 @@ class SuperagentService:
         bootstrap_prompt = ("[Superagent bootstrap]\n\n" + rules + "\n\n"
                             + SUPERAGENT_BOOTSTRAP_SUFFIX)
         res = run_turn(
-            prompt=bootstrap_prompt,
+            prompt=bootstrap_prompt, router=True,
             conversation_id=None,
             cwd=work_cwd,
             acp_cli=backend,
@@ -4469,6 +4474,7 @@ class SuperagentService:
             t.start()
         self._maybe_stall_watchdog(now)
         self.mail.tick()
+        self.team.tick()
 
     def _maybe_stall_watchdog(self, now: float) -> None:
         """按固定间隔节流触发停滞巡检（由 Coordinator 每 poll 周期调用）。"""
@@ -4672,7 +4678,7 @@ class SuperagentService:
                 acp_cli=sup.get("acp_cli") or self.cfg.acp_cli,
                 **self.mail.managed_launch(sup.get("acp_cli") or self.cfg.acp_cli,
                                            sup.get("cwd") or self.default_cwd),
-                mcp_servers=self.mail.peer_tools(super_id),
+                mcp_servers=self.mail.peer_tools(super_id), router=True,
                 turn=turn,
                 timeout=self._turn_timeout(),
             )

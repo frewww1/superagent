@@ -1,0 +1,20 @@
+{
+  "name": "dragon",
+  "interval_seconds": 1800,
+  "members": [
+    {
+      "target": "agent:codebuddy:infra",
+      "goal": "查找重复的环境准备、脚本和工具缺口。证据充分时提出一项可验证的公共基础设施改进。",
+      "watch": [
+        "new:codebuddy"
+      ]
+    },
+    {
+      "target": "agent:codebuddy:qa",
+      "goal": "观察验收失败和反复重试，提出可复用的测试改进，复盘实际收益。",
+      "watch": [
+        "new:codebuddy"
+      ]
+    }
+  ]
+}

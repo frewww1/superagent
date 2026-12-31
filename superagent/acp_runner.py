@@ -353,6 +353,7 @@ def run_turn(
     mcp_servers: list | None = None,
     preserve_mode: bool = False,
     dispatch_full_access: bool = False,
+    router: bool = False,
     require_agent: bool = False,
     before_prompt: Callable[[str], None] | None = None,
 ) -> dict:
@@ -368,6 +369,8 @@ def run_turn(
     restore_mode = None
     env = dict(os.environ)
     env.update(env_override)
+    # 由宿主角色选择工具集。不能按会话内容或用户可选的 Agent 名称开放管理工具。
+    env["SUPERAGENT_MCP_MODE"] = "router" if router else "relay"
 
     state: dict = {
         "emitting": False,

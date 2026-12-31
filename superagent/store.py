@@ -188,6 +188,36 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, request_id)
 );
+CREATE TABLE IF NOT EXISTS team_watches (
+    agent_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    since_seq INTEGER NOT NULL,
+    result_seq INTEGER NOT NULL,
+    proposal_seq INTEGER NOT NULL,
+    last_at REAL NOT NULL DEFAULT 0,
+    last_mid TEXT,
+    answer TEXT,
+    outcome TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS team_followups (
+    proposal_seq INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (proposal_seq,owner)
+);
+CREATE TABLE IF NOT EXISTS team_proposals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    team TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    author TEXT NOT NULL,
+    proposal TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    owner TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '',
+    review TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(team,topic)
+);
 CREATE TABLE IF NOT EXISTS agent_interactions (
     interaction_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES agent_messages(message_id),
@@ -346,7 +376,7 @@ class Store:
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_SCHEMA)
         for table, column in (("agent_messages", "wake_id"), ("agent_messages", "interaction_id"), ("agent_messages", "progress_for"),
-                              ("agent_endpoints", "profile")):
+                              ("agent_messages", "activity"), ("agent_endpoints", "profile")):
             if column not in {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
@@ -1948,15 +1978,15 @@ class Store:
                 (agent_id, after, message_id, message_id))
             return [self._mail(r) for r in rows]
 
-    def _insert_message(self, source, target, body, *, request=None, parent=None, reply=None, wake=None, interaction=None, progress=None):
+    def _insert_message(self, source, target, body, *, request=None, parent=None, reply=None, wake=None, interaction=None, progress=None, activity=""):
         mid = "m-" + uuid.uuid4().hex
         now = _now()
         self._conn.execute(
             "INSERT INTO agent_messages(message_id,source_id,target_id,kind,body,"
-            "request_id,parent_id,reply_for,created_at,updated_at,wake_id,interaction_id,progress_for) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "request_id,parent_id,reply_for,created_at,updated_at,wake_id,interaction_id,progress_for,activity) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (mid, source, target, "result" if reply else "task", body,
-             request, parent, reply, now, now, wake, interaction, progress))
+             request, parent, reply, now, now, wake, interaction, progress, activity))
         return self.agent_message(mid)
 
     def report_progress(self, child, mid, request, body):
@@ -1975,13 +2005,174 @@ class Store:
                 return self._mail(prior)
             return self._insert_message(child, task["source_id"], body, request=key, progress=mid)
 
-    def enqueue_task(self, source, target, body, request, parent=None, depth=8, provision=None):
+    # ---- Team。观察范围由业务层解析，游标和 Relay 唤醒共享同一事务。----
+    def sync_team(self, team, scopes):
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            for row in self._conn.execute("SELECT * FROM team_watches").fetchall():
+                if scopes.get(row["agent_id"]) == row["scope"]:
+                    continue
+                self._conn.execute(
+                    "UPDATE agent_messages SET status='failed',error='team scope removed',updated_at=? "
+                    "WHERE message_id=? AND status='queued' AND wake_id LIKE 'team-%'", (_now(), row["last_mid"]))
+                self._conn.execute("DELETE FROM team_watches WHERE agent_id=?", (row["agent_id"],))
+            seq = self._conn.execute("SELECT coalesce(max(seq),0) FROM agent_messages").fetchone()[0]
+            item = self._conn.execute("SELECT coalesce(max(seq),0) FROM team_proposals WHERE team=?",
+                                      (team,)).fetchone()[0]
+            for aid, scope in scopes.items():
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO team_watches(agent_id,scope,since_seq,result_seq,proposal_seq) "
+                    "VALUES(?,?,?,?,?)", (aid, scope, seq, seq, item))
+
+    def team_watch(self, aid):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT w.*,m.status AS last_status,m.wake_id,p.topic AS focus FROM team_watches w "
+                "LEFT JOIN agent_messages m ON w.last_mid=m.message_id "
+                "LEFT JOIN team_followups f ON f.message_id=w.last_mid "
+                "LEFT JOIN team_proposals p ON p.seq=f.proposal_seq WHERE w.agent_id=?", (aid,)).fetchone()
+            return dict(row) if row else None
+
+    def relay_activity(self, after, targets, runtimes, cwd, observer, *, recent=False):
+        """结果按生成顺序观察，即使任务晚于后发任务结束也不会漏掉。排除所有自唤醒衍生链。"""
+        ids = ",".join("?" for _ in targets) or "NULL"
+        kinds = ",".join("?" for _ in runtimes) or "NULL"
+        order = "DESC" if recent else "ASC"
+        with self._lock:
+            rows = self._conn.execute(f"""
+                SELECT r.seq,t.target_id,t.status,t.attempts,t.activity,t.created_at,r.created_at AS ended_at
+                FROM agent_messages r JOIN agent_messages t ON t.message_id=r.reply_for
+                LEFT JOIN agent_endpoints e ON e.agent_id=t.target_id
+                WHERE r.seq>? AND r.kind='result' AND t.target_id<>?
+                AND (t.target_id IN ({ids}) OR (e.runtime IN ({kinds}) AND e.cwd=? AND e.profile IS NULL))
+                AND NOT EXISTS (
+                    WITH RECURSIVE ancestors(mid) AS (
+                        SELECT t.parent_id WHERE t.parent_id IS NOT NULL
+                        UNION SELECT p.parent_id FROM agent_messages p JOIN ancestors a ON p.message_id=a.mid
+                        WHERE p.parent_id IS NOT NULL)
+                    SELECT 1 FROM ancestors a JOIN agent_messages p ON a.mid=p.message_id
+                    WHERE p.wake_id IS NOT NULL)
+                ORDER BY r.seq {order} LIMIT 100
+            """, (after, observer, *targets, *runtimes, cwd))
+            return [dict(r) for r in rows]
+
+    def team_board(self, team, *, after=None, other_than=""):
+        with self._lock:
+            if after is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM team_proposals WHERE team=? AND seq>? AND author<>? AND status='open' "
+                    "ORDER BY seq LIMIT 10", (team, after, other_than))
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM team_proposals WHERE team=? ORDER BY updated_at DESC LIMIT 100", (team,))
+            return [dict(r) for r in rows]
+
+    def team_followup(self, team, aid):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT p.* FROM team_proposals p LEFT JOIN team_followups f "
+                "ON f.proposal_seq=p.seq AND f.owner=p.owner WHERE p.team=? AND p.owner=? "
+                "AND p.status='claimed' AND f.message_id IS NULL ORDER BY p.seq LIMIT 1",
+                (team, aid)).fetchone()
+            return dict(row) if row else None
+
+    def queue_team_wake(self, watch, provision, body, now, result_seq, proposal_seq, focus=None):
+        aid = watch["agent_id"]
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self.team_watch(aid) != watch or watch["last_status"] not in (None, "done", "failed"):
+                return
+            if focus and self.team_followup(focus["team"], aid) != focus:
+                return
+            if provision and not self.endpoint(aid):
+                self._provision(aid, provision)
+            prefix = "team-activity-" if result_seq > watch["result_seq"] else "team-board-"
+            if focus:
+                prefix = "team-focus-"
+            mid = self._insert_message(aid, aid, body, wake=prefix + uuid.uuid4().hex)["message_id"]
+            if focus:
+                self._conn.execute("INSERT INTO team_followups(proposal_seq,owner,message_id) VALUES(?,?,?)",
+                                   (focus["seq"], aid, mid))
+            self._conn.execute(
+                "UPDATE team_watches SET result_seq=?,proposal_seq=?,last_at=?,last_mid=?,outcome='' "
+                "WHERE agent_id=?", (result_seq, proposal_seq, now, mid, aid))
+
+    def team_decide(self, team, aid, op, topic, note, *, answer_mid=None):
+        """对同一提案串行修改。自动决策和已消费标记原子提交，进程重启不会二次认领。"""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if answer_mid:
+                row = self.team_watch(aid)
+                if not row or row["last_mid"] != answer_mid or row["answer"] is None:
+                    return
+            item = None
+            try:
+                if op not in ("skip", "invalid"):
+                    item = self._change_proposal(team, aid, op, topic, note)
+                outcome = op
+            except ValueError:
+                if not answer_mid:
+                    raise
+                outcome = "conflict"
+            if answer_mid:
+                self._conn.execute("UPDATE team_watches SET answer=NULL,outcome=? WHERE agent_id=?",
+                                   (outcome, aid))
+            return item
+
+    def _change_proposal(self, team, aid, op, topic, note):
+        def read():
+            return self._conn.execute(
+                "SELECT * FROM team_proposals WHERE team=? AND topic=?", (team, topic)).fetchone()
+
+        row = read()
+        if op == "propose":
+            if not row:
+                self._conn.execute(
+                    "INSERT INTO team_proposals(team,topic,author,proposal,updated_at) VALUES(?,?,?,?,?)",
+                    (team, topic, aid, note, _now()))
+            return dict(read())
+        if not row:
+            raise ValueError("unknown proposal")
+        if op == "claim" and row["status"] == "open":
+            self._conn.execute(
+                "UPDATE team_proposals SET status='claimed',owner=?,updated_at=? WHERE seq=?",
+                (aid, _now(), row["seq"]))
+        elif row["owner"] != aid:
+            raise ValueError("only the owner may change this proposal")
+        elif op == "claim" and row["status"] == "claimed":
+            return dict(row)
+        elif op == "release" and row["status"] == "claimed":
+            self._conn.execute("UPDATE team_proposals SET status='open',owner='',updated_at=? WHERE seq=?",
+                               (_now(), row["seq"]))
+        elif op == "complete" and row["status"] == "claimed":
+            self._conn.execute("UPDATE team_proposals SET status='done',result=?,updated_at=? WHERE seq=?",
+                               (note, _now(), row["seq"]))
+        elif op == "review" and row["status"] == "done":
+            self._conn.execute("UPDATE team_proposals SET status='reviewed',review=?,updated_at=? WHERE seq=?",
+                               (note, _now(), row["seq"]))
+        else:
+            raise ValueError("invalid proposal transition")
+        if op in ("release", "complete"):
+            self._conn.execute(
+                "UPDATE agent_messages SET status='failed',error='team follow-up retired',updated_at=? "
+                "WHERE status='queued' AND message_id IN (SELECT message_id FROM team_followups "
+                "WHERE proposal_seq=? AND owner=?)", (_now(), row["seq"], aid))
+        return dict(read())
+
+    def _provision(self, target, provision):
+        self._conn.execute(
+            "INSERT INTO agent_endpoints(agent_id,name,runtime,cwd,session_id,created_at,profile) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (target, provision["name"], provision["runtime"], provision["cwd"],
+             provision["session_id"], _now(), provision["profile"]))
+
+    def enqueue_task(self, source, target, body, request, parent=None, depth=8, provision=None, activity=""):
         with self._lock, self._conn:
             old = self._conn.execute(
                 "SELECT * FROM agent_messages WHERE source_id=? AND request_id=?",
                 (source, request)).fetchone()
             if old:
-                if (old["target_id"], old["body"], old["parent_id"]) != (target, body, parent):
+                if (old["target_id"], old["body"], old["parent_id"], old["activity"] or "") != (target, body, parent, activity):
                     raise ValueError("request_id already used for a different task")
                 return dict(old)
             if source == target:
@@ -1992,6 +2183,8 @@ class Store:
                     task["status"] not in ("running", "delivered", "waiting")
                 ):
                     raise ValueError("parent must be an active task of the sender")
+                if (task["wake_id"] or "").startswith("team-"):
+                    raise ValueError("team observations cannot delegate")
                 for _ in range(max(0, depth - 1)):
                     if target == task["source_id"]:
                         raise ValueError("delegation cycle")
@@ -2001,12 +2194,8 @@ class Store:
                 else:
                     raise ValueError("delegation depth exceeded")
             if provision:
-                self._conn.execute(
-                    "INSERT INTO agent_endpoints(agent_id,name,runtime,cwd,session_id,created_at,profile) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (target, provision["name"], provision["runtime"], provision["cwd"],
-                     provision["session_id"], _now(), provision["profile"]))
-            return self._insert_message(source, target, body, request=request, parent=parent)
+                self._provision(target, provision)
+            return self._insert_message(source, target, body, request=request, parent=parent, activity=activity)
 
     def ready_messages(self, now):
         # Preserve FIFO on retries. A waiting parent does not block replies from children.
@@ -2237,6 +2426,10 @@ class Store:
                 return
         self._conn.execute("UPDATE agent_messages SET status=?,error=?,updated_at=? WHERE message_id=?",
                            ("failed" if failed else "done", text if failed else "", _now(), mid))
+        if msg["kind"] == "wake" and msg["wake_id"].startswith("team-") and not failed:
+            # 仅该订阅的当前回合可留下有界结构化答复，业务操作在协调进程中解析。
+            self._conn.execute("UPDATE team_watches SET answer=? WHERE last_mid=? AND agent_id=?",
+                               (text if len(text) <= 4096 else "", mid, msg["target_id"]))
         if msg["kind"] == "task":
             self._retire_uncertain_notice(mid)
             self._insert_message(msg["target_id"], msg["source_id"], text, reply=mid)
