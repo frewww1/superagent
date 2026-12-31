@@ -113,11 +113,13 @@ def main(port: int, recipient: str, current: str):
         return bound("inbox")
 
     @mcp.tool()
-    def delegate(target_id: str, task: str, request_id: str) -> dict:
+    def delegate(target_id: str, task: str, request_id: str, cwd: str | None = None) -> dict:
         """仅在明确授权时异步转派子任务。重试同一任务复用 request_id。
+        new:运行时 可用 cwd 指定目标项目的已有绝对目录，省略时继承当前工作区。
+        已有会话和具名 Agent 的目录不可改绑。重试保持目录一致。
         已排队即可结束本轮，无需轮询。完成或确定失败后自动回传并尝试唤醒本会话。
         收到回执时汇总结论，不要再转派回执。"""
-        result = call("send", source_id=recipient, target_id=target_id, task=task,
+        result = call("send", source_id=recipient, target_id=target_id, task=task, cwd=cwd,
                       request_id=(current + ":" if current else "") + request_id, parent_id=current)
         return with_notification(result)
 

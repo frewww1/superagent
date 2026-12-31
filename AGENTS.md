@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-026）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-027）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -122,6 +122,8 @@ http_api / mcp_server / cli / hook
 - 主 Superagent 需要详情时自己调 MCP 工具（`get_ticket` / `get_worker` / `get_thread` / `list_events` / `list_pending_actions` 等）。
 - 创建会话时通过 bootstrap prompt 注入 `superagent.md` 规则并设置 `prompt_injected_at`；正常唤醒只发摘要（`prompt_injected_at` 为空的旧/异常记录首次唤醒会补注规则）。成功唤醒推进 `last_wake_at`，失败释放事件按退避重试。
 - 主 Superagent 处理完事件需 `ack_events`。
+
+R25 / D-027 的 send.cwd 只决定新会话的工作区，不改变发件地址、既有会话或具名 Agent 的配置。
 
 R24 / D-026 的默认 auto 只对已派发的 Relay task 开全权限。不要更改原窗口全局配置或把提问当成权限请求。ask 模式沿用 R23 / D-025，必须核对当前审核会话，不得自动允许。
 

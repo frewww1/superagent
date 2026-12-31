@@ -280,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("schedule", ("task", "request_id"), ("at", "delay_seconds", "interval_seconds")),
         ("wakes", (), ("include_inactive",)),
         ("cancel", ("wake_id",), ()),
-        ("send", ("source_id", "target_id", "task", "request_id"), ("parent_id",)),
+        ("send", ("source_id", "target_id", "task", "request_id"), ("parent_id", "cwd")),
         ("inbox", ("agent_id",), ("message_id", "after")),
         ("finish", ("agent_id", "message_id", "result"), ("failed",)),
     ):
@@ -288,7 +288,9 @@ def build_parser() -> argparse.ArgumentParser:
         operation.add_argument("--url", default="")
         for key in required + optional:
             flag = "--" + key.replace("_", "-")
-            if key in ("content", "schema"):
+            if action == "send" and key == "cwd":
+                operation.add_argument(flag, help="目标项目的已有绝对目录，new: 默认继承来源，已有会话仅校验")
+            elif key in ("content", "schema"):
                 operation.add_argument(flag, type=json.loads)
             elif key in ("failed", "include_inactive"):
                 operation.add_argument(flag, action="store_true")

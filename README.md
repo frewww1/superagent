@@ -162,11 +162,27 @@ python -m superagent agent finish --agent-id $recipient --message-id $message --
 
 | target_id 示例 | 选择依据 |
 |---|---|
-| `new:dsh`、`new:codex` | 用指定运行时在发件工作区按需创建会话。不同 request_id 创建独立地址，重复请求返回同一任务。Codex 仅 App Server 支持新建。 |
+| `new:dsh`、`new:codex` | 按需新建会话，可用 `cwd` 指定项目，省略时使用发件工作区。不同 request_id 创建独立地址，重复请求返回同一任务。Codex 仅 App Server 支持新建。 |
 | `agent:codebuddy:review` | 复用配置指定的会话，未指定 session_id 时在首次使用后绑定。可配置说明和独立工作区。 |
 | `a-…`、`s-…`、`w-…` | 复用已登记的普通、主调或 Worker 会话。可以直接使用上次派发返回的 `message.target_id`。 |
 
 MCP `send_agent_task` 或 CLI `agent send` 可用 `source_id=self` 自动识别当前会话。受限的 `agent_mail.delegate` 自动填写来源和父任务，不能将普通委托转入工单流程。请求不接受命令、任意 URL 或凭据。
+
+### 跨项目派发
+
+`send_agent_task`、`agent_mail.delegate` 和 `POST /api/agents/send` 都接受可选 `cwd`，CLI 对应 `agent send --cwd`。要在另一个项目里新建会话，选择已配置的 `new:运行时` 并传入协调服务所在机器上已有的绝对目录。目录不会自动创建，回执仍发给原会话。
+
+```json
+{
+  "source_id": "self",
+  "target_id": "new:codex",
+  "cwd": "G:/git/other-project",
+  "task": "只读检查 README 的启动步骤，返回结论",
+  "request_id": "check-readme-001"
+}
+```
+
+复用地址或具名 Agent 时可省略 `cwd`。如果传入，目录必须与目标绑定的工作区一致。重试原请求时保持 `cwd` 一致，切换项目请用新的 `request_id`。工作目录只指定启动位置，权限仍按下文的策略执行。
 
 ### 派发任务的权限
 

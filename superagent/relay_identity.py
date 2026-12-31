@@ -3,11 +3,21 @@ import os
 import time
 
 
-def current_agent(call):
+def current_agent(call, *, discover=False):
     aid = os.environ.get("SUPERAGENT_AGENT_ID")
     if aid:
         return {"ok": True, "agent_id": aid, "message_id": os.environ.get("SUPERAGENT_MESSAGE_ID", "")}
     tid = os.environ.get("CODEX_THREAD_ID")
+    if tid:
+        # 新建的跨项目 Codex 线程已绑定目标工作区，MCP 宿主的默认目录可能仍是发件项目。
+        listing = call("list", {})
+        if not listing.get("ok"):
+            return listing
+        for row in listing["agents"]:
+            if row["runtime"] == "codex" and row["session_id"] == tid:
+                return {"ok": True, "agent_id": row["agent_id"], "message_id": ""}
+    if discover:
+        return {"ok": True, "agent_id": "", "message_id": ""}
     if not tid:
         return {"ok": False, "error": "缺少当前会话标识。请由宿主设置 SUPERAGENT_AGENT_ID 或在当前 Codex 线程的 CLI 中调用。"}
     result = call("register", {"runtime": "codex", "session_id": tid,
@@ -18,20 +28,9 @@ def current_agent(call):
 
 
 def agent_call(call, action, data):
-    if action == "discover" and not os.environ.get("SUPERAGENT_AGENT_ID"):
-        # 查询不得隐式登记当前 Codex 地址。
-        tid = os.environ.get("CODEX_THREAD_ID")
-        if tid:
-            listing = call("list", {})
-            if not listing.get("ok"):
-                return listing
-            for row in listing["agents"]:
-                if row["runtime"] == "codex" and row["session_id"] == tid:
-                    return call("discover", {"agent_id": row["agent_id"]})
-        return call("discover", {})
     if action in ("schedule", "wakes", "cancel", "discover", "request", "interactions", "resolve", "progress") or (
             action == "send" and data.get("source_id") == "self"):
-        owner = current_agent(call)
+        owner = current_agent(call, discover=action == "discover")
         if not owner.get("ok"):
             return owner
         if action == "send":

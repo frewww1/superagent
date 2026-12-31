@@ -106,11 +106,11 @@ class AgentScheduler:
                 continue
         return peers + managed
 
-    def _resolve(self, target, source, request):
+    def _resolve(self, target, source, request, cwd=None):
         if target.startswith("new:"):
             runtime = target[4:]
             self._runtime(runtime)
-            profile = dict(runtime=runtime, name=runtime, cwd=workspace(source["cwd"]),
+            profile = dict(runtime=runtime, name=runtime, cwd=workspace(source["cwd"] if cwd is None else cwd),
                            session_id=None, profile=None)
             identity = [target, source["agent_id"], request]
         elif target in self.profiles:
@@ -131,6 +131,9 @@ class AgentScheduler:
         aid = "a-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(identity)).hex
         old = self.store.endpoint(aid)
         if old:
+            # new: 的地址由来源、请求键和运行时决定，重试不能转到另一个工作区。
+            if old["cwd"] != profile["cwd"]:
+                raise ValueError("request_id already used for a different workspace")
             return self._peer(old), None
         return self._peer(dict(profile, agent_id=aid)), profile
 
@@ -194,11 +197,14 @@ class AgentScheduler:
             add(aid, ep["role"], ep)
         return targets
 
-    def send(self, source_id, target_id, task, request_id, parent_id=""):
+    def send(self, source_id, target_id, task, request_id, parent_id="", cwd=None):
         source = self.endpoint(source_id)
         request = _safe_id(request_id, "request_id")
         with self.lock:
-            target, provision = self._resolve(_safe_id(target_id, "target_id"), source, request)
+            key = _safe_id(target_id, "target_id")
+            target, provision = self._resolve(key, source, request, cwd)
+            if cwd is not None and not key.startswith("new:") and workspace(cwd) != workspace(target["cwd"]):
+                raise ValueError("cwd does not match the target workspace; use new:<runtime> to change projects")
             if parent_id and source["role"] == "peer" and target["role"] != "peer":
                 raise ValueError("nested peer tasks cannot enter managed ticket workflows")
             return self.store.enqueue_task(

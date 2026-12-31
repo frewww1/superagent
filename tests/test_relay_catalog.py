@@ -176,12 +176,15 @@ def test_new_codex_binds_before_submission(local, monkeypatch):
     svc = local()
     m = svc.mail
     a = m.register("one", svc.cfg.cwd, "origin")["agent_id"]
-    b = m.send(a, "new:codex", "first", "1")["target_id"]
+    project = Path(svc.cfg.cwd) / "other project"
+    project.mkdir()
+    b = m.send(a, "new:codex", "first", "1", cwd=str(project))["target_id"]
     m.send(a, b, "second", "2")
     tid, calls = str(uuid.uuid4()), []
 
     class Wire:
         def __init__(self, argv, **kw):
+            assert os.path.samefile(kw["cwd"], project)
             self.emit = kw["on_notification"]
 
         def notify(self, method):
@@ -195,7 +198,7 @@ def test_new_codex_binds_before_submission(local, monkeypatch):
             if method == "initialize":
                 return {}
             if method == "thread/start":
-                assert os.path.samefile(params["cwd"], svc.cfg.cwd)
+                assert os.path.samefile(params["cwd"], project)
             else:
                 assert params["threadId"] == tid and m.endpoint(b)["session_id"] == tid
             if method == "turn/start":
@@ -204,7 +207,7 @@ def test_new_codex_binds_before_submission(local, monkeypatch):
                 turn = dict(id="t", status="completed", items=[dict(type="agentMessage", text="yes")])
                 self.emit("turn/completed", dict(threadId=tid, turn=turn))
                 return dict(turn=turn)
-            return dict(thread=dict(id=tid, cwd=svc.cfg.cwd, status=dict(type="idle")))
+            return dict(thread=dict(id=tid, cwd=str(project), status=dict(type="idle")))
 
     monkeypatch.setattr("superagent.codex_app_server.AcpClient", Wire)
     svc.start()
@@ -290,6 +293,21 @@ def test_mcp_cli_binding_and_isolation(local, monkeypatch, capsys):
         info = json.loads(mcp_server.schedule_agent_wake("x", "key", delay_seconds=10))["wake"]
         msg = json.loads(mcp_server.send_agent_task("self", "new:one", "test", "m"))["message"]
         assert msg["source_id"] == info["agent_id"]
+        assert os.path.samefile(svc.mail.endpoint(msg["target_id"])["cwd"], svc.cfg.cwd)
+        project = Path(svc.cfg.cwd) / "cli project"
+        project.mkdir()
+        assert cli.main(["agent", "send", "--url", url, "--source-id", "self", "--target-id", "new:one",
+                         "--cwd", str(project), "--task", "cross", "--request-id", "cli"]) == 0
+        cross = json.loads(capsys.readouterr().out)["message"]
+        assert cross["source_id"] == info["agent_id"]
+        assert os.path.samefile(svc.mail.endpoint(cross["target_id"])["cwd"], project)
+        with monkeypatch.context() as env:
+            tid = str(uuid.uuid4())
+            sender = svc.mail.register("codex", str(project), tid)
+            env.setenv("CODEX_THREAD_ID", tid)
+            nested = json.loads(mcp_server.send_agent_task("self", "new:one", "nested", "next"))["message"]
+            assert nested["source_id"] == sender["agent_id"]
+            assert os.path.samefile(svc.mail.endpoint(nested["target_id"])["cwd"], project)
         assert cli.main(["agent", "wakes", "--url", url]) == 0
         assert json.loads(capsys.readouterr().out)["wakes"][0]["wake_id"] == info["wake_id"]
         assert cli.main(["agent", "cancel", "--url", url, "--wake-id", info["wake_id"]]) == 0
@@ -360,6 +378,19 @@ def test_peer_stdio_tools_are_scoped(local):
                 svc.mail.reviews.resolve(a, review["interaction_id"], "deny")
                 response = await asyncio.wait_for(waiting, timeout=5)
                 assert json.loads(response.content[0].text)["interaction"]["decision"] == "deny"
+                assert "cwd" in tools["delegate"].inputSchema["properties"]
+                project = Path(svc.cfg.cwd) / "delegated"
+                project.mkdir()
+                response = await client.call_tool("delegate", dict(
+                    target_id="new:one", task="nested", request_id="cross", cwd=str(project)))
+                child = json.loads(response.content[0].text)["message"]
+                assert child["source_id"] == b and child["parent_id"] == msg
+                assert os.path.samefile(svc.mail.endpoint(child["target_id"])["cwd"], project)
+                assert svc.store.claim_message(child["message_id"])
+                svc.mail.finish(child["target_id"], child["message_id"], "ok")
+                reply = svc.mail.inbox(b)[-1]
+                assert reply["reply_for"] == child["message_id"] and svc.store.claim_message(reply["message_id"])
+                svc.mail.finish(b, reply["message_id"], "summary")
                 svc.store.finish_message(b, msg, "done")
                 result = await client.call_tool("list_agent_wakes", {})
                 assert not json.loads(result.content[0].text)["ok"]
@@ -409,3 +440,83 @@ def test_paused_super_and_closed_worker(local):
     assert svc.mail.inbox("w-test")[0]["status"] == "failed"
     assert not svc.mail.wakes("w-test")
     assert not svc.mail.active
+
+
+def test_send_cwd_enforces_workspace_and_idempotency(local, tmp_path):
+    svc = local()
+    m = svc.mail
+    project = tmp_path / "other"
+    project.mkdir()
+    a = m.register("one", str(tmp_path), "origin")["agent_id"]
+    svc.store.create_super("s-other", "team", "existing", str(project), "one")
+    for bad in ("", "  ", 42, ".", "other", str(project / "missing"), str(tmp_path / "local.json")):
+        with pytest.raises(ValueError, match="cwd"):
+            m.send(a, "new:one", "check", "bad", cwd=bad)
+    with pytest.raises(ValueError, match="unknown"):
+        m.send(a, "new:unknown", "check", "bad", cwd=str(project))
+    assert len(svc.store.endpoints()) == 1
+    first = m.send(a, "new:one", "check", "key", cwd=str(project))
+    assert m.send(a, "new:one", "check", "key", cwd=os.path.join(project, ".")) == first
+    for mismatch in (None, str(tmp_path)):
+        with pytest.raises(ValueError, match="workspace"):
+            m.send(a, "new:one", "check", "key", cwd=mismatch)
+    dest = first["target_id"]
+    for target, invalid in ((dest, tmp_path), ("s-other", tmp_path), ("agent:one:review", project)):
+        with pytest.raises(ValueError, match="workspace"):
+            m.send(a, target, "wrong", "mismatch", cwd=str(invalid))
+    assert len(svc.store.endpoints()) == 2 and len(m.inbox(dest)) == 1
+    assert m.send(a, dest, "follow-up", "second", cwd=str(project))["target_id"] == dest
+    assert m.send(a, "s-other", "team", "third", cwd=str(project))["target_id"] == "s-other"
+    assert m.send(a, "agent:one:review", "review", "fourth", cwd=str(tmp_path))["target_id"] != dest
+
+
+def test_stdio_send_runs_acp_in_other_project_and_returns_to_sender(local, tmp_path):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    svc = local()
+    project = tmp_path / "另一个 项目"
+    project.mkdir()
+    a = svc.mail.register("one", str(tmp_path), "origin")["agent_id"]
+    server = create_server(svc, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def send():
+        params = StdioServerParameters(
+            command=sys.executable, args=["-B", "-m", "superagent.mcp_server"],
+            cwd=str(Path(mcp_server.__file__).resolve().parents[1]),
+            env={"SUPERAGENT_AGENT_ID": a, "SUPERAGENT_URL": f"http://127.0.0.1:{server.server_port}",
+                 "SUPERAGENT_AUTO_START": "0", "SUPERAGENT_CWD": str(tmp_path), "NO_PROXY": "127.0.0.1",
+                 "PYTHONUTF8": "1"})
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                spec = next(t.inputSchema for t in (await client.list_tools()).tools
+                            if t.name == "send_agent_task")
+                assert "cwd" in spec["properties"] and "cwd" not in spec["required"]
+                data = dict(source_id="self", target_id="new:one", cwd=str(project),
+                            task="check", request_id="cross")
+                response = await client.call_tool("send_agent_task", data)
+                result = json.loads(response.content[0].text)
+                assert result["ok"] and result["notification"]["recipient_id"] == a
+                wrong = await client.call_tool("send_agent_task", dict(data, cwd=str(tmp_path)))
+                assert not json.loads(wrong.content[0].text)["ok"]
+                return result["message"]
+
+    try:
+        task = asyncio.run(send())
+        assert task["source_id"] == a
+        svc.start()
+        wait(lambda: svc.mail.inbox(a) and svc.mail.inbox(a)[0]["status"] == "done")
+        result, = svc.mail.inbox(a)
+        assert result["reply_for"] == task["message_id"] and result["source_id"] == task["target_id"]
+        records = [json.loads(line) for line in (tmp_path / "fake.log").read_text(encoding="utf8").splitlines()]
+        created, = [r for r in records if r["type"] == "new_session"]
+        resumed, = [r for r in records if r["type"] == "load_session"]
+        assert os.path.samefile(created["process_cwd"], project) and os.path.samefile(created["cwd"], project)
+        assert resumed["sessionId"] == "origin" and os.path.samefile(resumed["process_cwd"], tmp_path)
+    finally:
+        server.shutdown()
+        thread.join(3)
+        server.server_close()

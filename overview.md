@@ -298,7 +298,9 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
 
-## Agent Relay 跨运行时调度（R16、R17、R22、R23、R24）
+## Agent Relay 跨运行时调度（R16、R17、R22、R23、R24、R25）
+
+D-027 的 MCP send_agent_task、agent_mail.delegate、CLI agent send 和 HTTP send 接受可选 cwd。new: 使用指定绝对目录，省略时继承发件工作区。已登记、具名和托管会话按原地址执行。目录不一致时在入队前报错，重试不得变更项目。回执按原 source_id 返回。
 
 D-026 在派发 task 时读取服务的 SUPERAGENT_APPROVAL_POLICY。auto 默认直接使用全权限，权限申请无需通知，主动申请沿用请求键幂等。ask 仍按 D-025。仅直接可控的回合可以设置运行时权限，外部窗口不改变。飞书派单确认以及所有业务提问保持原流程。
 

@@ -580,8 +580,10 @@ def cancel_agent_wake(wake_id: str) -> str:
 
 @mcp.tool()
 def send_agent_task(source_id: str, target_id: str, task: str, request_id: str,
-                    parent_id: str = "") -> str:
+                    parent_id: str = "", cwd: str | None = None) -> str:
     """异步派发已授权任务。source_id 用自己的地址或 self（宿主绑定），target_id 从 list_agents 的 targets 选择。
+    new:运行时 可传 cwd 指定目标项目的已有绝对目录，省略时使用发件工作区。
+    具名 Agent 和已有会话只校验 cwd，不改绑。重试时保持目录一致。
     每个新任务用唯一 request_id，重试原任务复用它。转派时 parent_id 填当前任务的 message_id。
     先看 message.status 和 notification。queued 仅表示排队，记下 message_id 即可结束本轮，无需轮询。
     任务完成或确定失败后，服务自动向 source_id 回传 result 并尝试唤醒，reply_for 关联原任务。
