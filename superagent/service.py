@@ -14,6 +14,7 @@ from .acp_client import AcpError
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
 from .agent_scheduler import AgentScheduler
 from .config import Config
+from .dispatch_cards import PHASES
 from .codex_runner import CodexCoordinator
 from .store import Store
 from .transcript import last_assistant_text, recent_sessions, session_detail, session_recovery_info
@@ -578,10 +579,12 @@ class SuperagentService:
         if update:
             phase = ""
             if self.cfg.feishu_dispatch_chat_id and old_status not in _TICKET_CLOSED_STATUSES:
-                if update.get("status") == "cancelled":
-                    phase = "cancelled"
-                elif update.get("status") == "done" and not self.store.list_ticket_workers(ticket_id):
-                    phase = "closed"
+                if update.get("status") in _TICKET_CLOSED_STATUSES:
+                    dispatched = ticket["last_dispatched_at"] or self.store.ticket_was_dispatched(ticket["ticket_id"])
+                    if update["status"] == "cancelled":
+                        phase = "stopped" if dispatched else "cancelled"
+                    else:
+                        phase = "done" if dispatched else "closed"
                 elif (update.get("dispatch_policy", ticket["dispatch_policy"]) == "manual"
                       and update.get("status", old_status) == "open"
                       and (old_status != "open" or ticket["dispatch_policy"] != "manual")):
@@ -653,9 +656,11 @@ class SuperagentService:
         changed = (cur_status != new_status
                    or (ticket.get("active_worker_id") or "") != "")
         if changed:
+            phase = {"ready": "ready", "failed": "error", "idle": "idle"}[new_status]
             self.store.update_ticket(
                 tid, status=new_status, active_worker_id="",
-                waiting_on=waiting, open_question=question, closed_at=None)
+                waiting_on=waiting, open_question=question, closed_at=None,
+                dispatch_notice=self._dispatch_notice(ticket, phase))
             self.store.add_ticket_history(tid, "worker_finished", hist)
         if status == "completed" and result_text and changed:
             self.update_ticket(
@@ -673,7 +678,8 @@ class SuperagentService:
             return
         self.store.update_ticket(
             tid, status="waiting_human", waiting_on="human",
-            open_question=str(message or "")[:500], active_worker_id=worker_id)
+            open_question=str(message or "")[:500], active_worker_id=worker_id,
+            dispatch_notice=self._dispatch_notice(ticket, "attention"))
         self.store.add_ticket_history(
             tid, "worker_attention", f"worker {worker_id} needs attention: {str(message or '')[:300]}")
 
@@ -886,14 +892,7 @@ class SuperagentService:
         chat = self.cfg.feishu_dispatch_chat_id
         if not (phase and chat and self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled):
             return None
-        label = {"confirm": "待确认，尚未派发", "manual": "待手动派发",
-                 "queued": "等待派发，当前并发已满", "sent": "已派发",
-                 "failed": "派发失败", "deferred": "已暂缓，尚未派发",
-                 "cancelled": "已取消", "closed": "已关闭，未派发"}[phase]
-        title = " ".join(ticket["title"].split()).removeprefix("[待确认]").strip()[:100]
-        text = f"Superagent · 工单派发｜{label}\n{title}\n{ticket['ticket_id']}"
-        if phase == "confirm":
-            text += "\n请在 WorkHub 本人卡片或主会话处理。" if ticket.get("workhub_card_id") else "\n请在主会话处理。"
+        text = f"Superagent · 工单派发｜{PHASES[phase][0]} {ticket['ticket_id']}"
         action = self._new_outbound_action(
             ticket, "dispatch_notice", {"channel": "feishu", "open_chat_id": chat}, text)
         return dict(action, phase=phase)

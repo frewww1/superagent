@@ -850,6 +850,13 @@ class Store:
         out.reverse()
         return out
 
+    def ticket_was_dispatched(self, ticket_id: str) -> bool:
+        """手动执行也写入启动历史。不能用当前 Worker 状态推断历史派发。"""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM ticket_history WHERE ticket_id=? "
+                "AND kind IN ('worker_started','dispatched') LIMIT 1", (ticket_id,)).fetchone() is not None
+
     def list_ticket_workers(self, ticket_id: str) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(

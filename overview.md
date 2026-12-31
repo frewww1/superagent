@@ -300,6 +300,8 @@ MeegleAdapter.poll_once（meegle mywork todo）
 
 ## Agent Relay 跨运行时调度（R16、R17、R22、R23、R24、R25）
 
+D-029 专用群中的一张派发卡只对应一个工单，使用群和工单共同定位原消息。只展示状态与查看入口，保留 WorkHub 本人决策通道。
+
 D-028 的 dispatch_notice 只由进程按派发状态入队，复用工单出站租约、重试和幂等键。通知以实际 Worker 启动为准，同状态续跑不刷屏。目标固定为配置的本人飞书私有群，投递前校验成员。决策仍由 WorkHub 本人席位接收，不从通知群解析。
 
 D-027 的 MCP send_agent_task、agent_mail.delegate、CLI agent send 和 HTTP send 接受可选 cwd。new: 使用指定绝对目录，省略时继承发件工作区。已登记、具名和托管会话按原地址执行。目录不一致时在入队前报错，重试不得变更项目。回执按原 source_id 返回。

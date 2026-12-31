@@ -17,6 +17,7 @@ import time
 from datetime import datetime, timedelta
 
 from .config import Config
+from .dispatch_cards import CARD_PREFIX, deliver_dispatch_card
 from .workhub import DeliveryUnknown, is_confirmation_card
 
 logger = logging.getLogger("superagent")
@@ -353,8 +354,11 @@ def _current_dispatch_notice(ticket: dict, action: dict, cfg) -> bool:
     if phase in ("queued", "failed"):
         return status in ("open", "ready", "failed") and ticket["dispatch_policy"] == "auto"
     if phase == "sent":
-        return status != "cancelled"
-    return (phase, status) in (("cancelled", "cancelled"), ("closed", "done"))
+        return status not in ("cancelled", "done")
+    expected = {"cancelled": "cancelled", "stopped": "cancelled", "closed": "done",
+                "done": "done", "ready": "ready", "error": "failed",
+                "attention": "waiting_human", "idle": "idle"}
+    return phase in expected and expected[phase] == status
 
 
 def _verify_dispatch_chat(cfg) -> None:
@@ -376,8 +380,12 @@ def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
     target = action.get("target") if isinstance(action.get("target"), dict) else {}
     kind = str(action.get("kind") or "")
     if kind == "dispatch_notice":
-        # 不解析来源、话题、用户或消息级覆盖，防止私有通知误回原群。
-        target = {"open_chat_id": cfg.feishu_dispatch_chat_id}
+        if not cfg.feishu_dispatch_chat_id or target.get("open_chat_id") != cfg.feishu_dispatch_chat_id:
+            raise AdapterError("工单通知群已变更")
+        return deliver_dispatch_card(
+            service.store, cfg, ticket, action["phase"],
+            lambda args, timeout: _run_cli(cfg.feishu_send_cli, args, timeout=timeout),
+            _extract_provider_message_id)
     if kind == "dispatch_confirm":
         if action.get("delivery_uncertain"):
             raise DeliveryUnknown("上次发送中断，请核实 WorkHub 原卡")
@@ -475,6 +483,7 @@ def process_outbound_once(service, cfg, now: float | None = None) -> dict:
                                                  last_error="superseded", lease_until=0)
                     stats["cancelled"] += 1
                     continue
+                ticket = current
             data = _send_outbound_action(service, ticket, action, cfg)
         except Exception as e:
             err = str(e)
@@ -623,7 +632,7 @@ class FeishuWorkHubAdapter:
         from_id = str(item.get("fromId") or "")
         from_name = str(item.get("fromName") or "")
         chat_name = str(item.get("chatName") or chat_id)
-        if text.startswith(AI_REPLY_PREFIX + "Superagent · 工单派发"):
+        if CARD_PREFIX in text:
             return None
         if self._is_ignored_sender(from_id, from_name) or is_confirmation_card(text):
             return None

@@ -272,9 +272,18 @@ def dispatch_group(setup_service, monkeypatch):
         if args[:3] == ["im", "chats", "get"]:
             assert args[3:] == ["--chat-id", "oc_dispatch"]
             return {"data": info}
-        assert args[:5] == ["im", "+messages-send", "--chat-id", "oc_dispatch", "--text"]
-        assert args[6] == "--idempotency-key"
-        sent.append(args[5])
+        if args[:2] == ["im", "+messages-mget"]:
+            return {"data": {"messages": [{"message_id": args[3], "msg_type": "interactive",
+                    "message_app_link": "https://applink.feishu.cn/client/chat/open?openChatId=oc_owner&position=7"}]}}
+        if args[:3] == ["im", "messages", "patch"]:
+            assert args[3] == "--message-id" and args[4].startswith("om_group")
+            assert args[5] == "--data"
+            sent.append(json.loads(args[6])["content"])
+            return {"ok": True, "data": {}}
+        assert args[:7] == ["im", "+messages-send", "--chat-id", "oc_dispatch",
+                            "--msg-type", "interactive", "--content"]
+        assert args[8] == "--idempotency-key" and len(args[9]) <= 50
+        sent.append(args[7])
         return {"ok": True, "data": {"message_id": f"om_group{len(sent)}"}}
 
     monkeypatch.setattr("superagent.adapters._run_cli", run)
@@ -302,6 +311,12 @@ def test_dispatch_group_and_workhub_are_independent(dispatch_group, choice, phra
     assert len(stub.cards) == len(sent) == 1
     assert "待确认" in sent[0] and tid in sent[0] and "WorkHub" in sent[0]
     assert all(s not in sent[0] for s in ("小林", "不发送内部指令", "检查预览页面"))
+    content = json.loads(sent[0])
+    assert content["header"]["template"] == "orange"
+    buttons = content["elements"][-1]["actions"]
+    assert buttons[0]["url"].endswith("openChatId=oc_owner&position=7")
+    assert buttons[1]["url"].endswith("/ui/tickets?ticket=" + tid)
+    assert all("value" not in b for b in buttons)
     assert not FeishuWorkHubAdapter(svc, "s-1", svc.cfg)._normalize_item(
         {"messageId": "1", "chatId": "local", "text": sent[0], "isAtMe": True})
     svc._dispatcher_once()
@@ -314,6 +329,9 @@ def test_dispatch_group_and_workhub_are_independent(dispatch_group, choice, phra
         svc.process_outbound_once()
         svc._ticket_on_worker_started("w-a")
     assert len(stub.cards) == 1 and len(sent) == 2 and phrase in sent[-1]
+    assert "去 WorkHub 确认" not in sent[-1]
+    notices = [a for a in svc.get_ticket(tid)["outbound"] if a["kind"] == "dispatch_notice"]
+    assert [a["provider_message_id"] for a in notices] == ["om_group1", "om_group1"]
     assert svc.process_outbound_once()["sent"] == 0
     assert not svc.store.get_ticket(tid)["outbound_pending"]
 
@@ -331,7 +349,7 @@ def test_dispatch_group_private_target_and_stale_retry(dispatch_group, changed):
     info.update(safe)
     svc.close_ticket(tid)
     assert svc.process_outbound_once(now=50)["sent"] == 1
-    assert len(sent) == 1 and "已关闭，未派发" in sent[0]
+    assert len(sent) == 1 and "已关闭 · 未派发" in sent[0]
     assert [a["status"] for a in svc.get_ticket(tid)["outbound"]] == ["sent", "cancelled", "sent"]
 
 
@@ -359,7 +377,8 @@ def test_dispatch_group_manual_auto_failure_restart_and_retarget(dispatch_group,
     restarted = SuperagentService(svc.cfg)
     try:
         assert restarted.process_outbound_once()["sent"] == 1
-        assert len(sent) == 3 and "已派发" in sent[-1] and tid in sent[-1]
+        assert len(sent) == 3 and "已结单" in sent[-1] and tid in sent[-1]
+        assert restarted.store.get_ticket(tid)["outbound"][-1]["provider_message_id"] == "om_group2"
         assert restarted.process_outbound_once()["sent"] == 0
         new_ticket(restarted, source="meegle")
         restarted._dispatcher_once()
@@ -412,3 +431,84 @@ def test_dispatch_group_retry_keeps_key_and_only_new_transitions(dispatch_group,
     action, = svc.get_ticket(tid)["outbound"]
     assert action["idempotency_key"] == key and action["attempts"] == 2
     assert not stub.cards and len(sent) == 1 and "主会话" in sent[0]
+
+
+def test_group_card_patch_failure_does_not_duplicate_and_deletion_can_replace(dispatch_group, monkeypatch):
+    from superagent import adapters
+
+    svc, _, _, sent = dispatch_group
+    tid = new_ticket(svc, policy="manual")
+    assert svc.process_outbound_once(now=1)["sent"] == 1
+    original = adapters._run_cli
+    deleted = False
+    patches = []
+
+    def run(cli, args, **kwargs):
+        if args[:3] == ["im", "messages", "patch"]:
+            patches.append(args[4])
+            raise adapters.AdapterError("temporary")
+        if args[:2] == ["im", "+messages-mget"]:
+            return {"data": {"messages": [{"message_id": args[3], "chat_id": "oc_dispatch", "deleted": deleted}]}}
+        return original(cli, args, **kwargs)
+
+    monkeypatch.setattr(adapters, "_run_cli", run)
+    svc.close_ticket(tid, "cancelled")
+    assert svc.process_outbound_once(now=2)["failed"] == 1
+    assert len(sent) == 1 and patches == ["om_group1"]
+    deleted = True
+    assert svc.process_outbound_once(now=20)["sent"] == 1
+    assert len(sent) == 2 and patches == ["om_group1", "om_group1"]
+    assert svc.store.get_ticket(tid)["outbound"][-1]["provider_message_id"] == "om_group2"
+
+
+def test_group_card_scoped_by_ticket_and_chat(dispatch_group, monkeypatch):
+    from superagent import adapters
+
+    svc, _, info, sent = dispatch_group
+    a, b = new_ticket(svc, policy="manual"), new_ticket(svc, policy="manual")
+    assert svc.process_outbound_once()["sent"] == 2
+    t = svc.get_ticket(a)
+    first = t["outbound"][0]
+    reply = adapters._send_outbound_action(svc, t, first, svc.cfg)
+    assert reply["message_id"] == first["provider_message_id"] and len(sent) == 2
+    svc.close_ticket(b)
+    assert svc.process_outbound_once()["sent"] == 1
+    second = svc.store.get_ticket(b)["outbound"][-1]
+    assert second["provider_message_id"] != reply["message_id"]
+    assert "已关闭" in sent[-1] and b in sent[-1] and a not in sent[-1]
+    svc.cfg.feishu_dispatch_chat_id = "oc_new"
+    with pytest.raises(adapters.AdapterError):
+        adapters._send_outbound_action(svc, t, first, svc.cfg)
+    args_seen = []
+    monkeypatch.setattr(adapters, "_run_cli", lambda cli, args, **kw: (
+        args_seen.append(args) or {"data": {"message_id": "om_new"}}))
+    fresh = svc._dispatch_notice(t, "manual")
+    assert adapters._send_outbound_action(svc, t, fresh, svc.cfg)["message_id"] == "om_new"
+    assert args_seen[0][:4] == ["im", "+messages-send", "--chat-id", "oc_new"]
+
+
+def test_group_card_lifecycle_and_private_link_rules(dispatch_group):
+    from superagent.dispatch_cards import _confirmation_url
+
+    svc, stub, _, sent = dispatch_group
+    tid = new_ticket(svc)
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    t = svc.get_ticket(tid)
+    mid = t["outbound"][0]["provider_message_id"]
+    for link in ("javascript:alert(1)", "https://example.org", "https://applink.feishu.cn/client/chat/open?bad"):
+        assert not _confirmation_url(t, lambda *a, **k: {"data": {"messages": [{
+            "message_id": mid, "msg_type": "interactive", "message_app_link": link}]}})
+    stub.choose(0)
+    svc.process_outbound_once()
+    svc.store.create_worker("w-life", "s-1", "title", "task", "fake", svc.cfg.cwd, ticket_id=tid)
+    svc._ticket_on_worker_started("w-life")
+    svc.process_outbound_once()
+    svc._ticket_on_worker_finalized("w-life", "completed", "sensitive result", "")
+    svc.process_outbound_once()
+    assert "待收尾" in sent[-1] and "sensitive result" not in sent[-1]
+    svc.close_ticket(tid)
+    svc.process_outbound_once()
+    assert "已结单" in sent[-1]
+    assert len({a["provider_message_id"] for a in svc.get_ticket(tid)["outbound"]
+                if a["kind"] == "dispatch_notice"}) == 1
