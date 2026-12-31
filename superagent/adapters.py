@@ -349,6 +349,8 @@ def _current_dispatch_notice(ticket: dict, action: dict, cfg) -> bool:
     phase, status = action["phase"], ticket["status"]
     if phase in ("confirm", "deferred"):
         return status == "waiting_human" and ticket["dispatch_policy"] == "confirm"
+    if phase == "approved":
+        return status == "open" and ticket["dispatch_policy"] == "auto"
     if phase == "manual":
         return status == "open" and ticket["dispatch_policy"] == "manual"
     if phase in ("queued", "failed"):
@@ -361,7 +363,7 @@ def _current_dispatch_notice(ticket: dict, action: dict, cfg) -> bool:
     return phase in expected and expected[phase] == status
 
 
-def _verify_dispatch_chat(cfg) -> None:
+def _verify_dispatch_chat(cfg) -> str:
     """群成员可能变化，发出工单标题前核实只有当前账号。"""
     chat = cfg.feishu_dispatch_chat_id
     if not chat.startswith("oc_"):
@@ -374,6 +376,7 @@ def _verify_dispatch_chat(cfg) -> None:
             or info.get("external") is not False or str(info.get("user_count")) != "1"
             or str(info.get("bot_count")) != "0"):
         raise AdapterError("派发通知只允许发送至当前账号独自拥有的私有群")
+    return owner
 
 
 def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
@@ -385,7 +388,7 @@ def _send_outbound_action(service, ticket: dict, action: dict, cfg) -> dict:
         return deliver_dispatch_card(
             service.store, cfg, ticket, action["phase"],
             lambda args, timeout: _run_cli(cfg.feishu_send_cli, args, timeout=timeout),
-            _extract_provider_message_id)
+            _extract_provider_message_id, refresh_mid=action.get("refresh_message_id", ""))
     if kind == "dispatch_confirm":
         if action.get("delivery_uncertain"):
             raise DeliveryUnknown("上次发送中断，请核实 WorkHub 原卡")

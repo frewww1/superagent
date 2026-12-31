@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工单确认 · Superagent</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#172d3b;background:#f4f6f9;font:15px/1.65 "Microsoft YaHei",sans-serif;display:grid;min-height:100vh;place-items:center}
+main{width:min(510px,92vw);margin:32px auto;padding:28px;background:#fff;border-radius:18px;border:1px solid #e1e6ed;box-shadow:0 10px 32px #3043590c;overflow-wrap:anywhere}
+header{display:flex;align-items:center;justify-content:space-between;color:#627187;font-size:13px}
+strong{color:#10574e;letter-spacing:.04em}h1{font-size:23px;line-height:1.42;margin:22px 0 10px}
+p{margin:8px 0;color:#506075}#detail{font-size:14px;white-space:pre-wrap;max-height:32vh;overflow:auto}
+#status{padding:13px 16px;border-radius:10px;background:#f0f5f5;color:#204c49;margin:20px 0 0}
+footer{display:flex;gap:12px;margin-top:22px}button{border:1px solid #ccd5dc;border-radius:9px;cursor:pointer;padding:13px;font:inherit;font-weight:600;color:#455566;background:white;flex:1}
+#commit{background:#066558;color:white;border-color:transparent;flex:2}#commit.cancel{background:#b92c3c}#commit.defer{background:#76531b}
+button:disabled{opacity:.58;cursor:wait}button:focus-visible{outline:3px solid #78adc5;outline-offset:3px}[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+<header><strong>Superagent · 工单确认</strong><code id="tid"></code></header>
+<h1 id="title">正在核对工单…</h1>
+<p id="detail"></p>
+<p id="status" role="status">尚未提交决定。</p>
+<footer id="actions" hidden><button id="dismiss">返回</button><button id="commit" disabled>确认</button></footer>
+</main>
+<script>
+window.addEventListener('hashchange',()=>location.reload());
+const byId=id=>document.getElementById(id);
+const [tid,action,token]=location.hash.slice(1).split('/');
+const hints={execute:'确认后将按工单内容派发给 Worker 执行。',defer:'保留这张工单，本次不派发。稍后可在主会话继续处理。',cancel:'确认后将关闭这张工单，不再派发。'};
+const results={approved:'已确认执行，等待派发。',deferred:'工单已暂缓。',cancelled:'工单已取消。'};
+const commit=byId('commit');
+async function request(path){
+  const resp=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Superagent-Confirm':'1'},
+    body:JSON.stringify({tid,action,token})});
+  const data=await resp.json();
+  if(!resp.ok)throw new Error(data.error||'确认链接无效。');
+  return data;
+}
+async function preview(){
+  try{
+    const ticket=await request('/preview');
+    byId('tid').textContent=ticket.ticket_id;
+    byId('title').textContent=ticket.title;
+    byId('detail').textContent=ticket.summary===ticket.title?'':ticket.summary;
+    byId('status').textContent=hints[action];
+    commit.textContent='确认'+ticket.label;
+    commit.className=action;
+    byId('actions').hidden=false;
+    commit.disabled=false;
+  }catch(error){
+    byId('title').textContent='无法确认';
+    byId('status').textContent=error.message;
+  }
+}
+byId('dismiss').onclick=()=>{byId('actions').hidden=true;byId('status').textContent='未提交任何决定，可以关闭页面。';window.close()};
+commit.onclick=async()=>{
+  if(commit.disabled)return;
+  commit.disabled=true;
+  byId('dismiss').disabled=true;
+  byId('status').textContent='正在核对飞书原卡，请稍候…';
+  try{
+    const response=await request('/decide');
+    byId('status').textContent=results[response.phase]+' 可以关闭页面。';
+    byId('actions').hidden=true;
+    history.replaceState(null,'',location.pathname);
+  }catch(error){
+    byId('status').textContent=error.message+' 请核对工单状态后重试。';
+    commit.disabled=false;
+    byId('dismiss').disabled=false;
+  }
+};
+preview();
+</script>
+</body>
+</html>

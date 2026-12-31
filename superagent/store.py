@@ -792,7 +792,8 @@ class Store:
         last = next((a for a in reversed(actions) if isinstance(a, dict) and a.get("kind") == "dispatch_notice"), None)
         if (last and last["status"] != "cancelled" and last["target"] == notice["target"]
                 and last["phase"] == notice["phase"]):
-            return False
+            if not notice.get("refresh_message_id") or last["status"] in ("pending", "sending"):
+                return False
         if last and last["status"] == "pending":
             last.update(status="cancelled", last_error="superseded")
         actions.append(notice)
@@ -1328,29 +1329,55 @@ class Store:
                     (tid, "outbound_queued", "WorkHub 本人确认卡 " + card["action_id"], now))
             return True
 
-    def commit_workhub_choice(self, ticket: dict, action_id: str, status: str,
-                              policy: str, label: str, notice: dict | None = None) -> bool:
-        """保存已校验的卡片答复和工单变更，拒绝并发修改后的过期快照。"""
+    def confirmation_seq(self, tid: str) -> int:
+        """仅未被处理过的最近一轮派发确认可用，排除 Worker 本身等待输入。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT seq,kind FROM ticket_history WHERE ticket_id=? AND kind IN "
+                "('dispatch_confirmation_requested','workhub_choice','group_choice','status','worker_started') "
+                "ORDER BY seq DESC LIMIT 1", (tid,)).fetchone()
+        return row["seq"] if row and row["kind"] == "dispatch_confirmation_requested" else 0
+
+    def commit_ticket_choice(self, ticket: dict, action_id: str, status: str,
+                             policy: str, label: str, notice: dict | None = None, *,
+                             group_key: str = "", binding: dict | None = None) -> bool:
+        """群卡和私聊卡共用一次状态变更。群卡额外核对消息绑定，支持没有私聊卡的旧单。"""
         tid, now = ticket["ticket_id"], _now()
         waiting = status == "waiting_human"
         queued = self._append_dispatch_notice(ticket["outbound"], notice)
+        extra = " AND source='feishu'"
+        params = ()
+        if group_key:
+            if not binding or not binding.get("message_id") or not binding.get("decision_id"):
+                return False
+            extra = (" AND EXISTS (SELECT 1 FROM adapter_state WHERE adapter='dispatch_cards' "
+                     "AND state_key=? AND value=?)")
+            params = (group_key, json.dumps(binding, ensure_ascii=False))
         with self._lock, self._conn:
             changed = self._conn.execute(
                 "UPDATE tickets SET status=?,dispatch_policy=?,waiting_on=?,open_question=?,"
                 "closed_at=?,outbound=?,outbound_pending=?,updated_at=?,workhub_card_id=? WHERE ticket_id=? "
-                "AND workhub_card_id=? AND updated_at=? AND source='feishu' "
+                "AND workhub_card_id=? AND updated_at=? "
                 "AND status='waiting_human' AND waiting_on='human' AND dispatch_policy='confirm' "
                 "AND NOT EXISTS (SELECT 1 FROM workers WHERE ticket_id=? "
-                "AND status IN ('queued','starting','running','needs_attention'))",
+                "AND status IN ('queued','starting','running','needs_attention'))" + extra,
                 (status, policy, "human" if waiting else "", ticket["open_question"] if waiting else "",
                  now if status == "cancelled" else None, json.dumps(ticket["outbound"], ensure_ascii=False),
-                 1 if queued else ticket["outbound_pending"], now, action_id if waiting else "",
-                 tid, action_id, ticket["updated_at"], tid))
+                 1 if queued else ticket["outbound_pending"], now, action_id if waiting and not group_key else "",
+                 tid, action_id, ticket["updated_at"], tid, *params))
             if not changed.rowcount:
                 return False
+            if group_key:
+                updated = dict(binding, decision_id="", choice=label)
+                self._conn.execute(
+                    "UPDATE adapter_state SET value=?,updated_at=? WHERE adapter='dispatch_cards' AND state_key=?",
+                    (json.dumps(updated, ensure_ascii=False), now, group_key))
+                kind, source, ref = "group_choice", "派发群", binding["message_id"]
+            else:
+                kind, source, ref = "workhub_choice", "WorkHub", action_id
             self._conn.execute(
                 "INSERT INTO ticket_history(ticket_id,kind,content,created_at) VALUES(?,?,?,?)",
-                (tid, "workhub_choice", f"WorkHub 本人选择「{label}」 ({action_id})", now))
+                (tid, kind, f"{source} 本人选择「{label}」 ({ref})", now))
             return True
 
     def add_ticket_outbound(self, ticket_id: str, action: dict) -> dict:

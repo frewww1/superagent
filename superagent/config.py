@@ -105,6 +105,7 @@ class Config:
     feishu_owner_open_id: str = ""
     feishu_owner_chat_id: str = ""
     feishu_dispatch_chat_id: str = ""
+    feishu_confirm_port: int = 8766
     outbound_max_attempts: int = 5
     outbound_echo_ttl_sec: float = 600.0
     feishu_adapter_enabled: bool = True
@@ -222,6 +223,7 @@ class Config:
                 "SUPERAGENT_OWNER_FEISHU_OPEN_ID", "").strip(),
             feishu_owner_chat_id=os.environ.get(
                 "SUPERAGENT_OWNER_FEISHU_CHAT_ID", "").strip(),
+            feishu_confirm_port=_env_int("SUPERAGENT_FEISHU_CONFIRM_PORT", cls.feishu_confirm_port),
             outbound_max_attempts=_env_int("SUPERAGENT_OUTBOUND_MAX_ATTEMPTS", 5),
             outbound_echo_ttl_sec=_env_float(
                 "SUPERAGENT_OUTBOUND_ECHO_TTL_SEC", 600.0),

@@ -430,7 +430,7 @@ def test_dispatch_group_retry_keeps_key_and_only_new_transitions(dispatch_group,
     assert svc.process_outbound_once(now=30)["sent"] == 1
     action, = svc.get_ticket(tid)["outbound"]
     assert action["idempotency_key"] == key and action["attempts"] == 2
-    assert not stub.cards and len(sent) == 1 and "主会话" in sent[0]
+    assert not stub.cards and len(sent) == 1 and "/confirm#" in sent[0]
 
 
 def test_group_card_patch_failure_does_not_duplicate_and_deletion_can_replace(dispatch_group, monkeypatch):
@@ -512,3 +512,201 @@ def test_group_card_lifecycle_and_private_link_rules(dispatch_group):
     assert "已结单" in sent[-1]
     assert len({a["provider_message_id"] for a in svc.get_ticket(tid)["outbound"]
                 if a["kind"] == "dispatch_notice"}) == 1
+
+
+def _pending_group(dispatch_group, source="feishu"):
+    svc, stub, _, sent = dispatch_group
+    tid = new_ticket(svc, source=source)
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    card = json.loads(sent[-1])
+    buttons = card["elements"][-2]["actions"]
+    assert [b["text"]["content"] for b in buttons] == ["执行", "暂缓", "取消"]
+    token = buttons[0]["url"].split("/")[-1]
+    for b, op in zip(buttons, ["execute", "defer", "cancel"]):
+        assert b["url"] == f"http://127.0.0.1:{svc.cfg.feishu_confirm_port}/confirm#{tid}/{op}/{token}"
+    return tid, token
+
+
+@pytest.mark.parametrize("action,status,policy,phase", [
+    ("execute", "open", "auto", "approved"),
+    ("defer", "waiting_human", "confirm", "deferred"),
+    ("cancel", "cancelled", "confirm", "cancelled")])
+@pytest.mark.parametrize("source", ["feishu", "meegle"])
+def test_group_decision_once(dispatch_group, monkeypatch, action, status, policy, phase, source):
+    from superagent import dispatch_confirm as dc
+    svc, stub, _, sent = dispatch_group
+    tid, token = _pending_group(dispatch_group, source)
+    before = svc.get_ticket(tid)
+    mid = before["outbound"][-1]["provider_message_id"]
+    assert dc.decide(svc, tid, action, token)["ticket_id"] == tid
+    assert svc.get_ticket(tid) == before
+    checked = []
+    monkeypatch.setattr(dc, "_check_original", lambda cfg, msg, nonce: checked.append((msg, nonce)))
+    svc._dispatch_wakeup.clear()
+    assert dc.decide(svc, tid, action, token, submit=True)["phase"] == phase
+    assert checked == [(mid, token)] and svc._dispatch_wakeup.is_set() == (action == "execute")
+    with pytest.raises(dc.StaleDecision):
+        dc.decide(svc, tid, "execute", token, submit=True)
+    if source == "feishu":
+        stub.choose(0)
+    svc.process_outbound_once()
+    if source == "feishu":
+        assert stub.results[-1]["ask_result"]["code"] == "not_found"
+    result = svc.get_ticket(tid)
+    assert (result["status"], result["dispatch_policy"]) == (status, policy)
+    assert len([h for h in result["history"] if h["kind"] == "group_choice"]) == 1
+    assert result["outbound"][-1]["provider_message_id"] == mid
+    assert result["outbound"][-1]["phase"] == phase
+    assert "/confirm#" not in sent[-1]
+    if action == "execute":
+        started = []
+        def spawn(*args, ticket_id, **kwargs):
+            started.append(ticket_id)
+            svc.store.update_ticket(ticket_id, status="working")
+            return {"worker_id": "w-test"}
+        monkeypatch.setattr(svc, "spawn_worker", spawn)
+        svc._dispatcher_once()
+        svc._dispatcher_once()
+        assert started == [tid]
+
+
+def test_group_choice_rejects_obsolete_and_foreign(dispatch_group, monkeypatch):
+    from superagent import dispatch_confirm as dc
+    svc, stub, info, sent = dispatch_group
+    tid, token = _pending_group(dispatch_group)
+    for args in ((tid, "other", token), (tid, "execute", "a"*32), ("t-other", "defer", token)):
+        with pytest.raises(dc.StaleDecision):
+            dc.decide(svc, *args, submit=True)
+    info["user_count"] = 2
+    with pytest.raises(dc.adapters.AdapterError):
+        dc.decide(svc, tid, "execute", token, submit=True)
+    info["user_count"] = 1
+    with pytest.raises(dc.StaleDecision):
+        dc.decide(svc, tid, "execute", token, submit=True)
+    svc.cfg.feishu_dispatch_chat_id = "oc_other"
+    with pytest.raises(dc.StaleDecision):
+        dc.decide(svc, tid, "execute", token)
+    svc.cfg.feishu_dispatch_chat_id = "oc_dispatch"
+    assert svc.store.get_ticket(tid)["status"] == "waiting_human"
+    svc.store.update_ticket(tid, instructions="another request")
+    with pytest.raises(dc.StaleDecision):
+        dc.decide(svc, tid, "execute", token)
+    svc.close_ticket(tid)
+    svc.update_ticket(tid, status="open", instructions="不发送内部指令")
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    with pytest.raises(dc.StaleDecision):
+        dc.decide(svc, tid, "execute", token)
+    assert token not in sent[-1]
+
+
+def test_group_choice_racing_with_workhub_and_active_worker(dispatch_group, monkeypatch):
+    from superagent import dispatch_confirm as dc
+    svc, stub, info, sent = dispatch_group
+    tid, token = _pending_group(dispatch_group)
+    monkeypatch.setattr(dc, "_check_original", lambda *args: None)
+    svc.store.create_worker("w-live", "s-1", "test", "task", "fake", svc.cfg.cwd, status="running", ticket_id=tid)
+    with pytest.raises(dc.StaleDecision):
+        dc.decide(svc, tid, "cancel", token, submit=True)
+    svc.store.update_worker("w-live", status="completed")
+    def concurrent(*args):
+        stub.choose(1)
+        svc.process_outbound_once()
+    monkeypatch.setattr(dc, "_check_original", concurrent)
+    with pytest.raises(dc.StaleDecision):
+        dc.decide(svc, tid, "execute", token, submit=True)
+    assert svc.store.get_ticket(tid)["status"] == "waiting_human"
+    assert "已暂缓" in sent[-1]
+
+
+def test_group_local_server_and_preview(dispatch_group, monkeypatch):
+    import http.client
+    from superagent import dispatch_confirm as dc
+    svc, stub, info, sent = dispatch_group
+    svc.cfg.feishu_confirm_port = 0
+    server = dc.ConfirmServer(svc)
+    svc.cfg.feishu_confirm_port = server.server_port
+    server.start()
+    try:
+        tid, token = _pending_group(dispatch_group, "meegle")
+        port = server.server_port
+        def call(method, path, **extra):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            try:
+                body = json.dumps({"tid":tid, "token":token, "action":"execute"}) if method=="POST" else None
+                headers = {"Content-Type":"application/json", "Origin": f"http://127.0.0.1:{port}",
+                           "X-Superagent-Confirm": "1", **extra}
+                conn.request(method, path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+        assert call("GET", "/confirm")[0] == 200
+        assert call("GET", "/decide")[0] == 404
+        assert call("POST", "/decide", Origin="https://other.example")[0] == 403
+        assert call("POST", "/decide", Host="other.example")[0] == 403
+        assert call("POST", "/preview")[0] == 200
+        assert svc.store.get_ticket(tid)["status"] == "waiting_human"
+        monkeypatch.setattr(dc, "_check_original", lambda *a: None)
+        assert call("POST", "/decide")[0] == 200
+        assert call("POST", "/decide")[0] == 409
+        assert svc.store.get_ticket(tid)["status"] == "open"
+    finally:
+        server.close()
+
+
+def test_pending_card_upgrade_only_patches_bound_messages_and_survives_retry(dispatch_group, monkeypatch):
+    from superagent import adapters
+    svc, stub, info, sent = dispatch_group
+    svc.cfg.feishu_confirm_port = 0
+    a = new_ticket(svc, source="meegle")
+    svc._dispatcher_once()
+    svc.process_outbound_once()
+    assert "/confirm#" not in sent[0]
+    svc.cfg.feishu_dispatch_chat_id = ""
+    b = new_ticket(svc, source="meegle")
+    svc._dispatcher_once()
+    svc.cfg.feishu_dispatch_chat_id = "oc_dispatch"
+    svc.cfg.feishu_confirm_port = 8766
+    svc._upgrade_confirmation_cards()
+    svc._upgrade_confirmation_cards()
+    assert not svc.store.get_ticket(b)["outbound"]
+    assert len(svc.store.get_ticket(a)["outbound"]) == 2
+    assert svc.process_outbound_once()["sent"] == 1
+    assert "/confirm#" in sent[-1] and not stub.cards
+    assert {x["provider_message_id"] for x in svc.store.get_ticket(a)["outbound"]} == {"om_group1"}
+    svc._upgrade_confirmation_cards()
+    assert svc.process_outbound_once()["sent"] == 0
+    svc.cfg.feishu_confirm_port = 8767
+    svc._upgrade_confirmation_cards()
+    old = adapters._run_cli
+    def unavailable(cli, args, **kw):
+        if args[:3] == ["im", "messages", "patch"]:
+            raise adapters.AdapterError("exceeded update time limit")
+        return old(cli, args, **kw)
+    monkeypatch.setattr(adapters, "_run_cli", unavailable)
+    assert svc.process_outbound_once()["failed"] == 1
+    assert len(sent) == 2
+
+
+def test_confirm_readback_requires_owner_message_and_live_card(dispatch_group, monkeypatch):
+    from superagent import dispatch_confirm as dc
+    svc, _, info, sent = dispatch_group
+    tid, token = _pending_group(dispatch_group, "meegle")
+    orig = dc.adapters._run_cli
+    message = {"sender": {"id":"ou_self", "sender_type":"user"}, "chat_id":"oc_dispatch",
+               "message_id":"om_group1", "msg_type":"interactive", "content":sent[-1], "deleted":False}
+    def mock(cli, args, **kwargs):
+        if args[:2] == ["im","+messages-mget"]:
+            return {"data":{"messages":[message]}}
+        return orig(cli, args, **kwargs)
+    monkeypatch.setattr(dc.adapters,"_run_cli",mock)
+    for k,v in (("deleted",True),("chat_id","oc_other"),("message_id","om_other"),
+                ("sender",{"id":"ou_other","sender_type":"user"}),("content","unrelated")):
+        before = message[k]
+        message[k]=v
+        with pytest.raises(dc.StaleDecision):
+            dc.decide(svc,tid,"execute",token,submit=True)
+        message[k]=before
+    assert dc.decide(svc,tid,"defer",token,submit=True)["phase"]=="deferred"

@@ -14,7 +14,7 @@ from .acp_client import AcpError
 from .acp_runner import AcpTurn, auto_permission_response, run_turn
 from .agent_scheduler import AgentScheduler
 from .config import Config
-from .dispatch_cards import PHASES
+from .dispatch_cards import PHASES, decision_scope
 from .codex_runner import CodexCoordinator
 from .store import Store
 from .transcript import last_assistant_text, recent_sessions, session_detail, session_recovery_info
@@ -156,6 +156,7 @@ class SuperagentService:
         self.default_cwd = os.path.abspath(cfg.cwd or os.getcwd())
         self.store = Store(os.path.join(os.path.abspath(cfg.data_dir), "superagent.db"))
         self.workhub = WorkHubCards(self.store)
+        self._confirm_server = None
         self.codex = CodexCoordinator(self.store, cfg)
         self._lock = threading.RLock()
         self._turns: dict[str, AcpTurn] = {}
@@ -220,6 +221,17 @@ class SuperagentService:
             return
         self._stop_event.clear()
         self._shutting_down = False
+        if (self.cfg.feishu_dispatch_chat_id and self.cfg.feishu_confirm_port
+                and self.cfg.feishu_adapter_enabled and self.cfg.outbound_enabled):
+            from .dispatch_confirm import ConfirmServer
+            try:
+                self._confirm_server = ConfirmServer(self)
+                self._confirm_server.start()
+            except (OSError, OverflowError):
+                self.cfg.feishu_confirm_port = 0
+                logger.exception("本机群卡确认端口不可用，停用本机确认按钮")
+            else:
+                self._upgrade_confirmation_cards()
         self.store.recover_messages()
         self.mail.resume_codex_watchers()
         try:
@@ -244,6 +256,9 @@ class SuperagentService:
     def stop(self) -> None:
         self._shutting_down = True
         self._stop_event.set()
+        if self._confirm_server:
+            self._confirm_server.close()
+            self._confirm_server = None
         self._dispatch_wakeup.set()
         with self._lock:
             turns = (list(self._turns.values()) + list(self._wake_turns.values())
@@ -897,6 +912,24 @@ class SuperagentService:
             ticket, "dispatch_notice", {"channel": "feishu", "open_chat_id": chat}, text)
         return dict(action, phase=phase)
 
+    def _upgrade_confirmation_cards(self):
+        """只更新已经送达本群、仍在等待派发确认且缺按钮的原卡。"""
+        prefix = self.cfg.feishu_dispatch_chat_id + ":"
+        for row in self.store.list_adapter_state("dispatch_cards"):
+            key, binding = row["state_key"], row["value"]
+            if (not key.startswith(prefix) or not isinstance(binding, dict)
+                    or binding.get("phase") != "confirm" or not binding.get("message_id")):
+                continue
+            ticket = self.store.get_ticket(key[len(prefix):])
+            scope = decision_scope(self.store, ticket)
+            if not scope or (binding.get("scope") == scope and binding.get("decision_id")
+                             and binding.get("confirm_port") == self.cfg.feishu_confirm_port):
+                continue
+            notice = self._dispatch_notice(ticket, "confirm")
+            if notice:
+                notice["refresh_message_id"] = binding["message_id"]
+                self.store.update_ticket(ticket["ticket_id"], dispatch_notice=notice)
+
     def _request_ticket_confirmation(self, ticket: dict) -> str:
         question = f"确认执行工单「{ticket.get('title') or ticket['ticket_id']}」？"
         card = None
@@ -924,6 +957,8 @@ class SuperagentService:
         if not action or action["status"] != "sent":
             return "", "not_found"
         message_id = action["provider_message_id"]
+        if action.get("answer_channel") == "dispatch_group":
+            return message_id, "not_found"
         if action.get("choice"):
             # ack 丢失时可重复回写同一份成功回执，不重复派发或覆盖已生效的选择。
             if action.get("answer_seq") == seq and action["choice"] == choice:
@@ -941,7 +976,7 @@ class SuperagentService:
         # “执行”只打开门禁，等实际启动 Worker 后才通知已派发。
         phase = {"暂缓": "deferred", "取消": "cancelled"}.get(choice, "")
         notice = self._dispatch_notice(ticket, phase)
-        if not self.store.commit_workhub_choice(ticket, aid, status, policy, choice, notice):
+        if not self.store.commit_ticket_choice(ticket, aid, status, policy, choice, notice):
             return message_id, "not_found"
         if status == "open":
             self._wake_dispatcher()

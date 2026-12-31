@@ -17,4 +17,4 @@ where = ["."]
 include = ["superagent*"]
 
 [tool.setuptools.package-data]
-superagent = ["console.html"]
+superagent = ["console.html", "confirm.html"]
