@@ -299,6 +299,10 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
 
+## 派发中断回报（R33）
+
+Relay 的 task 一定有回报路径。完成、明确失败和取消通过 result 返回。CodeBuddy 在提交后抛出 ACP 异常时，只接受同目录、同会话、原始派发全文及同一请求 ID 对应的结构化停止证据，回传固定原因。不能确认最终状态时，任务保留 uncertain，同事务生成发往直接派发方的 progress。派发方可查 agent_inbox，核实后使用 finish_agent_task 补记。回执、进度、自唤醒和审批均不触发反向通知。详见 D-035。
+
 ## 本人选择表情（R32）
 
 本人通过 WorkHub 或本机入口提交后，已生效的选择与原卡表情一起落库。派发群原卡和已发送的本人选择卡分别使用 CheckMark（执行）、CrossMark（取消）、Alarm（暂缓）。WorkHub 当前账号通过飞书表情接口标记，不依赖群机器人。后续状态卡同时显示本人的选择与实际处理进度。标记失败只重试表情。详见 D-034。

@@ -19,13 +19,13 @@ def with_notification(response: dict) -> dict:
     if state in ("queued", "running", "waiting"):
         phase = {"queued": "任务已排队", "running": "任务执行中", "waiting": "任务正在等待子任务"}[state]
         hint = (phase + "，可以结束本轮，无需轮询。任务完成或确定失败后，"
-                "Agent Relay 会自动向发件会话投递 result 并尝试唤醒。")
+                "Agent Relay 会自动向发件会话投递 result 并尝试唤醒。状态不明时会报告待核实进度。")
     elif state == "delivered":
         hint = "旧版队列摘要已投递，等待接收方用 finish_agent_task 确认后自动回传。无需轮询。"
     elif state in ("done", "failed"):
         hint = "原任务已结束，回执已生成。重试不会重复派发或再次通知。请按 reply_for 核对回执。"
     else:
-        hint = "投递结果待核实，暂不能确认是否会自动回传。请核实原回合，不要重复派发。"
+        hint = "已向派发方收件箱写入待核实提醒。请核实原回合，不要重复派发。"
     return {**response, "notification": {
         "recipient_id": task["source_id"], "reply_for": task["message_id"],
         "poll_required": False, "guidance": hint,

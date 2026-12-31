@@ -100,6 +100,12 @@ def prompt_worker(sid, prompt_text, prompt_id):
         finish_prompt("end_turn")
         return
 
+    if "SIMULATE_LIMIT_STOP" in prompt_text:
+        emit_update({"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": "partial output"}})
+        finish_prompt("max_turn_requests")
+        return
+
     if "NEED_APPROVAL" in prompt_text:
         emit_update({"sessionUpdate": "agent_thought_chunk",
                      "content": {"type": "text", "text": "need approval"}})

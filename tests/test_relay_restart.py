@@ -147,8 +147,13 @@ def test_runner_itself_lost_never_replays_a_submitted_attempt(local, submitted):
     relay_runner.reconcile(svc.mail)
     assert svc.store.agent_message(mid)["status"] == ("uncertain" if submitted else "queued")
     assert not svc.store.relay_runs()
-    assert not svc.mail.inbox(a)
-    if not submitted:
+    if submitted:
+        alert, = svc.mail.inbox(a)
+        assert alert["progress_for"] == mid and "待核实" in alert["body"]
+        svc.store.recover_messages()
+        assert svc.mail.inbox(a) == [alert]
+    else:
+        assert not svc.mail.inbox(a)
         new = uuid.uuid4().hex
         assert svc.store.claim_message(mid, new)
         assert not svc.store.relay_job(rid)

@@ -53,7 +53,7 @@ def _signature(mail, ep):
 def launch(mail, ep, run_id):
     cfg = mail.cfg
     settings = {k: getattr(cfg, k) for k in (
-        "port", "approval_policy", "approval_timeout_sec", "turn_timeout_sec",
+        "port", "approval_policy", "approval_timeout_sec", "turn_timeout_sec", "transcript_home",
         "max_delivery_attempts", "wake_debounce_sec", "codex_bin", "codex_transport")}
     settings.update(data_dir=os.path.abspath(cfg.data_dir), cwd=mail.service.default_cwd,
                     runtime_file=os.path.abspath(cfg.runtime_file) if cfg.runtime_file else "")

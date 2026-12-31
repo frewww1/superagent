@@ -190,7 +190,9 @@ def test_ambiguous_delivery_is_never_replayed_or_forwarded(relay, mode):
     wire.mode = mode
     svc.start()
     wait_for(lambda: svc.store.agent_message(mid)["status"] == "uncertain")
-    assert not svc.mail.inbox(a)
+    alert, = svc.mail.inbox(a)
+    assert alert["kind"] == "progress" and alert["progress_for"] == mid
+    assert "待核实" in alert["body"] and "correct" not in alert["body"]
     assert wire.calls.count("turn/start") + wire.calls.count("thread/queue/add") == 1
     recovered, = svc.store.codex_recoveries()
     assert recovered["message_id"] == mid
@@ -208,7 +210,8 @@ def test_restart_only_observes_exact_original_turn(relay, route):
     try:
         reopened.start()
         wait_for(lambda: reopened.store.agent_message(mid)["status"] == "done")
-        assert reopened.mail.inbox(a)[0]["body"] == "correct"
+        receipt, = [m for m in reopened.mail.inbox(a) if m["kind"] == "result"]
+        assert receipt["body"] == "correct"
         assert not set(wire.calls).intersection({"thread/resume", "turn/start", "thread/queue/add"})
         assert not reopened.store.codex_recoveries()
     finally:
@@ -302,8 +305,10 @@ def test_unmatched_restart_does_not_block_verified_resolution(relay):
         svc.mail.finish(b, mid, "too soon")
     svc.start()
     wait_for(lambda: wire.snapshots > 0)
-    assert not svc.mail.inbox(a)
+    notice, = svc.mail.inbox(a)
+    assert notice["kind"] == "progress" and notice["progress_for"] == mid
     assert svc.mail.finish(b, mid, "verified")["status"] == "done"
     wait_for(lambda: b not in svc.mail.active)
-    assert svc.mail.inbox(a)[0]["body"] == "verified"
+    result, = [m for m in svc.mail.inbox(a) if m["kind"] == "result"]
+    assert result["body"] == "verified"
     assert not set(wire.calls).intersection({"thread/resume", "turn/start", "thread/queue/add"})

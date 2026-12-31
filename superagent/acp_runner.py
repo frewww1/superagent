@@ -584,7 +584,8 @@ def run_turn(
         err_msg = str(meta.get("codebuddy.ai/errorMessage") or "")
         assistant_text = "".join(state["assistant"])
         cancelled = bool(turn.cancelled or stop_reason in ("cancelled", "canceled"))
-        is_error = (not cancelled) and (stop_reason in ("error", "refusal") or bool(err_msg))
+        is_error = not cancelled and (stop_reason in (
+            "error", "refusal", "max_turn_requests", "max_tokens", "max_turns") or bool(err_msg))
 
         if assistant_text:
             emit({"kind": "text", "text": assistant_text})

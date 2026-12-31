@@ -2098,6 +2098,33 @@ class Store:
         with self._lock:
             return dict(self._conn.execute("SELECT status, COUNT(*) FROM agent_messages GROUP BY status"))
 
+    def _retire_uncertain_notice(self, mid):
+        # 核实结果先到时，避免过期提醒继续投递或挡住最终回执。
+        self._conn.execute(
+            "UPDATE agent_messages SET status='done',error='superseded by verified result',updated_at=? "
+            "WHERE request_id=? AND progress_for=? AND status IN ('queued','uncertain')",
+            (_now(), "/uncertain/" + mid, mid))
+
+    def _report_uncertain(self, mid):
+        """仅在调用方的状态变更事务内执行。进度与最终结果分开去重。"""
+        task = self.agent_message(mid)
+        if not task or task["status"] != "uncertain":
+            return
+        if task["kind"] == "progress" and task["request_id"] == "/uncertain/" + task["progress_for"]:
+            original = self.agent_message(task["progress_for"])
+            if original and original["status"] in ("done", "failed"):
+                self._retire_uncertain_notice(task["progress_for"])
+        if task["kind"] != "task":
+            return
+        key = "/uncertain/" + mid
+        if self._conn.execute(
+                "SELECT 1 FROM agent_messages WHERE source_id=? AND request_id=?",
+                (task["target_id"], key)).fetchone():
+            return
+        body = (f"派发任务 {mid} 的执行结果待核实。未收到可靠终态，任务可能已产生部分改动。"
+                "已阻止自动重派，请核对原会话后再确认结果。")
+        self._insert_message(task["target_id"], task["source_id"], body, request=key, progress=mid)
+
     def recover_messages(self):
         # The external side effect may have happened, even if the process died before commit.
         with self._lock, self._conn:
@@ -2107,6 +2134,10 @@ class Store:
                                "error='interrupted during delivery; verify before confirming' "
                                "WHERE status='running' AND message_id NOT IN "
                                "(SELECT message_id FROM relay_runs)", (_now(),))
+            for row in self._conn.execute(
+                    "SELECT message_id FROM agent_messages WHERE status='uncertain' AND kind='task' "
+                    "AND wake_id IS NULL AND interaction_id IS NULL").fetchall():
+                self._report_uncertain(row["message_id"])
 
     def claim_message(self, mid, run_id=None):
         with self._lock, self._conn:
@@ -2155,6 +2186,7 @@ class Store:
                 self._conn.execute(
                     "UPDATE agent_messages SET status='uncertain',updated_at=?,error=? WHERE message_id=?",
                     (_now(), "Relay runner lost after submission; verify before confirming", mid))
+                self._report_uncertain(mid)
             elif msg["attempts"] < max_attempts:
                 self._conn.execute(
                     "UPDATE agent_messages SET status='queued',updated_at=?,retry_at=?,error=? WHERE message_id=?",
@@ -2168,6 +2200,8 @@ class Store:
             self._conn.execute(
                 "UPDATE agent_messages SET status=?,error=?,retry_at=?,updated_at=? "
                 "WHERE message_id=? AND status='running'", (status, error, retry_at, _now(), mid))
+            if status == "uncertain":
+                self._report_uncertain(mid)
 
     def finish_message(self, target, mid, text, failed=False, *, manual=False):
         # Serialize result/child settlement with writers in detached execution processes.
@@ -2204,6 +2238,7 @@ class Store:
         self._conn.execute("UPDATE agent_messages SET status=?,error=?,updated_at=? WHERE message_id=?",
                            ("failed" if failed else "done", text if failed else "", _now(), mid))
         if msg["kind"] == "task":
+            self._retire_uncertain_notice(mid)
             self._insert_message(msg["target_id"], msg["source_id"], text, reply=mid)
         elif msg["reply_for"]:
             parent = self.agent_message(msg["reply_for"])["parent_id"]

@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-034）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-035）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -76,7 +76,7 @@ superagent/
   cli.py         命令行入口（serve / 操作命令 / mcp / hook）
   console.html   SuperAgent 业务与 Agent Relay 调度双层只读看板
   dashboard.py   原工单详情和持久化话题列表
-  transcript.py  读取 IDE/CLI 会话 transcript（恢复与结果兜底）
+  transcript.py  读取 IDE/CLI 会话 transcript，恢复状态并核实 CodeBuddy 本轮终止证据
   hook.py        Hook stdin → HTTP /api/hooks/event
   autostart.py   按需拉起 detached 协调服务（MCP/CLI 共用）
   bridge.py      外部会话桥接辅助

@@ -150,7 +150,9 @@ def test_recovery_blocks_fifo_and_allows_other_recipients(svc):
     assert svc.store.claim_message(one["message_id"])
     svc.store.recover_messages()
     assert status(svc, one) == "uncertain"
-    assert svc.store.ready_messages(time.time()) == [three]
+    notice, = svc.mail.inbox(a)
+    assert notice["kind"] == "progress" and notice["progress_for"] == one["message_id"]
+    assert svc.store.ready_messages(time.time()) == [three, notice]
     svc.mail.finish(b, one["message_id"], "verified")
     assert svc.store.ready_messages(time.time())[0] == two
 
@@ -167,7 +169,10 @@ def test_preflight_retries_and_ambiguous_queue(svc, monkeypatch):
     monkeypatch.setattr(svc.mail, "_queue_codex", fail)
     svc.start()
     wait_for(lambda: status(svc, m) == "uncertain")
-    assert not errors and not svc.mail.inbox(a)
+    assert not errors
+    alert, = svc.mail.inbox(a)
+    assert alert["kind"] == "progress" and alert["progress_for"] == m["message_id"]
+    assert "待核实" in alert["body"] and "hello" not in alert["body"]
     assert svc.store.agent_message(m["message_id"])["attempts"] == 2
 
 
@@ -304,7 +309,9 @@ def test_unknown_delivery_cannot_silently_replay_or_leak(svc, monkeypatch):
     svc.start()
     wait_for(lambda: status(svc, m) == "uncertain")
     assert svc.mail.endpoint(b)["session_id"] == "fresh-session"
-    assert not svc.mail.inbox(a) and "private" not in svc.mail.inbox(b)[0]["error"]
+    alert, = svc.mail.inbox(a)
+    assert alert["kind"] == "progress" and alert["progress_for"] == m["message_id"]
+    assert "private" not in str(alert) and "private" not in svc.mail.inbox(b)[0]["error"]
     assert svc.mail.finish(b, m["message_id"], "verified")["status"] == "done"
 
 
@@ -370,13 +377,146 @@ def test_real_database_restart_preserves_pending_deliveries(svc, monkeypatch):
     try:
         restarted.start()
         wait_for(lambda: status(restarted, pending) == "delivered")
-        assert called == [pending["message_id"]]
-        assert restarted.get_state()["agent_messages"] == {"delivered": 2, "uncertain": 1}
+        alert, = [row for row in restarted.mail.inbox(a) if row["kind"] == "progress"]
+        wait_for(lambda: status(restarted, alert) == "delivered")
+        assert called == [pending["message_id"], alert["message_id"]]
+        assert restarted.get_state()["agent_messages"] == {"delivered": 3, "uncertain": 1}
         assert status(restarted, interrupted) == "uncertain"
         assert status(restarted, delivered) == "delivered"
         assert restarted.mail.send(a, b, "arrived", "1")["message_id"] == delivered["message_id"]
         restarted.mail.finish(b, delivered["message_id"], "verified")
-        wait_for(lambda: len(called) == 2)
+        wait_for(lambda: len(called) == 3)
         assert len([m for m in restarted.mail.inbox(a) if m["reply_for"]]) == 1
     finally:
         restarted.close()
+
+
+def _write_stop(svc, task, sid, variant="limit"):
+    cfg = svc.cfg
+    cfg.transcript_home = str(Path(cfg.cwd) / "history")
+    folder = Path(cfg.transcript_home, "projects", "test")
+    folder.mkdir(parents=True, exist_ok=True)
+    base = dict(type="message", cwd=cfg.cwd, sessionId=sid, timestamp=int(time.time()*1000)+5)
+    req = dict(conversationRequestId="request-123")
+    text = svc.mail._prompt(task)
+    user = dict(base, role="user", content=[{"type":"input_text", "text":text}],
+                providerData=dict(req, startsNewUserRequest=True))
+    meta = dict(base, role="user", content=[{"type":"input_text", "text":"<task-notification>"}],
+                providerData=dict(req, isMeta=True, startsNewUserRequest=False,
+                                  __codebuddyInteractionType="notification"))
+    msg = "Max turns (500) exceeded"
+    end = dict(base, role="assistant", status="incomplete", content=[{"type":"output_text","text":msg}],
+               providerData=dict(req, skipRun=True, error={"message":msg, "extra":"private diagnostic"}))
+    records = [user, meta, end, {"type":"summary"}, {"type":"context-usage"}]
+    if variant == "other_request":
+        end["providerData"]["conversationRequestId"] = "different"
+    elif variant == "foreign":
+        end["sessionId"] = "another-session"
+    elif variant == "stale":
+        user["timestamp"] = 1
+    elif variant == "wrong_dir":
+        user["cwd"] = str(folder)
+    elif variant == "wrong_prompt":
+        user["content"][0]["text"] = text + " changed"
+    elif variant == "text_only":
+        end["providerData"].pop("error")
+    elif variant == "another_user":
+        meta["providerData"].pop("isMeta")
+    elif variant == "other_error":
+        end["providerData"]["error"]["message"] = "unknown private diagnostic"
+    elif variant == "later_tool":
+        records.append({"type":"function_call"})
+    elif variant == "cancelled":
+        end["status"] = "cancelled"
+    elif variant == "failed":
+        end["status"] = "failed"
+    path = folder / (sid + ".jsonl")
+    path.write_text("\n".join(json.dumps(r) for r in records), encoding="utf8")
+
+
+@pytest.mark.parametrize("variant", ["limit", "cancelled", "failed", "other_request", "foreign", "stale",
+                                      "wrong_dir", "wrong_prompt", "text_only", "another_user",
+                                      "other_error", "later_tool"])
+def test_terminated_codebuddy_correlates_only_current_turn(svc, monkeypatch, variant):
+    from superagent.acp_runner import AcpTurn
+    from superagent.acp_client import AcpError
+    a, b = reg(svc), reg(svc, "codebuddy")
+    sid = str(uuid.uuid4())
+    task = svc.mail.send(a, b, "sensitive task", "terminal")
+    mid = task["message_id"]
+    rid = uuid.uuid4().hex
+    assert svc.store.claim_message(mid, rid)
+
+    def interrupted(**kw):
+        kw["before_prompt"](sid)
+        _write_stop(svc, task, sid, variant)
+        raise AcpError("Internal error: private diagnostic")
+
+    monkeypatch.setattr("superagent.agent_scheduler.run_turn", interrupted)
+    svc.mail._deliver(svc.mail.endpoint(b), svc.store.agent_message(mid), AcpTurn(), run_id=rid)
+    svc.store.retire_relay(rid, 1)
+    svc.store.recover_messages()
+    event, = svc.mail.inbox(a)
+    assert "sensitive task" not in event["body"] and "private diagnostic" not in str(event)
+    if variant in ("limit", "cancelled", "failed"):
+        assert status(svc, task) == "failed" and event["reply_for"] == mid
+        assert event["kind"] == "result" and event["task_status"] == "failed"
+        assert {"limit":"500", "cancelled":"取消", "failed":"失败"}[variant] in event["body"]
+        assert svc.mail.finish(b, mid, "duplicate")["status"] == "failed"
+    else:
+        assert status(svc, task) == "uncertain" and not event["reply_for"]
+        assert event["kind"] == "progress" and event["progress_for"] == mid
+        assert "status=uncertain" in svc.mail._prompt(event, relay=True)
+        assert not svc.store.claim_message(mid)
+    assert svc.mail.inbox(a) == [event] and svc.store.agent_message(mid)["attempts"] == 1
+
+
+def test_late_failure_before_warning_is_delivered(svc):
+    a, b = reg(svc), reg(svc, "codebuddy", "late-session")
+    task = svc.mail.send(a, b, "test", "late")
+    mid = task["message_id"]
+    rid = uuid.uuid4().hex
+    assert svc.store.claim_message(mid, rid)
+    svc.store.submit_relay(mid, rid)
+    svc.store.retire_relay(rid, 1)
+    assert status(svc, task) == "uncertain"
+    _write_stop(svc, task, "late-session")
+    svc.mail.tick()
+    assert status(svc, task) == "failed"
+    alert, result = svc.mail.inbox(a)
+    assert alert["status"] == "done" and alert["attempts"] == 0
+    assert result["kind"] == "result" and "500" in result["body"]
+    assert [m["message_id"] for m in svc.store.ready_messages(time.time())] == [result["message_id"]]
+
+
+def test_uncertainty_alert_delivered_once_without_recursive_messages(svc):
+    a, b = reg(svc), reg(svc)
+    task = svc.mail.send(a, b, "private", "origin")
+    mid = task["message_id"]
+    assert svc.store.claim_message(mid)
+    svc.store.mark_delivery(mid, "uncertain", "internal")
+    svc.store.recover_messages()
+    alert, = svc.mail.inbox(a)
+    assert alert["progress_for"] == mid and "待核实" in alert["body"]
+    assert svc.store.claim_message(alert["message_id"])
+    svc.store.mark_delivery(alert["message_id"], "uncertain")
+    svc.store.recover_messages()
+    assert len(svc.mail.inbox(a)) == len(svc.mail.inbox(b)) == 1
+    assert svc.mail.finish(b, mid, "verified", failed=True)["status"] == "failed"
+    result, = svc.store.ready_messages(time.time())
+    assert result["reply_for"] == mid
+    assert svc.store.claim_message(result["message_id"])
+    svc.store.mark_delivery(result["message_id"], "uncertain")
+    svc.store.recover_messages()
+    assert len(svc.mail.inbox(b)) == 1 and len(svc.mail.inbox(a)) == 2
+
+
+def test_real_acp_limit_is_failure_even_after_partial_output(svc, monkeypatch):
+    a, b = reg(svc), reg(svc, "codebuddy")
+    task = svc.mail.send(a, b, "SIMULATE_LIMIT_STOP", "limit")
+    monkeypatch.setattr(svc.mail, "_queue_codex", lambda *_: None)
+    svc.start()
+    wait_for(lambda: status(svc, task) == "failed")
+    result, = svc.mail.inbox(a)
+    assert "上限" in result["body"] and "partial output" not in result["body"]
+    assert result["reply_for"] == task["message_id"]

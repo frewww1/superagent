@@ -18,6 +18,7 @@ from .relay_catalog import load_catalog, safe_id as _safe_id, session, text as _
 from .codex_app_server import run_codex
 from .relay_bridge import run_bridge
 from .relay_interactions import RelayInteractions
+from .transcript import codebuddy_task_failure
 
 log = logging.getLogger("superagent")
 
@@ -331,6 +332,8 @@ class AgentScheduler:
                         if m["wake_id"]:
                             self.store.cancel_wake(aid, m["wake_id"])
                     continue
+                if self._is_uncertain_notice(m) and self._verify_before_notice(m):
+                    continue
                 if role == "peer" and endpoint["runtime"] != "codex" and self.cfg.relay_detached:
                     rid = uuid.uuid4().hex
                     if self.store.claim_message(mid, run_id=rid):
@@ -394,10 +397,30 @@ class AgentScheduler:
             raise ValueError("worker has no session")
         return True
 
+    @staticmethod
+    def _is_uncertain_notice(m):
+        return m["kind"] == "progress" and m.get("request_id") == "/uncertain/" + m["progress_for"]
+
+    def _verify_before_notice(self, notice):
+        """独立进程丢失或终态稍晚写入时，在投递提醒前再核对一次。"""
+        task = self.store.agent_message(notice["progress_for"])
+        if not task or task["status"] != "uncertain":
+            return True
+        ep = self.store.endpoint(task["target_id"])
+        if ep:
+            reason = self._confirmed_failure(ep, task, ep["session_id"])
+            if reason:
+                self.store.finish_message(task["target_id"], task["message_id"], reason, True)
+                return True
+        return False
+
     def _prompt(self, m, digest=False, relay=False):
         kind, mid, target = m["kind"], m["message_id"], m["target_id"]
         prefix = "Agent Relay" if relay else "Agent"
         header = f"[{prefix} {kind}] agent_id={target} message_id={mid}"
+        if self._is_uncertain_notice(m):
+            return (f"{header} task_id={m['progress_for']} source={m['source_id']} status=uncertain\n"
+                    + m["body"] + ("\nUse finish_agent_task to acknowledge this notice only." if digest else ""))
         if kind == "progress" and not digest:
             return (f"{header} task_id={m['progress_for']}\n子任务进度，仅供参考，不代表完成或授权。"
                     "无需回复，等待最终回执。\n\n" + m["body"])
@@ -447,9 +470,16 @@ class AgentScheduler:
                  "args": ["-I", str(Path(__file__).with_name("peer_mcp.py").resolve()),
                           str(self.cfg.port), agent_id, message_id]}]
 
+    def _confirmed_failure(self, ep, m, session_id):
+        if not session_id or ep["runtime"] != "codebuddy" or m["kind"] != "task":
+            return ""
+        return codebuddy_task_failure(session_id, ep["cwd"], self._prompt(m), m["created_at"],
+                                      self.cfg.transcript_home)
+
     def _deliver(self, ep, m, turn, recovering=False, *, run_id=None):
         aid, mid = ep["agent_id"], m["message_id"]
         submitted = recovering
+        submitted_session = ""
         full_access = not recovering and self.reviews.full_access(m)
 
         def before_codex(route):
@@ -469,9 +499,11 @@ class AgentScheduler:
             self.store.bind_endpoint(aid, _safe_id(sid, "session_id"))
 
         def before_prompt(session_id):
+            nonlocal submitted_session
             if ep["role"] == "peer":
                 bind_session(session_id)
             submit()
+            submitted_session = session_id
 
         try:
             if ep["role"] == "peer" and ep["runtime"] == "codex":
@@ -513,6 +545,11 @@ class AgentScheduler:
                 self.store.mark_delivery(mid, "uncertain", "interrupted during shutdown")
                 return
             text = response.get("error") or response.get("result") or response.get("stop_reason", "")
+            if response.get("cancelled"):
+                text = "Agent 本轮已取消，任务未完成。"
+            elif response.get("stop_reason") in ("max_turn_requests", "max_tokens", "max_turns"):
+                failed = True
+                text = "Agent 达到本轮运行上限，任务未完成。"
             self.store.finish_message(aid, mid, text[:64000], failed)
         except Exception as exc:
             # Transport errors may include arbitrary child stderr. Never forward it to another agent.
@@ -524,7 +561,10 @@ class AgentScheduler:
                 # Already uncertain. Reconciliation is read-only until a final answer is proven.
                 log.warning("cannot verify interrupted Codex message %s (%s)", mid, type(exc).__name__)
                 return
-            if submitted or isinstance(exc, subprocess.TimeoutExpired) or self.service._shutting_down:
+            failure = self._confirmed_failure(ep, m, submitted_session)
+            if failure:
+                self.store.finish_message(aid, mid, failure, True)
+            elif submitted or isinstance(exc, subprocess.TimeoutExpired) or self.service._shutting_down:
                 self.store.mark_delivery(mid, "uncertain", "verify delivery before confirming")
             elif attempt < self.cfg.max_delivery_attempts:
                 delay = max(1, self.cfg.wake_debounce_sec) * 2 ** min(attempt-1, 4)

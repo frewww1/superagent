@@ -47,6 +47,73 @@ def find_transcript(session_id: str, transcript_home: str = "") -> Optional[str]
     return None
 
 
+def codebuddy_task_failure(session_id, cwd, prompt, created_at, transcript_home=""):
+    """只认本轮派发对应的结构化终态。即使读到错误也不转发原始诊断或正文。"""
+    if not session_id or not re.fullmatch(r"[A-Za-z0-9_][\w.:-]{0,199}", session_id):
+        return ""
+    try:
+        path = find_transcript(session_id, transcript_home)
+        if not path:
+            return ""
+        start_ms = int(datetime.fromisoformat(created_at).timestamp() * 1000)
+        root = os.path.normcase(os.path.abspath(cwd))
+        request_id = None
+        terminal = None
+        with open(path, encoding="utf-8") as stream:
+            for line in stream:
+                record = json.loads(line)
+                kind = record.get("type")
+                if kind in ("summary", "context-usage"):
+                    continue
+                if kind != "message":
+                    if request_id:
+                        terminal = None
+                    continue
+                meta = record.get("providerData") or {}
+                content = record.get("content")
+                user = record.get("role") == "user"
+                match = user and content == [{"type": "input_text", "text": prompt}]
+                if not request_id and not match:
+                    continue
+                timestamp = record.get("timestamp")
+                if (record.get("sessionId") != session_id or not record.get("cwd")
+                        or os.path.normcase(os.path.abspath(record["cwd"])) != root
+                        or type(timestamp) is not int or timestamp < start_ms):
+                    return ""
+                if match:
+                    if request_id or meta.get("startsNewUserRequest") is not True:
+                        return ""
+                    request_id = meta.get("conversationRequestId")
+                    if not isinstance(request_id, str) or not request_id:
+                        return ""
+                    start_ms = timestamp
+                    continue
+                if user and not (meta.get("isMeta") is True and meta.get("startsNewUserRequest") is False
+                                 and meta.get("__codebuddyInteractionType") == "notification"
+                                 and meta.get("conversationRequestId") == request_id):
+                    return ""
+                terminal = record
+        if not terminal or terminal.get("role") != "assistant":
+            return ""
+        meta = terminal.get("providerData") or {}
+        if meta.get("conversationRequestId") != request_id:
+            return ""
+        status = terminal.get("status")
+        if status in ("cancelled", "canceled", "aborted", "interrupted"):
+            return "CodeBuddy 本轮已取消或中断，任务未完成。"
+        if status == "failed":
+            return "CodeBuddy 本轮执行失败。"
+        if status == "incomplete" and meta.get("skipRun") is True:
+            error = meta.get("error") or {}
+            message = error.get("message", "")
+            limit = re.fullmatch(r"Max turns \(([1-9][0-9]{0,8})\) exceeded", message)
+            if limit and terminal.get("content") == [{"type": "output_text", "text": message}]:
+                return f"CodeBuddy 达到 {limit[1]} 轮上限，任务异常停止。可能已有部分改动，请核实验收结果。"
+    except (OSError, ValueError, AttributeError, TypeError, OverflowError, RecursionError):
+        pass
+    return ""
+
+
 def _tail_text(path: str, max_bytes: int = 1024 * 1024) -> str:
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)

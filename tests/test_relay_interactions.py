@@ -133,7 +133,8 @@ def test_expiration_cancellation_and_restart(relay):
     other = svc.mail.reviews.request(**dict(params, request_id="next"))
     svc.store.recover_messages()
     assert svc.store.interaction(other["interaction_id"])["state"] == "expired"
-    assert not svc.store.ready_messages(time.time())
+    notice, = svc.store.ready_messages(time.time())
+    assert notice["kind"] == "progress" and notice["progress_for"] == params["message_id"]
     assert svc.store.agent_message(params["message_id"])["status"] == "uncertain"
     with pytest.raises(ValueError):
         svc.mail.reviews.resolve(a, other["interaction_id"], "allow")
