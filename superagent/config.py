@@ -62,6 +62,8 @@ class Config:
     runtime_file: str = ""
     codex_bin: str = "codex"
     codex_transport: str = "app-server"
+    codex_recheck_sec: float = 60.0
+    codex_history_pages: int = 16
     relay_detached: bool = True
     queue_timeout_sec: float = 20.0
     delegation_depth: int = 8
@@ -162,6 +164,8 @@ class Config:
             runtime_file=os.environ.get("SUPERAGENT_RUNTIME_FILE", ""),
             codex_bin=os.environ.get("SUPERAGENT_CODEX_BIN", "codex"),
             codex_transport=os.environ.get("SUPERAGENT_CODEX_TRANSPORT", "app-server"),
+            codex_recheck_sec=max(1.0, _env_float("SUPERAGENT_CODEX_RECHECK_SEC", cls.codex_recheck_sec)),
+            codex_history_pages=max(1, _env_int("SUPERAGENT_CODEX_HISTORY_PAGES", cls.codex_history_pages)),
             relay_detached=_env_bool("SUPERAGENT_RELAY_DETACHED", True),
             queue_timeout_sec=_env_float("SUPERAGENT_QUEUE_TIMEOUT_SEC", 20.0),
             delegation_depth=_env_int("SUPERAGENT_DELEGATION_DEPTH", 8),

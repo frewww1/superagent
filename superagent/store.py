@@ -1926,7 +1926,7 @@ class Store:
         with self._lock, self._conn:
             wake = self._wake(aid, wid)
             removed = self._conn.execute(
-                "UPDATE agent_messages SET status='failed',error='wake cancelled',updated_at=? "
+                "UPDATE agent_messages SET status='cancelled',error='wake cancelled',updated_at=? "
                 "WHERE wake_id=? AND message_id=? AND target_id=? AND status='queued'",
                 (_now(), wid, wake["last_message_id"], aid)).rowcount
             if removed or wake["status"] == "active":
@@ -2006,11 +2006,17 @@ class Store:
             return self._insert_message(child, task["source_id"], body, request=key, progress=mid)
 
     # ---- Team。观察范围由业务层解析，游标和 Relay 唤醒共享同一事务。----
-    def sync_team(self, team, scopes):
+    def sync_team(self, team, scopes, extensions=None):
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             for row in self._conn.execute("SELECT * FROM team_watches").fetchall():
-                if scopes.get(row["agent_id"]) == row["scope"]:
+                aid = row["agent_id"]
+                if scopes.get(aid) == row["scope"]:
+                    continue
+                if (extensions and extensions.get(aid) == row["scope"] and not row["last_mid"]
+                        and row["result_seq"] == row["since_seq"]):
+                    # 只有首次给同一个尚未观察的成员扩展目录，才沿用原启用时的结果序号。
+                    self._conn.execute("UPDATE team_watches SET scope=? WHERE agent_id=?", (scopes[aid], aid))
                     continue
                 self._conn.execute(
                     "UPDATE agent_messages SET status='failed',error='team scope removed',updated_at=? "
@@ -2201,8 +2207,12 @@ class Store:
         # Preserve FIFO on retries. A waiting parent does not block replies from children.
         with self._lock:
             return [self._mail(row) for row in self._conn.execute(
-                "SELECT * FROM agent_messages WHERE seq IN (SELECT min(seq) FROM agent_messages "
-                "WHERE status IN ('queued','running','uncertain') GROUP BY target_id) "
+                "SELECT * FROM agent_messages WHERE seq IN (SELECT min(q.seq) FROM agent_messages q "
+                "WHERE q.status IN ('queued','running','uncertain') "
+                # 原任务已结束的 Codex 回执可单独核实。不得跳过执行状态未知的委托或唤醒。
+                "AND NOT (q.status='uncertain' AND q.kind='result' AND q.reply_for IS NOT NULL "
+                "AND EXISTS(SELECT 1 FROM codex_deliveries c WHERE c.message_id=q.message_id)) "
+                "GROUP BY q.target_id) "
                 "AND status='queued' AND retry_at<=? AND target_id NOT IN ("
                 "SELECT m.target_id FROM relay_runs r JOIN agent_messages m USING(message_id)) "
                 "ORDER BY seq", (now,))]
@@ -2319,6 +2329,18 @@ class Store:
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             self._expire_reviews("task_id NOT IN (SELECT message_id FROM relay_runs)")
+            self._conn.execute(
+                "UPDATE agent_messages SET status='cancelled' WHERE status='failed' AND attempts=0 "
+                "AND error='wake cancelled' AND wake_id IS NOT NULL AND source_id=target_id "
+                "AND EXISTS(SELECT 1 FROM agent_wakes w WHERE w.last_message_id=agent_messages.message_id "
+                "AND w.status='cancelled')")
+            # 旧版仅在 Codex 明确 completed 且无最终文本时写此错误。保留时间、绑定和投递次数。
+            self._conn.execute(
+                "UPDATE agent_messages SET status='done',error='' WHERE status='failed' "
+                "AND error='Codex completed without a final answer' AND kind='task' "
+                "AND source_id=target_id AND wake_id LIKE 'wake-%' AND attempts>0 "
+                "AND EXISTS(SELECT 1 FROM codex_deliveries c WHERE c.message_id=agent_messages.message_id "
+                "AND length(c.turn_id)>0)")
             self._conn.execute("UPDATE agent_messages SET status='uncertain', updated_at=?, "
                                "error='interrupted during delivery; verify before confirming' "
                                "WHERE status='running' AND message_id NOT IN "

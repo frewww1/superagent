@@ -19,7 +19,7 @@ Superagent 是一个**无界面的常驻协调服务**：用户在 IDE 里只和
 | 功能实现记录（可选） | `notes/implemented/feature/` | 仅当实现细节不适合放 ADR 时 |
 
 - ADR 废弃不删除：标 `[已废弃 → 指向新条目]` 保留判断脉络。
-- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-037）。
+- 决策编号：`doc/技术抉择.md` 索引表的 `#` 列递增（当前 D-001~D-038）。
 - 判断口诀：这次改动会不会让一个**新会话的 Agent** 对系统行为的理解出错？会 → 必须落工件。
 - `AGENTS.md` 只写「怎么干活」与「红线」，不重复 ADR 的决策内容。
 
@@ -260,6 +260,7 @@ python -m pytest tests -q          # 全量通过
 |---|---|---|---|
 | 服务 | `SUPERAGENT_HOST` / `SUPERAGENT_PORT` | `127.0.0.1` / `8765` | HTTP API 监听 |
 | 工作区/数据 | `SUPERAGENT_CWD` / `SUPERAGENT_DATA_DIR` | 当前目录 / `<cwd>/superagent_data` | 规则加载 cwd 与 SQLite 数据目录 |
+| Codex 核实 | SUPERAGENT_CODEX_RECHECK_SEC / SUPERAGENT_CODEX_HISTORY_PAGES | 60 / 16 | 重查间隔秒数与最多页数，每页 8 轮 |
 | Codex | `SUPERAGENT_CODEX_TRANSPORT` | app-server | 自动回传，queue 用于旧版手动确认 |
 | 本会话标识 | `SUPERAGENT_AGENT_ID` / `SUPERAGENT_MESSAGE_ID` | 空 | 由宿主绑定，非服务启动配置 |
 | Relay 独立执行 | SUPERAGENT_RELAY_DETACHED | 1 | 普通 peer 独立进程跨协调服务重启，0 使用进程内执行。已在执行的独立回合仍受保护 |

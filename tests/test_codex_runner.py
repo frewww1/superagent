@@ -312,3 +312,211 @@ def test_unmatched_restart_does_not_block_verified_resolution(relay):
     result, = [m for m in svc.mail.inbox(a) if m["kind"] == "result"]
     assert result["body"] == "verified"
     assert not set(wire.calls).intersection({"thread/resume", "turn/start", "thread/queue/add"})
+
+
+def test_unlimited_turn_and_bounded_rpc(relay, monkeypatch):
+    """模拟经过了两个小时，配置为 0 时回合仍可完成。"""
+    from superagent import codex_app_server
+    svc, wire, a, b, mid = relay
+    svc.cfg.turn_timeout_sec = 0
+    svc.cfg.queue_timeout_sec = 3
+    clock = type("Clock", (), {"t": 1, "monotonic": staticmethod(lambda: clock.t)})
+    monkeypatch.setattr(codex_app_server, "time", clock)
+    request = wire.request
+
+    def delayed(self, method, params, timeout):
+        response = request(self, method, params, timeout)
+        if method == "turn/start":
+            clock.t += 7800
+        return response
+
+    monkeypatch.setattr(wire, "request", delayed)
+    svc.start()
+    wait_for(lambda: svc.store.agent_message(mid)["status"] == "done")
+    assert svc.mail.inbox(a)[0]["body"] == "correct"
+
+
+def test_owner_lost_notification_and_explicit_timeout(relay, monkeypatch):
+    svc, wire, a, b, mid = relay
+    svc.cfg.codex_recheck_sec = .05
+    svc.cfg.turn_timeout_sec = .025
+    wire.mode = "owner"
+    request = wire.request
+
+    def delayed(self, method, params, timeout):
+        if method == "thread/turns/list" and not wire.snapshots:
+            wire.snapshots += 1
+            return {"data": [dict(id="t1", status="inProgress", completedAt=None,
+                                  items=[dict(type="userMessage", clientId=mid)])]}
+        return request(self, method, params, timeout)
+
+    monkeypatch.setattr(wire, "request", delayed)
+    svc.start()
+    wait_for(lambda: svc.store.agent_message(mid)["status"] == "done")
+    assert wire.calls.count("thread/queue/add") == 1
+    assert wire.calls.count("thread/resume") == 1
+    assert len([r for r in svc.mail.inbox(a) if r["kind"] == "result"]) == 1
+
+
+def test_owner_rechecks_quiet_turn_without_ending_it(relay, monkeypatch):
+    svc, wire, a, b, mid = relay
+    svc.cfg.codex_recheck_sec = .05
+    wire.mode = "owner"
+    request = wire.request
+
+    def quiet(self, method, params, timeout):
+        if method == "thread/turns/list" and not wire.snapshots:
+            wire.snapshots += 1
+            return {"data": [dict(id="t1", status="inProgress", completedAt=None,
+                                  items=[dict(type="userMessage", clientId=mid)])]}
+        return request(self, method, params, timeout)
+
+    monkeypatch.setattr(wire, "request", quiet)
+    svc.start()
+    wait_for(lambda: svc.store.agent_message(mid)["status"] == "done")
+    assert wire.calls.count("thread/queue/add") == 1
+    assert [r["kind"] for r in svc.mail.inbox(a)] == ["result"]
+
+
+def test_direct_missing_event_checks_bound_turn(relay, monkeypatch):
+    svc, wire, a, b, mid = relay
+    svc.cfg.codex_recheck_sec = .03
+    request = wire.request
+
+    def dropped(self, method, params, timeout):
+        if method == "turn/start":
+            self.calls.append(method)
+            return {"turn": {"id": "t1"}}
+        return request(self, method, params, timeout)
+
+    monkeypatch.setattr(wire, "request", dropped)
+    svc.start()
+    wait_for(lambda: svc.store.agent_message(mid)["status"] == "done")
+    assert wire.calls.count("turn/start") == wire.snapshots == 1
+    result, = svc.mail.inbox(a)
+    assert result["body"] == "correct"
+
+
+def test_queued_receipt_missing_from_history_releases_watcher(relay, monkeypatch):
+    from superagent.acp_runner import AcpTurn
+    from superagent.codex_app_server import run_codex, CodexProtocolError
+    svc, wire, a, b, mid = relay
+    wire.mode = "owner"
+    request = wire.request
+
+    def missing(self, method, params, timeout):
+        if method == "thread/turns/list":
+            wire.snapshots += 1
+            return {"data": []}
+        return request(self, method, params, timeout)
+
+    monkeypatch.setattr(wire, "request", missing)
+    prompt = svc.mail._prompt(svc.store.agent_message(mid), relay=True)
+    with pytest.raises(CodexProtocolError, match="queued receipt"):
+        run_codex(svc.cfg.codex_bin, svc.mail.endpoint(b), mid, prompt, AcpTurn(),
+                  lambda route: None, lambda tid: pytest.fail("unexpected binding"),
+                  receipt=True, recheck_sec=.03, timeout=2, rpc_timeout=1)
+    assert wire.calls.count("thread/queue/add") == 1 and wire.snapshots >= 2
+
+
+def test_codex_monitor_config(monkeypatch):
+    monkeypatch.setenv("SUPERAGENT_CODEX_RECHECK_SEC", "75")
+    monkeypatch.setenv("SUPERAGENT_CODEX_HISTORY_PAGES", "21")
+    cfg = Config.from_env()
+    assert (cfg.codex_recheck_sec, cfg.codex_history_pages) == (75, 21)
+
+
+def test_reconcile_beyond_first_page_once(relay, monkeypatch):
+    svc, wire, a, b, mid = relay
+    assert svc.store.claim_message(mid)
+    svc.store.record_codex_submission(mid, "owner")
+    svc.store.bind_codex_turn(mid, "t1")
+    request = wire.request
+    cursors = []
+
+    def pages(self, method, params, timeout):
+        if method == "thread/turns/list":
+            cursors.append(params.get("cursor"))
+            if not params.get("cursor"):
+                return {"data": [], "nextCursor": "page-2"}
+        return request(self, method, params, timeout)
+
+    monkeypatch.setattr(wire, "request", pages)
+    svc.start()
+    wait_for(lambda: svc.store.agent_message(mid)["status"] == "done")
+    assert cursors == [None, "page-2"]
+    assert not set(wire.calls) & {"fs/watch", "thread/resume", "thread/queue/add", "turn/start"}
+    assert len([m for m in svc.mail.inbox(a) if m["kind"] == "result"]) == 1
+
+
+def test_recovery_paging_is_finite_and_rejects_steering():
+    from superagent.codex_app_server import _find_turn, CodexProtocolError
+    calls = []
+
+    def repeated(method, **params):
+        calls.append(params)
+        return {"data": [], "nextCursor": "repeat"}
+
+    assert _find_turn(repeated, "id", "msg", "turn", 16) is None
+    assert len(calls) == 2
+    assert _find_turn(repeated, "id", "msg", "turn", 1) is None
+    assert len(calls) == 3
+
+    def mixed(method, **params):
+        if not params.get("cursor"):
+            return {"data": [], "nextCursor": "more"}
+        return {"data": [dict(id="turn", items=[dict(type="userMessage", clientId="msg"),
+                                               dict(type="userMessage", clientId="other")])]}
+
+    with pytest.raises(CodexProtocolError):
+        _find_turn(mixed, "id", "msg", "turn", 2)
+
+
+def test_uncertain_codex_receipt_does_not_starve_followup(relay):
+    svc, wire, a, b, mid = relay
+    assert svc.store.claim_message(mid)
+    svc.store.finish_message(b, mid, "orig")
+    other = svc.mail.send(b, a, "test", "child")
+    assert svc.store.claim_message(other["message_id"])
+    svc.store.finish_message(a, other["message_id"], "old")
+    receipt = svc.mail.inbox(b)[-1]
+    assert receipt["kind"] == "result" and svc.store.claim_message(receipt["message_id"])
+    svc.store.record_codex_submission(receipt["message_id"], "owner")
+    svc.store.bind_codex_turn(receipt["message_id"], "late")
+    svc.store.mark_delivery(receipt["message_id"], "uncertain")
+    svc.mail.schedule(b, "check", "followup", delay_seconds=2)
+    svc.store.fire_due_wakes(time.time()+3)
+    ready, = [m for m in svc.store.ready_messages(time.time()) if m["target_id"] == b]
+    assert ready["kind"] == "wake"
+    assert svc.store.agent_message(receipt["message_id"])["status"] == "uncertain"
+    assert svc.store.claim_message(ready["message_id"])
+    svc.store.mark_delivery(ready["message_id"], "uncertain")
+    svc.mail.send(a, b, "still blocked", "guard")
+    assert not any(m["target_id"] == b for m in svc.store.ready_messages(time.time()))
+
+
+def test_silent_wake_migration_does_not_change_task_or_cancellation(relay):
+    from superagent.codex_app_server import _outcome
+    svc, wire, a, b, mid = relay
+    terminal = dict(status="completed")
+    items = [dict(type="agentMessage", phase="final_answer", text="")]
+    assert _outcome(terminal, items, allow_silent=True) == ("", False)
+    msg, failed = _outcome(terminal, items)
+    assert failed and _outcome(dict(status="interrupted"), [], allow_silent=True)[1]
+    assert svc.store.claim_message(mid)
+    svc.store.record_codex_submission(mid, "owner")
+    svc.store.bind_codex_turn(mid, "task")
+    svc.store.finish_message(b, mid, msg, failed)
+    for i in range(3):
+        svc.mail.schedule(b, "follow", "wake" + str(i), delay_seconds=1)
+        svc.store.fire_due_wakes(time.time()+3)
+        wid = svc.mail.inbox(b)[-1]["message_id"]
+        assert svc.store.claim_message(wid)
+        if i != 2:
+            svc.store.record_codex_submission(wid, "owner")
+            svc.store.bind_codex_turn(wid, "wake" + str(i))
+        svc.store.finish_message(b, wid, "Codex turn interrupted" if i == 1 else msg, True)
+    for _ in range(2):
+        svc.store.recover_messages()
+        assert [m["status"] for m in svc.mail.inbox(b)] == ["failed", "done", "failed", "failed"]
+        assert len(svc.mail.inbox(a)) == 1

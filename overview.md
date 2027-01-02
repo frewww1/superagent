@@ -301,6 +301,10 @@ MeegleAdapter.poll_once（meegle mywork todo）
   - 所有外发都带 `【AI回复】` 前缀，若对接不同 IM/渠道需在发送层按渠道适配。
 - 当前正式服务：`superagent_data/superagent.db`；运行状态通过 `GET /health` / `GET /api/state` 查看；变更 service 后需重启 daemon 生效。
 
+## 长回合核实和关联工作区（R36）
+
+Codex 默认不限制回合时长，单次调用仍受 RPC 时限约束。外部写入方通过订阅和定期核对获取回合终态。恢复按页只读核实原委托，缺少可信终态时等待下一轮。待核实的 Codex 回执不占用后续独立消息的投递位置，原始委托仍有顺序保护。已完成的静默自唤醒正常收尾。Team 成员可用 workspace_patterns 扩展 new:运行时 的范围，只匹配已登记的绝对路径，{n} 代表正整数。详见 D-038。
+
 ## 精简委托与主动团队（R34、R35）
 
 普通 MCP 和 agent_mail 共享五个入口。list_agents 发现目标，send_agent_task 异步发送，agent_wake 合并 schedule/list/cancel，report_progress 报进度，agent_interaction 合并 request/list/resolve。默认 self 自动使用宿主身份。受限入口由服务绑定当前任务，拒绝覆盖收发上下文。router 模式保留工单、看板和摘要查询，legacy 兼容旧队列。下文历史工具名指兼容模式。

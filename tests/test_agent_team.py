@@ -283,3 +283,42 @@ def test_mcp_role_profiles_and_validation():
     assert "finish_agent_task" not in router
     legacy = asyncio.run(check("legacy"))
     assert router | {"finish_agent_task", "register_agent", "schedule_agent_wake"} <= legacy
+
+
+def test_team_workspace_patterns_extend_unused_scope_only(team, tmp_path):
+    svc, src, dev = team
+    member, = configure(svc)
+    base = tmp_path / "isolated"
+    others = []
+    for name, runtime in (("lane-15", "codebuddy"), ("lane-x", "codebuddy"), ("lane-17", "other")):
+        directory = base / name / "dragon" / "game"
+        directory.mkdir(parents=True)
+        target = svc.mail.register(runtime, str(directory), name)["agent_id"]
+        others.append(target)
+        finish(svc, src, target, name, name)
+    assert not svc.team.status()["members"][0]["metrics"]
+    path = Path(svc.cfg.team_file)
+    config = json.loads(path.read_text(encoding="utf8"))
+    config["members"][0]["workspace_patterns"] = [str(base / "lane-{n}" / "dragon" / "game")]
+    path.write_text(json.dumps(config), encoding="utf8")
+    svc.team.start()
+    assert list(svc.team.status()["members"][0]["metrics"]) == [others[0]]
+    svc.team.tick(100)
+    wake, = svc.mail.inbox(member)
+    assert "lane-15" in wake["body"] and "lane-x" not in wake["body"] and "lane-17" not in wake["body"]
+    assert str(base) not in wake["body"]
+    respond(svc, member, {"op":"skip"}, 101)
+    svc.team.start()
+    svc.team.tick(300)
+    assert len(svc.mail.inbox(member)) == 1
+    config["members"][0]["workspace_patterns"] = [str(base / "*" / "dragon" / "game")]
+    path.write_text(json.dumps(config), encoding="utf8")
+    svc.team.start()
+    assert not svc.team.status()["enabled"]
+
+
+@pytest.mark.parametrize("pattern", ["../lane-{n}", "lane-{n}", "*/lane-{n}", "lane-{n}-{n}", "lane-x"])
+def test_workspace_template_is_explicit(pattern, tmp_path):
+    from superagent.agent_team import _workspace_pattern
+    with pytest.raises(ValueError):
+        _workspace_pattern(pattern if pattern == "lane-{n}" else str(tmp_path / pattern))

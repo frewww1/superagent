@@ -243,6 +243,7 @@ def test_schedule_dedupe_and_coalesce_after_restart(local):
     s.store.fire_due_wakes(start + 101)
     assert len(s.mail.inbox(a)) == 2
     assert s.mail.cancel(a, first["wake_id"])["status"] == "cancelled"
+    assert s.mail.inbox(a)[-1]["status"] == "cancelled"
     assert not s.store.ready_messages(start + 120)
     s.store.fire_due_wakes(start + 240)
     assert len(s.mail.inbox(a)) == 2 and s.mail.wakes(a) == []

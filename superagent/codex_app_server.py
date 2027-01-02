@@ -85,7 +85,7 @@ def _check_thread(thread, thread_id, cwd):
         raise CodexProtocolError("thread or workspace mismatch")
 
 
-def _outcome(turn, items):
+def _outcome(turn, items, *, allow_silent=False):
     status = turn.get("status")
     if status in ("interrupted", "failed"):
         return f"Codex turn {status}", True
@@ -97,6 +97,8 @@ def _outcome(turn, items):
         text = item.get("text")
         if isinstance(text, str) and text.strip():
             return text.strip()[:64000], False
+    if allow_silent:
+        return "", False
     return "Codex completed without a final answer", True
 
 
@@ -114,8 +116,26 @@ def _match(turns, mid, expected=""):
     return None
 
 
+def _find_turn(call, tid, mid, expected, max_pages):
+    """按游标向前确认原回合。只接受与原 clientId、回合 ID 一致的独立输入。"""
+    params = dict(threadId=tid, limit=8, itemsView="full")
+    seen = set()
+    for _ in range(max_pages):
+        page = call("thread/turns/list", **params)
+        found = _match(page["data"], mid, expected)
+        if found:
+            return found
+        cursor = page.get("nextCursor")
+        if not cursor or cursor in seen:
+            break
+        seen.add(cursor)
+        params["cursor"] = cursor
+    return None
+
+
 def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *,
-              timeout=None, rpc_timeout=20, recovery=None, bind_session=None, on_review=None, full_access=False):
+              timeout=None, rpc_timeout=20, recovery=None, bind_session=None, on_review=None, full_access=False,
+              allow_silent=False, receipt=False, recheck_sec=60, history_pages=16):
     """Normal delivery or read-only reconciliation. Never submit from the recovery path."""
     tid, cwd = endpoint["session_id"], endpoint["cwd"]
     events = queue.Queue()
@@ -123,13 +143,15 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
     # 回合结束或已混入用户输入后，迟到的审批不能作用于原委托。
     invalid_turns = set()
     rpc_timeout = max(1, rpc_timeout)
-    deadline = time.monotonic() + (timeout or 7200)
+    deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
 
-    def remaining():
-        left = deadline - time.monotonic()
-        if handle.cancelled or left <= 0:
+    def remaining(limit=None):
+        left = deadline - time.monotonic() if deadline is not None else None
+        if handle.cancelled or (left is not None and left <= 0):
             raise CodexProtocolError("delivery cancelled or timed out")
-        return left
+        if left is None:
+            return limit
+        return left if limit is None else min(left, limit)
 
     def notify(method, data):
         if method == "fs/changed" and data.get("watchId") == mid:
@@ -145,14 +167,18 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
             if method == "turn/completed" or item.get("type") in ("userMessage", "agentMessage"):
                 events.put((method, data))
 
-    def next_event():
-        kind, data = events.get(timeout=remaining())
+    def next_event(limit=None):
+        try:
+            kind, data = events.get(timeout=remaining(limit))
+        except queue.Empty:
+            remaining()  # 明确的总时限必须生效，订阅安静时则重新读取原回合。
+            return "recheck", None
         if kind == "closed":
             raise CodexProtocolError("connection closed")
         return kind, data
 
     def call(method, **params):
-        return client.request(method, params, timeout=min(remaining(), rpc_timeout))
+        return client.request(method, params, timeout=remaining(rpc_timeout))
 
     submitted = threading.Event()
     bound = threading.Event()
@@ -166,7 +192,7 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
                 and not handle.cancelled):
             response = _review(method, params, on_review, full_access=full_access)
             if (params["turnId"] == active_turn and active_turn not in invalid_turns
-                    and not handle.cancelled and time.monotonic() < deadline):
+                    and not handle.cancelled and (deadline is None or time.monotonic() < deadline)):
                 return response
         return _decline(method, params)
 
@@ -184,8 +210,14 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
         bound.set()
         messages = []
         while True:
-            kind, data = next_event()
-            if kind == "item/completed" and data.get("turnId") == turn_id:
+            kind, data = next_event(recheck_sec)
+            if kind == "recheck":
+                # 连接可用但终态通知丢失时，仍只按绑定的回合结算。
+                found = _find_turn(call, tid, mid, turn_id, history_pages)
+                if found and found.get("completedAt") is not None:
+                    invalid_turns.add(turn_id)
+                    return _outcome(found, found["items"], allow_silent=allow_silent)
+            elif kind == "item/completed" and data.get("turnId") == turn_id:
                 item = data["item"]
                 if item["type"] == "userMessage" and item.get("clientId") != mid:
                     raise CodexProtocolError("unrelated input in delegated turn")
@@ -196,35 +228,38 @@ def run_codex(binary, endpoint, mid, prompt, handle, before_submit, bind_turn, *
                 items = finished.get("items") or []
                 if any(i.get("type") == "userMessage" and i.get("clientId") != mid for i in items):
                     raise CodexProtocolError("mixed turn")
-                return _outcome(finished, messages + items)
+                return _outcome(finished, messages + items, allow_silent=allow_silent)
 
     def observe_owner(thread):
-        # Subscribe BEFORE enqueue. No file parsing: the app server provides typed turns.
-        path = thread.get("path")
-        if not path or not os.path.isabs(path):
-            raise CodexProtocolError("thread has no persistent event source")
-        call("fs/watch", watchId=mid, path=path)
         expected = (recovery or {}).get("turn_id") or ""
         if recovery is None:
+            # 订阅先于提交。恢复探测只读取一次快照，不能占用该会话直至下一次变更。
+            path = thread.get("path")
+            if not path or not os.path.isabs(path):
+                raise CodexProtocolError("thread has no persistent event source")
+            call("fs/watch", watchId=mid, path=path)
             before_submit("owner")
             entry = call("thread/queue/add", **submission)["queuedSubmission"]
             if entry.get("clientUserMessageId") != mid:
                 raise CodexProtocolError("queue returned a different user message")
-        # One initial snapshot closes the subscribe/submit race. Subsequent reads are event-driven.
+        started = time.monotonic()
         while True:
             watch_pending.clear()
-            turns = call("thread/turns/list", threadId=tid, limit=8, itemsView="full")["data"]
-            found = _match(turns, mid, expected)
+            overdue = time.monotonic() - started >= recheck_sec
+            found = _find_turn(call, tid, mid, expected, history_pages if recovery or expected or overdue else 1)
             if found:
                 if not expected:
                     expected = found["id"]
                     bind_turn(expected)
                 # A second writer's unfinished rollout can read as interrupted with no end time.
                 if found.get("completedAt") is not None:
-                    return _outcome(found, found["items"])
-            if recovery and not found and recovery["route"] == "direct":
-                raise CodexProtocolError("original turn cannot be verified")
-            while next_event()[0] != "changed":
+                    return _outcome(found, found["items"], allow_silent=allow_silent)
+            if recovery is not None:
+                return None
+            if receipt and overdue and not found:
+                # 已完成入队，但没有可跟踪的回执回合。转入只读重查，不重发，也不永久占用会话。
+                raise CodexProtocolError("queued receipt not yet matched")
+            while next_event(recheck_sec)[0] not in ("changed", "recheck"):
                 pass
 
     submission = dict(threadId=tid, clientUserMessageId=mid, input=[dict(type="text", text=prompt)])

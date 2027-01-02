@@ -253,13 +253,13 @@ python -m superagent agent cancel --wake-id $wakeId
 ### Codex 的两条投递路径
 
 - 服务端核对线程 UUID 和工作目录，无其他写入方时使用 `thread/resume` 和 `turn/start`。按线程及回合 ID 接收 `turn/completed`，不自动批准交互请求。
-- 桌面端或其他客户端持有写入权时，先用 `fs/watch` 订阅目标线程的变更通知，再用 `thread/queue/add` 入队。原客户端负责消费任务。调度器通过 `thread/turns/list` 查看最近 8 轮，按 `clientUserMessageId` 与回合 ID 核对。无结束时间的中间记录不能判定为失败。接收方不用轮询。
+- 桌面端或其他客户端持有写入权时，先用 `fs/watch` 订阅目标线程的变更通知，再用 `thread/queue/add` 入队。原客户端负责消费任务。调度器通过 `thread/turns/list` 分页核对绑定的回合，每页 8 轮，按 `clientUserMessageId` 与回合 ID 核对。无结束时间的中间记录不能判定为失败。接收方不用轮询。
 - 两条通道都使用标准输入传递正文。调度器只回传对应回合的最终答复，遇到用户插话、失联、超时或无法核实的结果，保留 `uncertain` 等待核对。接收人应核实工具执行结果，回合结束本身不保证业务验收通过。
 - 默认使用支持这些接口的本机 Codex 版本，部分接口为实验功能。需要兼容旧客户端时，在启动服务前显式配置 `SUPERAGENT_CODEX_TRANSPORT=queue`。同一条任务不会自动换通道重发。
 
 ### 重启与接入配置
 
-共用原 SQLite 数据目录。重启后 queued 继续派发，delivered 等接收方确认，waiting 继续等子任务。进程退出时尚在投递的 running 会变为 uncertain，暂停该目标后续投递。对于已记录提交的 Codex 回合，服务重启先按原 ID 只读核对，仍有原窗口消费时可继续接收完成事件。无法核实或已超出最近 8 轮时，核对原会话后再用原消息 ID 确认。不要在不确定时重发。完成通知与任务终态在同一事务中写入。服务重启不会复活已关闭的第三方窗口，也不能接回中断的 stdio 流。
+共用原 SQLite 数据目录。重启后 queued 继续派发，delivered 等接收方确认，waiting 继续等子任务。提交后丢失终态会进入 uncertain，原委托保留队列保护。Codex 启动时及运行中按原线程、目录、消息 ID 和回合 ID 只读核对。待核实的 Codex 结果通知允许后续独立消息继续投递。超过历史页数上限或有混入输入时，先核对原会话再用原消息 ID 确认。完成状态明确的静默自唤醒无需返回正文，普通委托仍需最终结论。不要在不确定时重发。完成通知与任务终态在同一事务中写入。服务重启不会复活已关闭的第三方窗口，也不能接回中断的 stdio 流。
 
 `agent_runtimes.json` 由本机服务管理员维护。示例用启动命令数组，按实际安装位置替换。可添加其他支持 ACP stdio 和恢复会话的运行时。Codex 只接受一个绝对程序路径。不要把密钥或用户任务写成启动参数。
 
@@ -316,7 +316,9 @@ python -m superagent agent cancel --wake-id $wakeId
 | `SUPERAGENT_WAKE_DEBOUNCE_SEC` | `1.0` | 事件合并等待时间 |
 | `SUPERAGENT_APPROVAL_POLICY` | `auto` | `auto` / `ask` |
 | `SUPERAGENT_APPROVAL_TIMEOUT_SEC` | `1800` | ask 挂起超时（秒，`0` 为不限） |
-| `SUPERAGENT_TURN_TIMEOUT_SEC` | `7200` | 单轮 ACP prompt 超时 |
+| `SUPERAGENT_TURN_TIMEOUT_SEC` | `0` | ACP 与 Codex 回合时限，0 表示不限总时长 |
+| `SUPERAGENT_CODEX_RECHECK_SEC` | `60` | Codex 安静订阅和中断投递的核实间隔（秒） |
+| `SUPERAGENT_CODEX_HISTORY_PAGES` | `16` | 每次核实的历史页数上限，每页 8 轮 |
 | `SUPERAGENT_MAX_DELIVERY_ATTEMPTS` | `3` | 唤醒投递失败最多重试次数 |
 | `SUPERAGENT_TRANSCRIPT_HOME` | `~/.codebuddy` | transcript 读取根目录 |
 | `SUPERAGENT_RUNTIME_FILE` | 数据目录下的 agent_runtimes.json | 服务端可信启动配置 |
@@ -339,6 +341,8 @@ Team 和工单路由共用 Relay。每个成员有自己的目标、观察范围
 | `agent:codebuddy:dev` | 指定的具名 Agent |
 | `a-...`、`s-...`、`w-...` | 指定的已登记地址，仅观察其经 Relay 接收的委托 |
 | `new:codebuddy` | 与成员同工作区、该运行时下未绑定具名配置的普通会话，含已登记会话 |
+
+对 `new:运行时` 的观察，还可以在成员配置加 `"workspace_patterns": ["G:/project/.replay/lane-{n}/game"]`。只匹配已登记的同运行时、非具名会话。模板必须使用绝对路径和已有的固定根目录，单个 `{n}` 只匹配正整数，不扫描文件系统。首次添加模板时，尚未唤醒过的相同成员保留原启用序号。
 
 `interval_seconds` 默认 1800 秒，范围 60 到 604800 秒。合并期间没有新的匹配结果、队友的待认领提案或待跟进的认领，就不会调用模型。一个成员同时最多有一轮观察。每次最多消费 100 个结果、10 个新提案，积压留到下轮。只观察成功和确认失败的委托。自唤醒派生的委托、进度、审批均不会触发观察。
 

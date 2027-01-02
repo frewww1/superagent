@@ -4,12 +4,31 @@ from datetime import datetime
 import hashlib
 import json
 import logging
+import os
+import re
 from pathlib import Path
 import time
 
 from .relay_catalog import safe_id, text
 
 log = logging.getLogger("superagent")
+
+
+def _workspace_pattern(value):
+    """模板必须给出已有的固定根目录。只匹配一个正整数，禁止跨越目录层级。"""
+    raw = text(value, "workspace pattern", 4096)
+    if (not os.path.isabs(raw) or raw.count("{n}") != 1 or ".." in Path(raw).parts
+            or any(c in raw.replace("{n}", "") for c in "*?{}[]")):
+        raise ValueError("invalid workspace pattern")
+    base = Path(raw)
+    while "{n}" in str(base):
+        if base == base.parent:
+            raise ValueError("invalid workspace root")
+        base = base.parent
+    if base == base.parent or not base.is_dir():
+        raise ValueError("invalid workspace root")
+    prefix, suffix = os.path.normcase(os.path.normpath(raw)).split("{n}")
+    return re.compile(re.escape(prefix) + "[1-9][0-9]*" + re.escape(suffix))
 
 
 def _metrics(rows):
@@ -67,7 +86,7 @@ class AgentTeam:
             self._member(spec)
 
     def _member(self, spec):
-        if not isinstance(spec, dict) or set(spec) != {"target", "goal", "watch"}:
+        if not isinstance(spec, dict) or set(spec) - {"workspace_patterns"} != {"target", "goal", "watch"}:
             raise ValueError("each member needs target, goal and watch")
         target = safe_id(spec["target"], "target")
         ep, _ = self.relay.stable_target(target)
@@ -92,7 +111,15 @@ class AgentTeam:
             ids.add(peer["agent_id"])
         member = dict(target=target, goal=goal, ids=sorted(ids), runtimes=sorted(runtimes), cwd=ep["cwd"])
         identity = json.dumps([self.name, aid, member], sort_keys=True).encode()
-        member["scope"] = hashlib.sha256(identity).hexdigest()
+        scope = hashlib.sha256(identity).hexdigest()
+        patterns = spec.get("workspace_patterns", [])
+        if not isinstance(patterns, list) or len(patterns) > 16 or (patterns and not runtimes):
+            raise ValueError("invalid workspace_patterns")
+        if patterns:
+            member["patterns"] = [_workspace_pattern(p) for p in patterns]
+            member["base_scope"] = scope
+            scope = hashlib.sha256(identity + json.dumps(sorted(patterns)).encode()).hexdigest()
+        member["scope"] = scope
         self.members[aid] = member
 
     def start(self):
@@ -109,12 +136,20 @@ class AgentTeam:
             self.members.clear()
             self.error = "invalid or unavailable agent_team.json"
             log.warning("Agent Team disabled: check team file and Relay targets (%s)", type(exc).__name__)
-        self.store.sync_team(self.name, {aid: m["scope"] for aid, m in self.members.items()})
+        self.store.sync_team(self.name, {aid: m["scope"] for aid, m in self.members.items()},
+                             {aid: m["base_scope"] for aid, m in self.members.items() if "base_scope" in m})
 
     def _activity(self, aid, after, recent=False):
         member = self.members[aid]
-        return self.store.relay_activity(after, member["ids"], member["runtimes"], member["cwd"], aid,
-                                         recent=recent)
+        targets = set(member["ids"])
+        if member.get("patterns"):
+            # 单向投影登记地址，不遍历磁盘。登记时已做 realpath，避免目录链接扩大范围。
+            for ep in self.store.endpoints():
+                if (ep["runtime"] in member["runtimes"] and not ep["profile"]
+                        and any(pattern.fullmatch(ep["cwd"]) for pattern in member["patterns"])):
+                    targets.add(ep["agent_id"])
+        return self.store.relay_activity(after, sorted(targets), member["runtimes"], member["cwd"],
+                                         aid, recent=recent)
 
     def status(self):
         members = []
@@ -122,6 +157,7 @@ class AgentTeam:
             row = self.store.team_watch(aid)
             members.append(dict(agent_id=aid, target=member["target"], goal=member["goal"],
                                 watch=member["ids"] + ["new:" + k for k in member["runtimes"]],
+                                workspace_pattern_count=len(member.get("patterns", [])),
                                 last_status=row["last_status"], outcome=row["outcome"],
                                 last_at=row["last_at"], metrics=_metrics(self._activity(aid, row["since_seq"], True))))
         return dict(name=self.name, enabled=bool(members), error=self.error, members=members,
